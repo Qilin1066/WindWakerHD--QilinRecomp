@@ -2,6 +2,16 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.9.0] - 2026-11-21
+
+Aiming by motion.
+
+### Added
+- The GamePad's motion sensors follow a model of it being turned: its orientation integrated from turning rates, and the gyroscope, angle, direction and accelerometer read from it (`input.hpp`'s `MotionSensors`). The units and axes are as described in `docs/runtime.md`, not yet checked against the console.
+- What turns it, in the settings (Controls page; `motion` and `motion_speed` in `windwakerhd.ini`): a controller's gyroscope (the default, where SDL can read one), the mouse with its right button held (the pointer held in the window meanwhile), or nothing.
+- The host layer reads a pad's gyroscope, the mouse's movement and right button, and can hold the pointer.
+- Tests: quarter turns about two axes, the units, and 100,000 small steps staying a rotation; the idle test program reports how far the GamePad has turned.
+
 ## [0.8.0] - 2026-11-21
 
 The GamePad's picture and its touch screen.

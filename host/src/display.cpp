@@ -151,6 +151,8 @@ struct Display::Impl {
         }
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: playing with \"%s\" (press a button to check it)", name ? name : "a controller");
+        has_gyro = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
+        if (has_gyro) say("controllers: it has a gyroscope (for aiming by motion)");
     }
     void open_first_pad() {
         int n = 0;
@@ -163,6 +165,11 @@ struct Display::Impl {
     bool stick_as_dpad = true;
     bool moved = false;
     float mouse_x = 0, mouse_y = 0;  // window pixels
+    float mouse_dx = 0, mouse_dy = 0;  // moved since the last poll, window pixels
+    bool mouse_right = false;
+    bool mouse_captured = false;
+    bool has_gyro = false;
+    float gyro[3] = {};  // rad/s
     float pic_x = 0, pic_y = 0, pic_w = 1, pic_h = 1;  // the picture's place, last present
     std::function<bool(const void*)> hook;
     std::function<void(VkCommandBuffer)> overlay;
@@ -562,6 +569,7 @@ bool Display::poll() {
     if (!d.window) return true;
     SDL_Event e;
     d.moved = false;
+    d.mouse_dx = d.mouse_dy = 0;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) d.need_rebuild = true;
@@ -585,6 +593,8 @@ bool Display::poll() {
             const float density = SDL_GetWindowPixelDensity(d.window);
             d.mouse_x = e.motion.x * density;
             d.mouse_y = e.motion.y * density;
+            d.mouse_dx += e.motion.xrel * density;
+            d.mouse_dy += e.motion.yrel * density;
             d.moved = true;
         }
     }
@@ -623,14 +633,18 @@ bool Display::poll() {
         d.stick_y = -axis(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY));
         d.left_x = axis(x);
         d.left_y = -axis(y);
+        if (!d.has_gyro || !SDL_GetGamepadSensorData(p, SDL_SENSOR_GYRO, d.gyro, 3)) d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
     } else {
         d.stick_x = d.stick_y = d.left_x = d.left_y = 0;
+        d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
     }
     if (d.pad && !d.pad_pressed && (b & ~uint32_t(kPadClick))) {
         d.pad_pressed = true;
         say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(d.pad) ? SDL_GetGamepadName(d.pad) : "the controller", b);
     }
-    if (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) b |= kPadClick;
+    const SDL_MouseButtonFlags mouse = SDL_GetMouseState(nullptr, nullptr);
+    if (mouse & SDL_BUTTON_LMASK) b |= kPadClick;
+    d.mouse_right = (mouse & SDL_BUTTON_RMASK) != 0;
     if (d.log_input && b != d.logged) say("input: buttons 0x%05x", b);
     d.logged = b;
     d.buttons = b;
@@ -663,6 +677,24 @@ bool Display::mouse_moved(float& x, float& y) const {
     y = 1.0f - (d.mouse_y - d.pic_y) / d.pic_h * 2.0f;
     return true;
 }
+
+bool Display::gyro(float& x, float& y, float& z) const {
+    const Impl& d = *impl_;
+    x = d.gyro[0], y = d.gyro[1], z = d.gyro[2];
+    return d.pad && d.has_gyro;
+}
+void Display::capture_mouse(bool on) {
+    Impl& d = *impl_;
+    if (!d.window || on == d.mouse_captured) return;
+    SDL_SetWindowRelativeMouseMode(d.window, on);
+    d.mouse_captured = on;
+}
+bool Display::has_gyro() const { return impl_->pad && impl_->has_gyro; }
+void Display::mouse_delta(float& dx, float& dy) const {
+    dx = impl_->mouse_dx;
+    dy = impl_->mouse_dy;
+}
+bool Display::mouse_right() const { return impl_->mouse_right; }
 
 void Display::rumble(bool on) {
     Impl& d = *impl_;

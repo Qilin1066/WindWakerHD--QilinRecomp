@@ -374,6 +374,20 @@ void Menu::controls_page() {
     }
     SDL_free(ids);
     ImGui::Checkbox("Rumble", &s_.rumble);
+    ImGui::SeparatorText("Motion (the game aims by turning the GamePad)");
+    int motion = int(s_.motion);
+    ImGui::RadioButton("A controller's gyroscope", &motion, int(Motion::gyro));
+    ImGui::SameLine();
+    ImGui::RadioButton("The mouse, right button held", &motion, int(Motion::mouse));
+    ImGui::SameLine();
+    ImGui::RadioButton("Off", &motion, int(Motion::off));
+    s_.motion = Motion(motion);
+    if (s_.motion != Motion::off) {
+        int speed = int(s_.motion_speed);
+        if (ImGui::SliderInt("Speed", &speed, 25, 400, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.motion_speed = unsigned(speed);
+    }
+    if (s_.motion == Motion::gyro && !display_.has_gyro())
+        ImGui::TextDisabled("(The controller in use has no gyroscope that SDL can read.)");
 
     ImGui::SeparatorText("The GamePad's controls (a controller's sticks are its sticks)");
     ImGuiIO& io = ImGui::GetIO();

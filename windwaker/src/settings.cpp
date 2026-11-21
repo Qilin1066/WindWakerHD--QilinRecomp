@@ -167,6 +167,15 @@ Settings default_settings() {
     return s;
 }
 
+const char* motion_name(Motion m) {
+    switch (m) {
+        case Motion::gyro: return "gyro";
+        case Motion::mouse: return "mouse";
+        case Motion::off: return "off";
+    }
+    return "?";
+}
+
 const char* gamepad_screen_name(GamePadScreen g) {
     switch (g) {
         case GamePadScreen::window: return "window";
@@ -320,11 +329,23 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             if (!boolean(s.rumble)) return false;
             continue;
         }
+        if (name == "motion") {
+            if (v == "gyro") s.motion = Motion::gyro;
+            else if (v == "mouse") s.motion = Motion::mouse;
+            else if (v == "off") s.motion = Motion::off;
+            else return fail("motion is gyro, mouse or off");
+            continue;
+        }
+        if (name == "motion_speed") {
+            if (!number(s.motion_speed, 25, 400)) return false;
+            continue;
+        }
         unsigned c = 0;
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
             return fail("'" + name + "' isn't one of the GamePad's controls (a b x y l r zl zr plus minus up down left right "
-                        "stick_l stick_r, left_stick_up/down/left/right, right_stick_up/down/left/right) or rumble");
+                        "stick_l stick_r, left_stick_up/down/left/right, right_stick_up/down/left/right), rumble, motion or "
+                        "motion_speed");
         if (seen[c]) return fail("'" + name + "' is set twice");
         seen[c] = true;
         s.controls[c].clear();
@@ -389,6 +410,10 @@ std::string settings_text(const Settings& s) {
         "[controls]\n"
         "# The GamePad's rumble, on the controller.\n"
         "rumble = " + b(s.rumble) + "\n"
+        "# What turns the GamePad (the game aims by its motion): gyro (a controller's gyroscope, if it has one),\n"
+        "# mouse (moving the mouse with its right button held), or off. motion_speed: 25 to 400 (percent).\n"
+        "motion = " + motion_name(s.motion) + "\n"
+        "motion_speed = " + std::to_string(s.motion_speed) + "\n"
         "# The Wii U GamePad. Each of its controls takes a list of inputs, separated by commas; an empty list\n"
         "# leaves it unused. The settings menu's Controls page sets them by pressing them.\n"
         "#   pad:<button>  a controller's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back\n"

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 
 #include "qilin/host/pad.hpp"
@@ -74,5 +75,48 @@ GamePadInput gamepad() {
 
 bool rumble_on() { return g_rumble.load(std::memory_order_relaxed); }
 void set_rumble(bool on) { g_rumble.store(on, std::memory_order_relaxed); }
+
+void turn(MotionSensors& m, float rx, float ry, float rz, float dt) {
+    constexpr float kTau = 6.28318530718f;
+    const float rates[3] = {rx, ry, rz};
+    for (int i = 0; i < 3; ++i) {
+        m.gyro[i] = rates[i] / kTau;
+        m.angle[i] += m.gyro[i] * dt;
+    }
+    // The turn this step, about the axis (rx, ry, rz) in its own frame
+    // (Rodrigues' formula); each of its axes becomes a mix of the old ones.
+    const float theta = std::sqrt(rx * rx + ry * ry + rz * rz) * dt;
+    if (theta > 0) {
+        const float k[3] = {rx * dt / theta, ry * dt / theta, rz * dt / theta};
+        const float c = std::cos(theta), s = std::sin(theta), t = 1 - c;
+        const float rot[3][3] = {
+            {t * k[0] * k[0] + c, t * k[0] * k[1] - s * k[2], t * k[0] * k[2] + s * k[1]},
+            {t * k[0] * k[1] + s * k[2], t * k[1] * k[1] + c, t * k[1] * k[2] - s * k[0]},
+            {t * k[0] * k[2] - s * k[1], t * k[1] * k[2] + s * k[0], t * k[2] * k[2] + c},
+        };
+        float next[3][3] = {};
+        for (int i = 0; i < 3; ++i)      // the new axis i
+            for (int j = 0; j < 3; ++j)  // from the old axis j
+                for (int w = 0; w < 3; ++w) next[i][w] += rot[j][i] * m.dir[j][w];
+        // Kept a true rotation however many small steps are added up: x
+        // normalised, y made square to it, z their cross product.
+        auto normalise = [](float* v) {
+            const float n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            for (int w = 0; w < 3; ++w) v[w] /= n;
+        };
+        normalise(next[0]);
+        const float d = next[1][0] * next[0][0] + next[1][1] * next[0][1] + next[1][2] * next[0][2];
+        for (int w = 0; w < 3; ++w) next[1][w] -= d * next[0][w];
+        normalise(next[1]);
+        next[2][0] = next[0][1] * next[1][2] - next[0][2] * next[1][1];
+        next[2][1] = next[0][2] * next[1][0] - next[0][0] * next[1][2];
+        next[2][2] = next[0][0] * next[1][1] - next[0][1] * next[1][0];
+        std::memcpy(m.dir, next, sizeof next);
+    }
+    // Held, not moved: the accelerometer reads gravity (the world's -y) along its axes.
+    for (int i = 0; i < 3; ++i) m.acc[i] = -m.dir[i][1];
+}
+
+void recentre(MotionSensors& m) { m = MotionSensors{}; }
 
 }  // namespace windwaker
