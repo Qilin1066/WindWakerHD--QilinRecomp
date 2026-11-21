@@ -203,6 +203,9 @@ function(qilin_add_program target game files)
     # Our own sources get the warning set; the lifter's output doesn't (unused labels and locals).
     set_source_files_properties(${windwaker_runtime_sources}
         PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-;/utf-8;$<$<BOOL:${QILIN_WERROR}>:/WX>,-Wall;-Wextra;-Wpedantic;-Wshadow;$<$<BOOL:${QILIN_WERROR}>:-Werror>>")
+    if(WIN32)
+        target_link_libraries(${target} PRIVATE winmm)
+    endif()
     if(MSVC)
         target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
         set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "/w;/bigobj")

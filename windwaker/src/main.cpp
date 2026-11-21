@@ -16,6 +16,13 @@
 #include "qilin/rt/system.hpp"
 #include "title.hpp"
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <timeapi.h>
+#endif
+
 #ifndef QILIN_GAME_NAME
 #define QILIN_GAME_NAME "windwakerhd"
 #endif
@@ -23,6 +30,11 @@
 int main(int argc, char** argv) {
     using namespace qilin;
     rt::set_program_name(QILIN_GAME_NAME);
+#if defined(_WIN32)
+    // Windows wakes timed waits on a 15.6 ms tick unless asked for 1 ms: the
+    // console's alarms and sleeps are finer than that.
+    timeBeginPeriod(1);
+#endif
     rt::install_crash_handler();
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s <game>\n  <game>: your copy: the .wua, a dump's folder, or the .rpx\n", QILIN_GAME_NAME);

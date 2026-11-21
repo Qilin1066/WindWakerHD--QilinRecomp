@@ -10,6 +10,7 @@
 //
 // The alarm's fields a program might read directly are kept in its structure:
 // the tag, the callback, the next firing time, the period and the user data.
+#include <algorithm>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -38,6 +39,7 @@ constexpr uint32_t tag = 0x00, name = 0x04, callback = 0x0C, group = 0x10, next_
 struct Alarm {
     uint32_t callback = 0;
     uint64_t period = 0;      // ticks; 0: once
+    Clock::time_point due;    // the next firing
     bool set = false;
     uint64_t generation = 0;  // a firing scheduled for an older generation is stale
     int core = kernel::kMainCore;
@@ -63,8 +65,9 @@ std::once_flag g_started;
 
 uint64_t now_ticks() { return calendar_ticks(); }  // OSGetTime's clock
 
-Clock::time_point when(uint64_t ticks_from_now) {
-    return Clock::now() + std::chrono::nanoseconds(static_cast<int64_t>(static_cast<double>(ticks_from_now) * 1e9 / kTimerHz));
+Clock::duration duration_of(uint64_t ticks) {
+    return std::chrono::duration_cast<Clock::duration>(
+        std::chrono::nanoseconds(static_cast<int64_t>(static_cast<double>(ticks) * 1e9 / kTimerHz)));
 }
 
 void put64(uint32_t a, uint64_t v) {
@@ -72,10 +75,11 @@ void put64(uint32_t a, uint64_t v) {
     rt::poke32(a + 4, static_cast<uint32_t>(v));
 }
 
-// Schedules a firing ticks from now (the scheduler's lock held).
-void schedule(uint32_t a, Alarm& alarm, uint64_t ticks) {
-    g_schedule.emplace(when(ticks), Firing{a, alarm.generation});
-    put64(a + field::next_fire, now_ticks() + ticks);
+// Schedules the alarm's next firing, at alarm.due (the scheduler's lock held).
+void schedule(uint32_t a, Alarm& alarm) {
+    g_schedule.emplace(alarm.due, Firing{a, alarm.generation});
+    const auto ahead = std::chrono::duration_cast<std::chrono::nanoseconds>(alarm.due - Clock::now()).count();
+    put64(a + field::next_fire, now_ticks() + static_cast<uint64_t>(std::max<int64_t>(0, ahead)) * kTimerHz / 1'000'000'000);
     g_timer_cv.notify_one();
 }
 
@@ -120,7 +124,13 @@ void handler_main(rt::Cpu& c, void* arg) {
         Alarm& alarm = it->second;
         const uint32_t callback = alarm.callback;
         if (alarm.period) {
-            schedule(f.alarm, alarm, alarm.period);
+            // From when it was due, not from now, so a periodic alarm doesn't
+            // drift; periods missed altogether (the host was too slow) are skipped.
+            const Clock::duration period = duration_of(alarm.period);
+            const auto now = Clock::now();
+            do alarm.due += period;
+            while (alarm.due <= now);
+            schedule(f.alarm, alarm);
         } else {
             alarm.set = false;
             kernel::expect_external(-1);
@@ -186,7 +196,8 @@ void set(rt::Cpu& c, uint32_t a, uint64_t first, uint64_t period, uint32_t callb
     put64(a + field::period, period);
     put64(a + field::start, now_ticks() + first);
     rt::poke32(a + field::state, 1);
-    schedule(a, alarm, first);
+    alarm.due = Clock::now() + duration_of(first);
+    schedule(a, alarm);
 }
 
 // BOOL OSSetAlarm(OSAlarm*, OSTime delay, OSAlarmCallback): the delay in r5:r6.
