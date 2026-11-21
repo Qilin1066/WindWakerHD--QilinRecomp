@@ -1,0 +1,62 @@
+# ---- Game data: never commit (copyright Nintendo) ----
+*.wua
+*.wud
+*.wux
+*.wup
+*.iso
+*.rpx
+*.rpl
+*.elf
+*.7z
+*.zip
+*.szs
+*.sarc
+*.pack
+*.arc
+*.bfres
+*.bfstm
+*.bfsar
+*.gsh
+*.gtx
+*.h3
+*.app
+*.tmd
+*.tik
+/game/
+/dump/
+/extracted/
+/orig/
+# A dump's own folders, should one be unpacked here.
+/code/
+/content/
+/meta/
+
+# Anything derived from the game binary: listings, symbol and import lists, CFG dumps, lifted code.
+/analysis-out/
+/generated/
+/gen/
+/gen-rt/
+*.insns.txt
+info.json
+cfg.json
+cfg.json.gz
+functions.json
+functions.json.gz
+imports.txt
+symbols.txt
+
+# ---- Build output ----
+/build*/
+/out/
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+
+# ---- Editors / OS ----
+.vs/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+__pycache__/
