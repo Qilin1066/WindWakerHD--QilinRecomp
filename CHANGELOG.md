@@ -2,6 +2,14 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.16.0] - 2026-11-21
+
+The game runs its logo and title screens (not drawn yet).
+
+### Fixed
+- GX2's fetch shaders are the console's size: the game builds one for each of its 3,000 particle emitters from a fixed heap, which ours overfilled.
+- GX2's surface sizes follow Latte's tiling (1D tiling for levels smaller than a macro tile, power-of-two mip levels), instead of rounding every level up to a macro tile.
+
 ## [0.15.0] - 2026-11-21
 
 The game reaches its first frames and its logo scene.
