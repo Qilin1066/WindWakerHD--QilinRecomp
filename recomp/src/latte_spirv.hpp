@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "latte.hpp"
+#include "shader_abi.hpp"
 
 namespace qilin::latte {
 
@@ -31,6 +32,7 @@ struct ShaderInfo {
 // From the structure's bytes as the file holds them (BAHS: little-endian;
 // Gfx2 and guest memory: big-endian).
 ShaderInfo shader_info(Stage stage, const uint8_t* header, size_t size, bool little_endian);
+ShaderInfo shader_info(const shader_abi::Interface& f);
 
 // The module's words; an instruction or form not translated yet is an error
 // naming it, never a guess.
