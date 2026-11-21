@@ -35,6 +35,7 @@ PROGRAMS = {
     "hang": {"sources": ["hang.c"], "exports": [], "stack": 0x20000},
     "idle": {"sources": ["idle.c"], "exports": [], "stack": 0x20000},
     "vpad": {"sources": ["vpad.c"], "exports": [], "stack": 0x20000},
+    "fs": {"sources": ["fs.c"], "exports": [], "stack": 0x20000},
 }
 
 # Imports that are variables rather than functions.
