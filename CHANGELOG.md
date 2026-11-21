@@ -2,13 +2,18 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
-## [Unreleased]
+## [0.12.0] - 2026-11-21
+
+GX2's first part: the game initialises its graphics and builds its render targets.
 
 ### Added
+- `windwaker/src/gx2.cpp` and the plan for graphics (`docs/graphics.md`): GX2 at its API, carried out on Vulkan 1.3, the game's shaders translated at build time. In so far: initialisation, the television's and the GamePad's scan buffers (the game asks for 1080p and 854×480), the swap paced to the display's 60 Hz and the swap interval, the GPU's clock; every drawing call recorded (with display lists and context states), counted each frame and logged, not yet drawn; fetch shaders (holding the attribute streams), the shaders' register getters, samplers (in the GPU's register encoding), and surface sizes (`GX2CalcSurfaceSizeAndAlignment`: conservative for now, to be matched against the game's own texture files).
+- On the game: it initialises GX2, sets up its scan buffers and context states, makes its render targets, and goes on to read its files, which this workspace doesn't have yet (`content/`): there it stops.
 - `Extract content.bat` (and `-Content` for `tools/analyse-game.ps1`): the analysis, plus the game's `content/` folder written out and listed with its files' sizes (`analysis-out/content-list.txt`), so a session can ask for the files it needs.
 
 ### Changed
 - **The repository is now Qilin1066/WindWakerHD--QilinRecomp** (renamed by the owner, as were the sister projects: PunchOutWii--QilinRecomp, GBTGhoulies--QilinRecomp, ApbArcade--QilinRecomp, and Beat the Beat's, now RhythmHeavenFever--QilinRecomp; GitHub redirects the old names). Links and docs follow; the settings folder is unchanged.
+- The lifted code's header no longer names each import's library: every lifted file includes it, so a change there rebuilt the whole game (35 minutes) for nothing.
 
 ### Fixed
 - **Every controller works the F1 menu**, not only the first one SDL lists (which can be a virtual pad or a wheel's base): Dear ImGui's SDL3 backend is set to read them all, as in the other QilinRecomp projects.

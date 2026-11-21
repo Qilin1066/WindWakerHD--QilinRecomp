@@ -27,6 +27,7 @@ void provide_dynload();
 void provide_procui();
 void provide_crt();
 void provide_offline();
+void provide_gx2();
 
 // The console's own language, as the settings choose it (english, french,
 // german, spanish, italian): what UCReadSysConfig gives.
