@@ -37,6 +37,8 @@ public:
     // Open and showing: the main loop shows the paused picture under it
     // (present_again) and gives the game no input.
     bool is_open() const { return open_; }
+    // The game's software keyboard is showing: typing goes to it, not to the GamePad.
+    bool keyboard_active() const { return keyboard_active_; }
     // Once per pass of the main loop, after the display's poll: opens once
     // the game has parked, builds the menu's (or the hint's) drawing.
     void tick();
@@ -59,6 +61,7 @@ private:
     void display_page();
     void game_page();
     void draw_hint();
+    void draw_keyboard();
     void draw_frame_times();
     void bind(const Binding& b);
 
@@ -68,6 +71,10 @@ private:
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
     bool sdl_backend_ = false, vulkan_backend_ = false;
     bool hint_ = false, drawn_ = false, peek_ = false, controls_changed_ = false;
+    // The software keyboard (keyboard.hpp): the text being typed, and which request it is.
+    bool keyboard_active_ = false, keyboard_focus_ = false, keyboard_place_ = false;
+    uint64_t keyboard_serial_ = 0;
+    std::string keyboard_text_;
     std::vector<std::string> frame_details_;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)
     uint64_t opening_since_ = 0;

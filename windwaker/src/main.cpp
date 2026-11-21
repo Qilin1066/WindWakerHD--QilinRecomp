@@ -174,8 +174,9 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         display.capture_mouse(!menu.is_open() && settings.motion == windwaker::Motion::mouse && display.mouse_right());
         if (settings.motion == windwaker::Motion::off) windwaker::recentre(motion);
         else windwaker::turn(motion, turn_x, turn_y, turn_z, dt);
-        // The GamePad, from the controller and the keyboard; nothing while the menu has them.
-        if (menu.is_open()) {
+        // The GamePad, from the controller and the keyboard; nothing while the
+        // menu or the game's own keyboard has them.
+        if (menu.is_open() || menu.keyboard_active()) {
             windwaker::GamePadInput still;
             still.motion = motion;
             still.motion.gyro[0] = still.motion.gyro[1] = still.motion.gyro[2] = 0;
