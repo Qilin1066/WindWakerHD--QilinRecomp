@@ -71,6 +71,25 @@ unsigned unprovided(void (*each)(const ImportEntry&));
 // (an import's slot). False if the program doesn't import it.
 bool provide_data(const char* library, const char* name, std::span<const uint8_t> value);
 bool provide_data_u32(const char* library, const char* name, uint32_t value);
+// An imported variable that needs more room than its slot (an array, a
+// structure): it lives at `address` (memory the caller made, holding its
+// value), and the program's references to it go there (rt::import_address).
+// False if the program doesn't import it.
+bool provide_data_at(const char* library, const char* name, uint32_t address);
+
+// Where an imported variable is, by its address as linked: the lifted code
+// asks for each reference (a handful of variables: a short scan).
+struct ImportAddress {
+    uint32_t linked, actual;
+};
+inline ImportAddress g_import_addresses[64];
+inline uint32_t g_import_address_count = 0;
+inline uint32_t import_address(uint32_t linked) {
+    for (uint32_t i = 0; i < g_import_address_count; ++i)
+        if (g_import_addresses[i].linked == linked) return g_import_addresses[i].actual;
+    return linked;
+}
+
 // The data imports with no value yet: before the program starts, any is an error.
 unsigned unprovided_data(void (*each)(const ImportEntry&));
 

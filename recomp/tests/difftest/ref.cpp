@@ -359,6 +359,19 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
         store(s, ea_x, (v << 24) | ((v & 0xFF00) << 8) | ((v >> 8) & 0xFF00) | (v >> 24), 4);
         return true;
     }
+    case Op::lswi: case Op::stswi: {  // as the 750's manual describes them, byte by byte
+        unsigned n = in.rb() ? in.rb() : 32, k = D - 1, i = 0;
+        for (uint32_t ea = A ? r[A] : 0; n > 0; --n, ++ea) {
+            if (i == 0) {
+                k = (k + 1) % 32;
+                if (in.op == Op::lswi) r[k] = 0;
+            }
+            if (in.op == Op::lswi) r[k] |= load(s, ea, 1) << (24 - i);
+            else store(s, ea, (r[k] >> (24 - i)) & 0xFF, 1);
+            i = (i + 8) % 32;
+        }
+        return true;
+    }
     case Op::lmw: for (unsigned k = D, ea = ea_d; k < 32; ++k, ea += 4) r[k] = load(s, ea, 4); return true;
     case Op::stmw: for (unsigned k = D, ea = ea_d; k < 32; ++k, ea += 4) store(s, ea, r[k], 4); return true;
     case Op::lwarx: r[D] = load(s, ea_x, 4); s.reserve = true; s.reserve_addr = ea_x; return true;
@@ -394,7 +407,7 @@ bool step(State& s, const ppc::Insn& in, uint32_t pc) {
     }
     case Op::mfspr: case Op::mtspr: {
         const unsigned n = (bits(w, 16, 20) << 5) | bits(w, 11, 15);
-        uint32_t* reg = n == 1 ? &s.xer : n == 8 ? &s.lr : n == 9 ? &s.ctr : (n >= 912 && n < 920) ? &s.gqr[n - 912] : nullptr;
+        uint32_t* reg = n == 1 ? &s.xer : n == 8 ? &s.lr : n == 9 ? &s.ctr : (n >= 912 && n < 920) ? &s.gqr[n - 912] : (n >= 896 && n < 904) ? &s.gqr[n - 896] : nullptr;  // 896-903: the Espresso's UGQRs
         if (!reg) return false;
         if (in.op == Op::mfspr) r[D] = n == 1 ? (*reg & 0xE000007Fu) : *reg;
         else *reg = n == 1 ? (r[D] & 0xE000007Fu) : r[D];

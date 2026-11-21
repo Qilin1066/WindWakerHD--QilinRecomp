@@ -532,6 +532,30 @@ RpxBuilder make_rpx() {
     return b;
 }
 
+// Import sections linked elsewhere than the file puts them (as Nintendo's
+// linker leaves them, for the loader to relocate): moved to where the code's
+// references point, or refused when the references disagree.
+void test_rpx_import_placement() {
+    RpxBuilder b = make_rpx();
+    b.secs[1].data = be_words({0x48000101, 0x4E800020});  // bl 0x02000100: OSReport as linked
+    auto rpx = Rpx::parse(b.build());
+    if (!rpx) std::println(stderr, "  {}", rpx.error());
+    CHECK(rpx.has_value());
+    if (rpx) {
+        CHECK(rpx->imports_placed == 1);
+        CHECK(rpx->sections[5].address == 0x020000F8u);
+        CHECK(rpx->symbols[1].value == 0x02000100u && rpx->symbols[2].value == 0x02000108u);
+        const Image image(*rpx);
+        CHECK(image.branch_mismatches.empty());
+        CHECK(image.import_at(0x02000100u) && image.import_at(0x02000100u)->name == "OSReport");
+    }
+    // A word in data that has OSExit somewhere the branch's offset doesn't put it.
+    b.secs[2].data = be_words({0x02000200, 0x12345678});
+    b.secs[9].data = be_words({0x10000000, 2u << 8 | 1, 0});
+    rpx = Rpx::parse(b.build());
+    CHECK(!rpx && rpx.error().find("don't agree") != std::string::npos);
+}
+
 void test_rpx() {
     const RpxBuilder good = make_rpx();
     const std::vector<uint8_t> file = good.build();
@@ -1093,6 +1117,7 @@ int main() {
     test_inflate();
     test_wua();
     test_rpx();
+    test_rpx_import_placement();
     test_cfg();
     test_cfg_switches();
     test_lift();

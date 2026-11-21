@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,6 +38,15 @@ struct ImageImport {
     uint32_t address = 0;
     std::string library, name;
     bool data = false;
+};
+
+// An instruction's immediate that is half of an imported variable's address
+// (lis/addi, or a load or store's displacement): its relocation, kept so the
+// lifted code can take the address the runtime gives the variable.
+struct DataRef {
+    uint32_t import = 0;  // the import's address, as linked
+    int32_t addend = 0;
+    bool high = false;    // ADDR16_HA (else ADDR16_LO)
 };
 
 class Image {
@@ -73,6 +84,9 @@ public:
     // take relocations into account, a program with any is refused by
     // `qilin lift`.
     uint64_t branches_through_code = 0;
+    uint64_t branches_to_undefined = 0;  // to weak functions nothing defines: never taken
+    std::set<uint32_t> branches_to_undefined_at;
+    std::map<uint32_t, DataRef> data_refs;  // by the instruction's address
     std::vector<std::pair<uint32_t, uint32_t>> branch_mismatches;
     std::string sha256;  // of the RPX
 

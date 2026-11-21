@@ -32,6 +32,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -105,6 +106,7 @@ std::string percent(uint64_t part, uint64_t whole, int decimals);
 class Cfg {
 public:
     explicit Cfg(const Image& image);
+    const Image& image() const { return image_; }
     void run();
 
     const std::map<uint32_t, Function>& functions() const { return funcs_; }
@@ -131,6 +133,8 @@ private:
     // `fend`: where the function most likely ends (the bound when exploring;
     // the next frame set-up in the linear scan), for the region checks.
     bool resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t at, JumpTable& out) const;
+    bool resolve_branch_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t at, uint32_t add_at,
+                              const std::function<std::optional<uint32_t>(unsigned, uint32_t)>& def_of, JumpTable& out) const;
     std::optional<uint32_t> constant_reg(uint32_t start, uint32_t at, unsigned r) const;
     // The region proofs: each appends the region [head, end] it relies on,
     // which no pointer in data (but the switch's own table) may point into.
@@ -145,6 +149,8 @@ private:
     uint32_t prologue_before(uint32_t lo, uint32_t a) const;
     uint32_t prologue_after(uint32_t a, uint32_t hi) const;
     bool clean_boundary(uint32_t a) const;
+    bool straight_to_return(uint32_t a) const;
+    bool drop_starts_in_branch_tables();
     bool inside_span(uint32_t a) const;  // strictly inside an explored function's [start, end)
     bool sets_up_frame(uint32_t a) const;
     uint32_t leftover_words(uint32_t a) const;

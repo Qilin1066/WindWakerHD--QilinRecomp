@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -75,8 +76,20 @@ std::string_view relocation_name(uint32_t type) {
     }
 }
 
-// No build is recorded yet: the first analysis of the owner's copy adds it.
-const KnownBuild* known_build(std::string_view) { return nullptr; }
+namespace {
+// Recorded from the first analysis (2026-11-21): the European release, as it
+// shipped (title version 0, no update applied).
+constexpr KnownBuild kKnownBuilds[] = {
+    {"f9f461738949a09481dc1a31c01ad27db813c4c6058fdd7d015624a4146bbf0b", "0005000010143600", 0,
+     "The Legend of Zelda: The Wind Waker HD (Europe, WUP-P-BCZP), v0"},
+};
+}  // namespace
+
+const KnownBuild* known_build(std::string_view sha256_hex) {
+    for (const KnownBuild& b : kKnownBuilds)
+        if (b.sha256 == sha256_hex) return &b;
+    return nullptr;
+}
 
 std::expected<Rpx, std::string> Rpx::load(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
@@ -85,6 +98,122 @@ std::expected<Rpx, std::string> Rpx::load(const std::filesystem::path& path) {
     if (in.bad()) return bad("cannot read " + path.string());
     return parse(bytes);
 }
+
+namespace {
+
+// Where the program's own code expects each import section. The file puts
+// them at 0xC0000000 and up, but a linker may have resolved the program's
+// references to them as if they sat elsewhere (Nintendo's puts them just past
+// the code, where the console's loader makes its trampolines), leaving the
+// relocations for the loader to apply. This runtime runs the program as it
+// was linked, applying none, so an import must be where its references
+// already point. Each section's place is read from them: a branch's encoded
+// target, a high/low pair's address, or a word's value, set against the
+// relocation's symbol. All references to one section that point where
+// nothing of the program is must agree on one offset; a section with none
+// stays where it is.
+std::expected<void, std::string> place_imports(Rpx& r) {
+    std::map<unsigned, int64_t> delta;  // by section: where the file has it, less where the code expects it
+    std::map<unsigned, std::string> first;  // what gave each section's delta, for the error
+    // Only a reference to where nothing of the program is counts: one to the
+    // branch itself (bl 0, left for the loader to fill in), or into the
+    // program's code (a trampoline a linker made there), says nothing of
+    // where the section is meant to be.
+    auto in_program = [&](uint32_t a) {
+        for (const RpxSection& sec : r.sections)
+            if ((sec.flags & kShfAlloc) && sec.size && sec.type != kShtRplImports && sec.address < kLoaderBase && sec.contains(a))
+                return true;
+        return false;
+    };
+    auto agree = [&](unsigned section, uint32_t file_address, uint32_t linked, const std::string& what)
+        -> std::expected<void, std::string> {
+        if (in_program(linked) || linked == file_address) return {};
+        const int64_t d = int64_t(file_address) - int64_t(linked);
+        const auto [it, inserted] = delta.emplace(section, d);
+        if (inserted) {
+            first[section] = what;
+        } else if (it->second != d) {
+            return std::unexpected("the program's references to " + r.sections[section].name +
+                                   " don't agree on where it is (" + first[section] + "; " + what + ")");
+        }
+        return {};
+    };
+    auto hex = [](uint32_t v) {
+        char b[12];
+        std::snprintf(b, sizeof b, "%08X", v);
+        return std::string(b);
+    };
+    // High/low pairs, by symbol and addend: the high halves and low halves seen.
+    struct Halves {
+        std::vector<uint16_t> ha, lo;
+        unsigned section = 0;
+        uint32_t target = 0;
+    };
+    std::map<std::pair<uint32_t, int32_t>, Halves> pairs;
+    for (const RpxReloc& rel : r.relocs) {
+        const RpxSymbol& sym = r.symbols[rel.symbol];
+        if (sym.section == 0 || sym.section >= r.sections.size() || r.sections[sym.section].type != kShtRplImports) continue;
+        const uint32_t target = sym.value + static_cast<uint32_t>(rel.addend);
+        const RpxSection* at = r.section_at(rel.offset);
+        if (!at || at->data.empty()) continue;
+        const uint8_t* p = at->data.data() + (rel.offset - at->address);
+        const auto room = at->end() - rel.offset;
+        switch (rel.type) {
+            case 10:  // R_PPC_REL24: the branch's target
+            case 11: {  // R_PPC_REL14
+                if (room < 4) return std::unexpected(std::string("a branch relocation runs off its section"));
+                const uint32_t w = read_be32(p);
+                const uint32_t disp = rel.type == 10 ? static_cast<uint32_t>(static_cast<int32_t>(w << 6) >> 6) & ~3u
+                                                     : static_cast<uint32_t>(static_cast<int16_t>(w & 0xFFFC));
+                const uint32_t encoded = (w & 2) ? disp : rel.offset + disp;
+                if (auto ok = agree(sym.section, target, encoded, "a branch at " + hex(rel.offset)); !ok) return ok;
+                break;
+            }
+            case 1:  // R_PPC_ADDR32: the word's value
+                if (room < 4) return std::unexpected(std::string("a relocation runs off its section"));
+                if (auto ok = agree(sym.section, target, read_be32(p), "a word at " + hex(rel.offset)); !ok) return ok;
+                break;
+            case 4:  // R_PPC_ADDR16_LO
+            case 6: {  // R_PPC_ADDR16_HA
+                if (room < 2) return std::unexpected(std::string("a relocation runs off its section"));
+                Halves& h = pairs[{rel.symbol, rel.addend}];
+                (rel.type == 6 ? h.ha : h.lo).push_back(read_be16(p));
+                h.section = sym.section;
+                h.target = target;
+                break;
+            }
+            default:
+                return std::unexpected("a relocation of type " + std::to_string(rel.type) + " to an import (" + sym.name +
+                                       "), which isn't read yet");
+        }
+    }
+    for (auto& [key, h] : pairs) {
+        std::ranges::sort(h.ha);
+        h.ha.erase(std::unique(h.ha.begin(), h.ha.end()), h.ha.end());
+        std::ranges::sort(h.lo);
+        h.lo.erase(std::unique(h.lo.begin(), h.lo.end()), h.lo.end());
+        if (h.ha.size() != 1 || h.lo.size() != 1)
+            return std::unexpected("the high and low halves of the address of " + r.symbols[key.first].name +
+                                   " don't make one address");
+        const uint32_t linked = (uint32_t(h.ha[0]) << 16) + static_cast<uint32_t>(static_cast<int16_t>(h.lo[0]));
+        if (auto ok = agree(h.section, h.target, linked, "the address of " + r.symbols[key.first].name); !ok) return ok;
+    }
+    for (const auto& [section, d] : delta) {
+        if (d == 0) continue;
+        RpxSection& sec = r.sections[section];
+        const uint32_t to = static_cast<uint32_t>(int64_t(sec.address) - d);
+        for (const RpxSection& other : r.sections)
+            if (other.index != section && (other.flags & kShfAlloc) && other.size && to < other.end() && other.address < to + sec.size)
+                return std::unexpected("the program expects " + sec.name + " at " + hex(to) + ", where " + other.name + " is");
+        sec.address = to;
+        for (RpxSymbol& sym : r.symbols)
+            if (sym.section == section) sym.value = static_cast<uint32_t>(int64_t(sym.value) - d);
+        ++r.imports_placed;
+    }
+    return {};
+}
+
+}  // namespace
 
 std::expected<Rpx, std::string> Rpx::parse(std::span<const uint8_t> file) {
     if (file.size() < kEhdrSize) return bad("too small to be an ELF file");
@@ -294,6 +423,7 @@ std::expected<Rpx, std::string> Rpx::parse(std::span<const uint8_t> file) {
         }
     }
     for (const auto& [type, count] : counts) r.relocation_counts.push_back({type, count});
+    if (auto ok = place_imports(r); !ok) return std::unexpected(ok.error());
 
     if (const RpxSection* at = r.section_at(r.entry); !at || !at->code())
         return bad("the entry point is not in code");

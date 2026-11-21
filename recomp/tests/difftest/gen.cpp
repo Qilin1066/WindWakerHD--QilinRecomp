@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
             for (ppc::Opnd o : s.operands) w |= rng() & ppc::field_mask(o);
             if (s.flags & ppc::kRc) w |= rng() & 1;
             if (s.op == Op::mfspr || s.op == Op::mtspr) {
-                static const unsigned sprs[] = {1, 8, 9, 912, 913, 914, 915, 916, 917, 918, 919};
+                static const unsigned sprs[] = {1, 8, 9, 912, 913, 914, 915, 916, 917, 918, 919, 896, 898, 903};
                 const unsigned n = sprs[rng() % std::size(sprs)];
                 w = (w & ~0x001FF800u) | ((n & 31) << 16) | ((n >> 5) << 11);
             }
@@ -103,6 +103,8 @@ int main(int argc, char** argv) {
                     }
                 } else if (in.ra() == in.rb()) {
                     continue;  // base and index the same register: no one value serves as both
+                } else if ((s.op == Op::lswi || s.op == Op::stswi) && in.ra() == 0) {
+                    continue;  // the address would be 0
                 }
             }
             if (!add(0, {w, kBlr})) return 1;
