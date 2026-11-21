@@ -50,7 +50,8 @@ Before a milestone commit: tests pass, warnings are clean (`QILIN_WERROR`), and 
 
 - The tools read a `.wua` and an RPX, and decode PowerPC. No CFG, no lifter, no runtime, no renderer, no settings menu.
 - Checked: unit tests; the `.wua` reader against the reference ZArchive tool's output (46 files, byte for byte); the build with warnings as errors under Clang 22 (zig) on Linux, and compiled for macOS ARM64 and Windows x64 with the same compiler.
-- Unchecked: everything on the real game; the PowerShell script (written from PunchOutWii's `build-punchout.ps1`, never run); MSVC and GCC 14 (CI's job).
+- CI was green on all six configurations for v0.1.0 (GCC 14, Clang 19, MSVC, Apple Clang; the decoder sweep against binutils).
+- Unchecked: everything on the real game; the PowerShell script (written from PunchOutWii's `build-punchout.ps1`, never run).
 
 ## Next steps, in order
 
