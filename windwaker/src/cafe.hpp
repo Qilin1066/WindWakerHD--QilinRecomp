@@ -22,6 +22,8 @@ void provide_alarms();
 void provide_memory();
 void provide_vpad();
 void provide_fs();
+void provide_dynload();
+void provide_procui();
 
 // The clocks, in timer ticks: since start-up, and since 2000-01-01 (OSGetTime's).
 uint64_t system_ticks();

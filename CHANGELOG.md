@@ -2,6 +2,20 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.7.0] - 2026-11-21
+
+Saves, libraries found by name, and closing the game.
+
+### Added
+- `nn_save`: the save calls over the file system, in each account's save folder (`/vol/save/80000001` for the first) or the title's common one.
+- Dynamic loading (`windwaker/src/dynload.cpp`): `OSDynLoad_Acquire` for the Wii U's system libraries, `OSDynLoad_FindExport` for their functions (any the runtime provides, imported or not; one it doesn't stops the program when called, naming it) and variables, and the rest of `OSDynLoad_*` a program calls.
+- ProcUI (`windwaker/src/procui.cpp`): always in the foreground; closing the window tells the program it is exiting (its exit callbacks, then `PROCUI_STATUS_EXITING`) and gives it up to five seconds to finish. `QILIN_EXIT_AFTER_MS` does the same without a window.
+- The runtime can find any provided function or variable by name (`rt::find_native`, `rt::data_export`) and give a function it lacks an address that stops loudly (`rt::missing_native_address`).
+- Tests: C programs for `nn_save` (with the file system's), dynamic loading (and a missing function called), and ProcUI's main loop.
+
+### Fixed
+- `pack_wua` failed to build with GCC's warnings as errors (CI's GCC jobs for v0.6.0).
+
 ## [0.6.0] - 2026-11-21
 
 The file system.

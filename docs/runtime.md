@@ -48,7 +48,22 @@ Checked by hand (not in CI, which has no display): on a virtual X display with M
 - Every command does its work when called. An `…Async` call then reports it after it returns, as on the console: to the callback its `FSAsyncData` names, run on the runtime's own "app I/O" thread (priority 16), or as a message (`FS_CMD_ASYNC`, carrying the `FSAsyncResult`) on its message queue. The result is kept in the command block's last 0x40 bytes, which only the system uses.
 - An error is returned only if the call's error mask lets it through (`FS_STATUS_END` always is); any other stops the program naming the call, the path and the error, as the console stops with its error screen. A handle that isn't open, a path that runs out of memory or is over 639 bytes, or a buffer that isn't all memory stop it too.
 - Writing anywhere but `/vol/save` is a permission error, as on the console. Sizes and the free space are the host's; the stat's mode bits, owner and times are not filled in yet.
-- `nn_save`, which gives a program its paths under `/vol/save`, is still to do.
+
+`nn_save` (also `fs.cpp`) is the same commands with an account's save folder in front of each path: `/vol/save/<the account's persistent ID>` for accounts 1–12 (account 1 is `80000001`), `/vol/save/common` for 0xFF, the title's shared saves. `SAVEInit` makes `common`, `SAVEInitSaveDir` an account's folder; `SAVEFlushQuota` succeeds at once (the host's files are written as they go). A save call for an account slot outside those stops the program.
+
+### Libraries found by name
+
+`dynload.cpp` provides `OSDynLoad_*`. Nothing is loaded: every library is part of the runtime, so `OSDynLoad_Acquire` gives a handle for any of the Wii U's system libraries (by name, with or without `.rpl`, in any case) and "not found" for anything else, as the console does for a library it hasn't got. `OSDynLoad_FindExport` gives:
+
+- for a function the runtime provides, imported or not, its address in the native range, so a call through the pointer reaches the same code an import does;
+- for a function it doesn't provide yet, an address that stops the program when called, naming the function and its library (as calling an unprovided import does): the console's library has it, so finding it isn't the error;
+- for a variable, the program's own import of it if it has one (one variable either way), else a cell of system memory holding the value the library provides; a variable the runtime has no value for stops the program there.
+
+The allocators a program sets (`OSDynLoad_SetAllocator`, `SetTLSAllocator`) are kept and given back, and not used.
+
+### The foreground and closing
+
+`procui.cpp` provides ProcUI. A program is always in the foreground (nothing here takes it away, as the HOME Menu does on the console) until the player closes the window: the next `ProcUIProcessMessages` then runs the program's exit callbacks (higher priorities first) and returns `PROCUI_STATUS_EXITING`, and the window waits up to five seconds for the program to finish (half a second if it never asks ProcUI). Whether the console releases the foreground (the save callback, the release callbacks) before the exit is not checked yet. `QILIN_EXIT_AFTER_MS=n` closes it after n ms without a window, for tests and scripts.
 
 ### Memory
 
@@ -92,10 +107,13 @@ All in CI on the six configurations:
 - `qilin_cprog_preinit`: a program that makes its own heaps in `__preinit_user`, with its data kept out of them.
 - `qilin_cprog_hang`: a program that would hang must be stopped with the report.
 - `qilin_cprog_fs_folder`, `qilin_cprog_fs_wua`: the file system on a small test title (`windwaker/tests/fs-title` with the program as its `code/`), once as a dump's folder and once packed as a `.wua` by `pack_wua` (ours, for the tests: every block stored uncompressed, which the format allows). Names in any case, reading across the archive's 64 KiB blocks, positions, folders listed, writing refused on the title's volumes; writing, appending, renaming and removing in the save folder, current folders; both ways of being told an asynchronous call's result.
+- `qilin_cprog_fs_*` also check `nn_save`: an account's folder, the common one, the paths as the file system sees them, an asynchronous open.
+- `qilin_cprog_dynload`: libraries by name in any spelling, an unknown one not found, a function the program doesn't import called through its pointer, a variable found being the program's own, one the runtime lacks still found, the allocators. `qilin_cprog_dynmissing`: calling that last one stops the program naming it.
+- `qilin_cprog_procui`: a main loop in the foreground until closed, then told it is exiting, its exit callbacks run once in priority order.
 - `windwaker_format_test`: the formatter's argument passing.
 
 The C programs are committed as RPX files (`windwaker/tests/programs/`) beside their sources; CI rebuilds them with a pinned zig and fails if they differ. They are built by our own ELF-to-RPX converter (`tools/testprog/build.py`): code at `0x02000000` with the function imports right after it, so a call reaches its import directly, and the data imports after the data.
 
 ## Next
 
-In the order the game will ask for them (each stop names the next): the rest of the start-up code's needs (`OSDynLoad`, thread-local storage for the Green Hills compiler's runtime, `nn_save`, ProcUI), then `gx2` and `sndcore2`. The design decisions are in `roadmap-and-design-targets.md`.
+In the order the game will ask for them (each stop names the next): the rest of the start-up code's needs (thread-local storage for the Green Hills compiler's runtime, and whatever the first run names), then `gx2` and `sndcore2`. The design decisions are in `roadmap-and-design-targets.md`.

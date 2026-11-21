@@ -7,7 +7,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WindWakerHDQilinRecomp VERSION 0.6.0 LANGUAGES C CXX)
+project(WindWakerHDQilinRecomp VERSION 0.7.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -247,7 +247,7 @@ endif()
 set(windwaker_warnings "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-;/utf-8;$<$<BOOL:${QILIN_WERROR}>:/WX>,-Wall;-Wextra;-Wpedantic;-Wshadow;$<$<BOOL:${QILIN_WERROR}>:-Werror>>")
 add_library(windwaker_cafe STATIC windwaker/src/boot.cpp windwaker/src/coreinit.cpp
     windwaker/src/guest_format.cpp windwaker/src/kernel.cpp windwaker/src/sync.cpp windwaker/src/alarm.cpp
-    windwaker/src/memory.cpp windwaker/src/input.cpp windwaker/src/vpad.cpp windwaker/src/fs.cpp)
+    windwaker/src/memory.cpp windwaker/src/input.cpp windwaker/src/vpad.cpp windwaker/src/fs.cpp windwaker/src/dynload.cpp windwaker/src/procui.cpp)
 target_include_directories(windwaker_cafe PUBLIC windwaker/src host/include)
 target_link_libraries(windwaker_cafe PUBLIC qilin_rt qilin_game)
 target_compile_options(windwaker_cafe PRIVATE ${windwaker_warnings})
@@ -324,12 +324,13 @@ set_tests_properties(qilin_program_missing PROPERTIES TIMEOUT 30
 # C programs compiled for the Wii U's CPU (tools/testprog: sources, and how
 # the RPX files were made), each checking a part of Cafe OS as the runtime
 # provides it. Each prints "<name>: all passed", or a FAIL line per check.
-foreach(name threads heaps preinit vpad)
+foreach(name threads heaps preinit vpad dynload procui)
     qilin_add_program(qilin_cprog_${name} ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/${name}.rpx 1)
     add_test(NAME qilin_cprog_${name} COMMAND qilin_cprog_${name} ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/${name}.rpx)
     set_tests_properties(qilin_cprog_${name} PROPERTIES TIMEOUT 60
         PASS_REGULAR_EXPRESSION "${name}: all passed" FAIL_REGULAR_EXPRESSION "FAIL|crashed|internal error")
 endforeach()
+set_tests_properties(qilin_cprog_procui PROPERTIES ENVIRONMENT "QILIN_EXIT_AFTER_MS=200")
 # The file system, over a test title's files as a dump's folder and as a .wua
 # (packed here, from windwaker/tests/fs-title and the program).
 add_executable(pack_wua windwaker/tests/pack_wua.cpp)
@@ -357,6 +358,12 @@ foreach(form folder wua)
         ENVIRONMENT "WINDWAKERHD_SAVE_DIR=${CMAKE_CURRENT_BINARY_DIR}/fs-saves-${form}"
         PASS_REGULAR_EXPRESSION "fs: all passed" FAIL_REGULAR_EXPRESSION "FAIL|crashed|internal error")
 endforeach()
+# A function found by name that the runtime has no code for stops the program when called.
+qilin_add_program(qilin_cprog_dynmissing ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/dynmissing.rpx 1)
+add_test(NAME qilin_cprog_dynmissing COMMAND qilin_cprog_dynmissing ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/dynmissing.rpx)
+set_tests_properties(qilin_cprog_dynmissing PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "no native code yet for AXNotARealFunction \\(sndcore2\\), found with OSDynLoad_FindExport, called from"
+    FAIL_REGULAR_EXPRESSION "FAIL")
 # A program that would hang on the console must be stopped, naming the waits.
 qilin_add_program(qilin_cprog_hang ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/hang.rpx 1)
 add_test(NAME qilin_cprog_hang COMMAND qilin_cprog_hang ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/hang.rpx)
