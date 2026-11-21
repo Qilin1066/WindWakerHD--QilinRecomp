@@ -14,6 +14,8 @@
 //   qilin cfg     <game> [--json out.json]   function discovery + control flow, summary
 //   qilin coverage <game> [--list]           word accounting of the code: code / padding / dead / unknown
 //   qilin suspects <game>                    functions with problems, for review
+//   qilin lift    <game> -o <dir> [--files n]   every function as C++ (or a stub saying why not),
+//                                            every imported function as a thunk; keep out of git
 //   qilin wua     <file.wua>                 what a .wua archive holds
 //   qilin extract <file.wua> -o <folder> [--only prefix]
 //                                            its files (or those under a prefix) written out
@@ -27,6 +29,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -40,7 +43,9 @@
 #include "cfg.hpp"
 #include "decoder.hpp"
 #include "image.hpp"
+#include "lift.hpp"
 #include "rpx.hpp"
+#include "title.hpp"
 #include "wua.hpp"
 
 #ifndef QILIN_VERSION
@@ -69,6 +74,7 @@ int usage() {
                "  qilin cfg     <game> [--json out.json]\n"
                "  qilin coverage <game> [--list]\n"
                "  qilin suspects <game>\n"
+               "  qilin lift    <game> -o <dir> [--files n]\n"
                "  qilin wua     <file.wua>\n"
                "  qilin extract <file.wua> -o <folder> [--only prefix]\n"
                "  qilin --version\n"
@@ -79,7 +85,7 @@ int usage() {
 struct Args {
     std::string command, input;
     std::optional<std::string> out, json, title, only;
-    uint32_t base = 0;
+    uint32_t base = 0, files = 0;
     bool list = false;
 };
 
@@ -110,19 +116,13 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--title") a.title = value();
         else if (arg == "--only") a.only = value();
         else if (arg == "--list") a.list = true;
+        else if (arg == "--files") a.files = parse_u32(value());
         else if (arg.starts_with("-")) throw Failure{std::format("unknown option {}", arg)};
         else if (a.input.empty()) a.input = arg;
         else throw Failure{std::format("unexpected argument {}", arg)};
     }
     if (a.input.empty()) throw Failure{"missing input file"};
     return a;
-}
-
-bool ends_with_nocase(std::string_view s, std::string_view suffix) {
-    return s.size() >= suffix.size() &&
-           std::ranges::equal(s.substr(s.size() - suffix.size()), suffix, [](char x, char y) {
-               return (x >= 'A' && x <= 'Z' ? static_cast<char>(x + 32) : x) == y;
-           });
 }
 
 std::string lower(std::string s) {
@@ -137,48 +137,8 @@ Wua open_wua(const std::string& path) {
     return std::move(*wua);
 }
 
-// The .rpx of a .wua: code/<name>.rpx under a top-level title folder.
-std::vector<uint8_t> rpx_from_wua(const Args& a) {
-    Wua wua = open_wua(a.input);
-    std::vector<const Wua::Entry*> found;
-    for (const Wua::Entry& e : wua.entries()) {
-        if (!e.file || !ends_with_nocase(e.path, ".rpx")) continue;
-        const size_t first = e.path.find('/');
-        if (first == e.path.npos || e.path.find('/', first + 1) != e.path.rfind('/')) continue;
-        if (!ends_with_nocase(e.path.substr(0, e.path.rfind('/')), "/code")) continue;
-        if (a.title && e.path.substr(0, first) != *a.title) continue;
-        found.push_back(&e);
-    }
-    if (found.empty()) throw Failure{std::format("{}: no <title>/code/*.rpx inside", a.input)};
-    if (found.size() > 1) {
-        std::string list;
-        for (const Wua::Entry* e : found) list += "\n  " + e->path;
-        throw Failure{std::format("{}: more than one executable; choose its folder with --title:{}", a.input, list)};
-    }
-    auto bytes = wua.read(*found[0]);
-    if (!bytes) throw Failure{std::format("{}: {}", a.input, bytes.error())};
-    return std::move(*bytes);
-}
-
 Rpx load_game(const Args& a) {
-    std::expected<Rpx, std::string> rpx = std::unexpected(std::string());
-    std::error_code ec;
-    if (fs::is_directory(a.input, ec)) {
-        // A dump's folder (code/, content/, meta/), or code/ itself.
-        fs::path code = fs::path(a.input) / "code";
-        if (!fs::is_directory(code, ec)) code = a.input;
-        std::vector<fs::path> found;
-        for (const auto& entry : fs::directory_iterator(code))
-            if (entry.is_regular_file() && ends_with_nocase(entry.path().filename().string(), ".rpx"))
-                found.push_back(entry.path());
-        if (found.size() != 1)
-            throw Failure{std::format("{}: expected one .rpx in {}, found {}", a.input, code.string(), found.size())};
-        rpx = Rpx::load(found[0]);
-    } else if (ends_with_nocase(a.input, ".wua")) {
-        rpx = Rpx::parse(rpx_from_wua(a));
-    } else {
-        rpx = Rpx::load(a.input);
-    }
+    auto rpx = load_game_rpx(a.input, a.title.value_or(""));
     if (!rpx) throw Failure{std::format("{}: {}", a.input, rpx.error())};
     return std::move(*rpx);
 }
@@ -308,6 +268,8 @@ int cmd_cfg(const Args& a) {
     std::print("{}", cfg.summary());
     std::println("from the executable's own tables: {} function symbols, {} relocated pointers in data ({} of them not already the linked value)",
                  image.function_symbols.size(), image.pointer_sites.size(), image.relocations_applied);
+    std::println("{} imports; relocated branches that go through code of the program: {}; with a target the instruction does not encode: {}",
+                 image.imports.size(), image.branches_through_code, image.branch_mismatches.size());
     if (a.json) {
         std::ofstream f(*a.json, std::ios::binary);
         if (!(f << cfg.to_json())) throw Failure{std::format("cannot write {}", *a.json)};
@@ -342,6 +304,129 @@ int cmd_suspects(const Args& a) {
     std::string rejected;
     for (uint32_t r : cfg.rejected()) rejected += std::format(" {:08X}", r);
     std::println("{} suspects; rejected starts: {}{}", cfg.suspects().size(), cfg.rejected().size(), rejected);
+    return 0;
+}
+
+// A C++ string literal holding s.
+std::string cpp_string(std::string_view s) {
+    std::string q = "\"";
+    for (unsigned char ch : s) {
+        if (ch == '"' || ch == '\\') q += '\\', q += static_cast<char>(ch);
+        else if (ch < 0x20 || ch >= 0x7F) q += std::format("\\{:03o}", ch);
+        else q += static_cast<char>(ch);
+    }
+    return q + "\"";
+}
+
+// Every function, lifted to C++ if the lifter covers all of it, else a stub
+// that traps with the reason; every imported function as a thunk into the
+// runtime's registry. Writes functions.hpp, lifted_NNN.cpp, table.cpp and
+// unlifted.txt into the -o directory.
+int cmd_lift(const Args& a) {
+    if (!a.out) throw Failure{"lift needs -o <directory>"};
+    const Image image = load_image(a);
+    if (!image.branch_mismatches.empty())
+        throw Failure{std::format("{}: {} branches whose relocation gives another target than the instruction (the first at "
+                                  "{:08X}, to {:08X}): the lifter does not read branch targets from relocations yet",
+                                  a.input, image.branch_mismatches.size(), image.branch_mismatches[0].first,
+                                  image.branch_mismatches[0].second)};
+    Cfg cfg(image);
+    cfg.run();
+    const fs::path dir = *a.out;
+    fs::create_directories(dir);
+    // A file whose text is unchanged is left alone, so a build after an update
+    // recompiles only what the update changed.
+    auto write = [&](const std::string& name, const std::string& text) {
+        {
+            std::ifstream old(dir / name, std::ios::binary);
+            if (old && std::string(std::istreambuf_iterator<char>(old), {}) == text) return;
+        }
+        std::ofstream f(dir / name, std::ios::binary);
+        if (!(f << text)) throw Failure{std::format("cannot write {}", (dir / name).string())};
+    };
+
+    const auto& functions = cfg.functions();
+    for (const ImageImport& m : image.imports)
+        if (functions.contains(m.address)) throw Failure{std::format("import {} is at the address of a function", m.name)};
+    const size_t total = functions.size();
+    const size_t kChunk = a.files ? std::max<size_t>(1, (total + a.files - 1) / a.files) : 400;
+    std::string header =
+        "// Generated by qilin lift from the game's executable: do not edit, do not commit.\n"
+        "#pragma once\n#include \"qilin/rt/system.hpp\"\n\nnamespace qilin::gen {\n"
+        "extern const ::qilin::rt::Program kProgram;\n\n";
+    // The function table: lifted functions and import thunks, by address.
+    std::map<uint32_t, std::string> table;
+    std::string imports_table, thunks = "// Imported functions: each is a thunk into the runtime's registry.\n";
+    size_t import_functions = 0;
+    for (const ImageImport& m : image.imports) {
+        imports_table += std::format("    {{0x{:08X}u, {}, {}, {}}},\n", m.address, cpp_string(m.library), cpp_string(m.name),
+                                     m.data ? "true" : "false");
+        if (m.data) continue;
+        ++import_functions;
+        header += std::format("void {}(::qilin::rt::Cpu& c);  // {} ({})\n", fn_name(m.address), m.name, m.library);
+        thunks += std::format("void {}(Cpu& c) {{ c.hooks->replaced(c, 0x{:08X}u); }}  // {}\n", fn_name(m.address), m.address,
+                              m.name);
+        table[m.address] = fn_name(m.address);
+    }
+    std::string chunk, unlifted;
+    std::map<std::string, size_t> reasons;
+    size_t lifted = 0, stubs = 0, lifted_insns = 0, n = 0, files = 0;
+    auto flush = [&] {
+        if (chunk.empty() && !a.files) return;
+        write(std::format("lifted_{:03}.cpp", files++),
+              "// Generated by qilin lift: do not edit, do not commit.\n#include \"functions.hpp\"\n\n"
+              "namespace qilin::gen {\nusing namespace ::qilin::rt;\n\n" + chunk + "}  // namespace qilin::gen\n");
+        chunk.clear();
+    };
+    for (const auto& [start, f] : functions) {
+        header += std::format("void {}(::qilin::rt::Cpu& c);\n", fn_name(start));
+        table[start] = fn_name(start);
+        LiftInput input = lift_input(cfg, f);
+        input.is_function = [&](uint32_t t) {
+            if (functions.contains(t)) return true;
+            const ImageImport* m = image.import_at(t);
+            return m && !m->data;
+        };
+        const Lifted l = lift(input);
+        if (l.ok) {
+            chunk += l.code + "\n";
+            ++lifted;
+            lifted_insns += f.insns.size();
+        } else {
+            chunk += std::format("void {}(Cpu& c) {{ c.hooks->trap(c, 0x{:08X}u, \"not lifted: {} at {:08X}\"); }}\n\n",
+                                 fn_name(start), start, l.why, l.why_at);
+            unlifted += std::format("{:08X} {} at {:08X}\n", start, l.why, l.why_at);
+            ++reasons[l.why];
+            ++stubs;
+        }
+        if (++n % kChunk == 0) flush();
+    }
+    if (!chunk.empty()) flush();
+    while (a.files && files < a.files) flush();  // empty files, so the build's list of them is fixed
+    if (a.files && files != a.files) throw Failure{std::format("{} functions don't fit {} files", n, a.files)};
+    header += "}  // namespace qilin::gen\n";
+    std::string t = "// Generated by qilin lift: every function and import, by address.\n#include \"functions.hpp\"\n\n"
+                    "namespace qilin::gen {\nusing namespace ::qilin::rt;\n\n" + thunks + "\nnamespace {\nconst FunctionEntry kFunctions[] = {\n";
+    for (const auto& [address, name] : table) t += std::format("    {{0x{:08X}u, {}}},\n", address, name);
+    t += "};\n";
+    // An array can't be empty: a program with no imports gets one unused entry.
+    t += "const ImportEntry kImports[] = {\n" + imports_table + (image.imports.empty() ? "    {0u, \"\", \"\", true},\n" : "") + "};\n";
+    t += std::format("}}  // namespace\n\nextern const Program kProgram = {{\n    {{kFunctions, {}}},\n    {{kImports, {}}},\n    {},\n}};\n"
+                     "}}  // namespace qilin::gen\n",
+                     table.size(), image.imports.size(), cpp_string(image.sha256));
+    write("functions.hpp", header);
+    write("table.cpp", t);
+    write("unlifted.txt", unlifted);
+
+    size_t insns = 0;
+    for (const auto& [start, f] : functions) insns += f.insns.size();
+    std::println("{} functions: {} lifted ({}), {} stubs; {} of {} instructions lifted ({}); {} imported functions; {} files",
+                 n, lifted, percent(lifted, n, 1), stubs, lifted_insns, insns, percent(lifted_insns, insns, 1),
+                 import_functions, files + 3);
+    std::vector<std::pair<size_t, std::string>> by;
+    for (const auto& [why, k] : reasons) by.emplace_back(k, why);
+    std::ranges::sort(by, std::greater{});
+    for (size_t k = 0; k < by.size() && k < 15; ++k) std::println("  {:6} {}", by[k].first, by[k].second);
     return 0;
 }
 
@@ -424,6 +509,7 @@ int main(int argc, char** argv) {
         if (a.command == "cfg") return cmd_cfg(a);
         if (a.command == "coverage") return cmd_coverage(a);
         if (a.command == "suspects") return cmd_suspects(a);
+        if (a.command == "lift") return cmd_lift(a);
         if (a.command == "wua") return cmd_wua(a);
         if (a.command == "extract") return cmd_extract(a);
         return usage();

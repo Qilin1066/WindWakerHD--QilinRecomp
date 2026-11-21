@@ -112,6 +112,7 @@ Invoke-Step "The executable" $qilin @("info", $Game, "--json", (Join-Path $out "
 Save-Output "Its imports" $qilin @("imports", $Game) (Join-Path $out "imports.txt")
 Invoke-Step "Its symbols" $qilin @("symbols", $Game, "-o", (Join-Path $out "symbols.txt"))
 Save-Output "Its instruction profile" $qilin @("profile", $Game) (Join-Path $out "profile.txt")
+Save-Output "Its functions and control flow (this one can take a few minutes)" $qilin @("cfg", $Game) (Join-Path $out "cfg.txt")
 
 Write-Host ""
 Write-Host "Done. The results are in $out" -ForegroundColor Green

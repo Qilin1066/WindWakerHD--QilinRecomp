@@ -1,6 +1,6 @@
 # RPX analysis
 
-How to get the game's executable, what an RPX is, and what `qilin` reads from it. The numbers for the owner's copy (hash, sections, imports) are recorded here once the first analysis has run on it: v0.1.0 has the loader and its tests, not yet those results.
+How to get the game's executable, what an RPX is, and what `qilin` reads from it. The numbers for the owner's copy (hash, sections, imports) are recorded here once the first analysis has run on it: so far there is the loader and its checks, not yet those results.
 
 ## Getting the executable
 
@@ -43,4 +43,4 @@ Their output is derived from the game: keep it out of the repository (`.gitignor
 
 - The `.wua` reader extracts, byte for byte, an archive of 46 files written by the format's reference tool (compressed and stored blocks, a file across blocks, an empty file, a 140-character name).
 - The zlib decoder is tested on zlib's own output (dynamic and fixed Huffman blocks, stored blocks) and on damage: any flipped bit in a stream is either refused or lies in the unused bits after the last block.
-- The RPX loader is tested on a synthetic executable built by the tests. **It has not yet met a real RPX**: the first run on the owner's copy is the real test, and anything it gets wrong is a loud error (a CRC that doesn't match, a table that points outside itself), not a quiet one.
+- The RPX loader is tested on a synthetic executable built by the tests, and was checked (v0.2.0) on a file made by an independent tool: a C program compiled for the 750 by Clang and converted by wut's `elf2rpl` (the homebrew toolchain's, run as it is; not read, not in the repository). Every section inflated and matched its CRC-32; the file information, the import section's layout (a count, a signature, the library's name, then one eight-byte slot per import), the symbols and the relocations read as expected. **It has not yet met the game's own RPX**, which a different linker made: anything it gets wrong there is a loud error (a CRC that doesn't match, a table that points outside itself), not a quiet one.

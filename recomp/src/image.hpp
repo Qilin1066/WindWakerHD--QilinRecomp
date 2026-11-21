@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "rpx.hpp"
@@ -27,6 +28,14 @@ struct ImageSection {
     uint32_t end() const { return address + size; }
     bool contains(uint32_t a) const { return a >= address && a - address < size; }
     const std::string& name() const { return label; }
+};
+
+// A function or object the program takes from a Cafe OS library. Its address
+// is the import's own slot in the executable: what a pointer to it holds.
+struct ImageImport {
+    uint32_t address = 0;
+    std::string library, name;
+    bool data = false;
 };
 
 class Image {
@@ -54,6 +63,18 @@ public:
     // gives at the linked base (they are set to it): expected to be 0.
     uint64_t relocations_applied = 0;
     bool may_hold_pointer(uint32_t a) const;
+
+    std::vector<ImageImport> imports;  // sorted by address
+    const ImageImport* import_at(uint32_t a) const;
+    // Branches whose relocation gives a target other than the one encoded in
+    // the instruction. Those that go to other code of the program (a linker's
+    // trampoline) are counted; the rest are listed (site, target): the CFG
+    // pass and the lifter read targets from the instructions, so until they
+    // take relocations into account, a program with any is refused by
+    // `qilin lift`.
+    uint64_t branches_through_code = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> branch_mismatches;
+    std::string sha256;  // of the RPX
 
     bool mapped(uint32_t a, uint32_t n = 1) const;
     uint8_t u8(uint32_t a) const;

@@ -38,6 +38,42 @@ Image::Image(const Rpx& rpx) : entry(rpx.entry) {
     }
     std::ranges::sort(pointer_sites);
     pointer_sites.erase(std::unique(pointer_sites.begin(), pointer_sites.end()), pointer_sites.end());
+
+    sha256 = rpx.sha256;
+    for (const RpxImport& m : rpx.imports) {
+        const RpxSection& sec = rpx.sections[m.section];
+        for (const RpxSymbol& sym : rpx.symbols) {
+            if (sym.section != m.section || sym.type == 3 || sym.name.empty()) continue;
+            if (!sec.contains(sym.value)) throw ImageError("an import outside its section: " + sym.name);
+            imports.push_back({sym.value, m.library, sym.name, m.data});
+        }
+    }
+    std::ranges::sort(imports, {}, &ImageImport::address);
+    for (size_t i = 1; i < imports.size(); ++i)
+        if (imports[i - 1].address == imports[i].address)
+            throw ImageError("two imports at one address: " + imports[i - 1].name + ", " + imports[i].name);
+
+    // Branch relocations: the target encoded in the instruction should be the
+    // one the relocation gives.
+    for (const RpxReloc& r : rpx.relocs) {
+        if (r.type != 10 && r.type != 11) continue;  // R_PPC_REL24, R_PPC_REL14
+        if (!text_section_at(r.offset) || r.offset % 4) throw ImageError("a branch relocation outside the code");
+        const uint32_t target = rpx.symbols[r.symbol].value + static_cast<uint32_t>(r.addend);
+        const uint32_t word = u32(r.offset);
+        const uint32_t encoded = r.type == 10 ? r.offset + (static_cast<uint32_t>(static_cast<int32_t>(word << 6) >> 6) & ~3u)
+                                              : r.offset + (static_cast<uint32_t>(static_cast<int16_t>(word & 0xFFFC)));
+        if (encoded == target) continue;
+        // A branch the linker routed through code of its own (a trampoline in
+        // the program's code that goes on to the target) is as good as direct:
+        // the code it goes through is analysed and lifted like any other.
+        if (encoded != r.offset && encoded != r.offset + 4 && text_section_at(encoded)) ++branches_through_code;
+        else branch_mismatches.emplace_back(r.offset, target);
+    }
+}
+
+const ImageImport* Image::import_at(uint32_t a) const {
+    const auto it = std::ranges::lower_bound(imports, a, {}, &ImageImport::address);
+    return it != imports.end() && it->address == a ? &*it : nullptr;
 }
 
 bool Image::may_hold_pointer(uint32_t a) const {
