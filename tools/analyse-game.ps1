@@ -90,6 +90,18 @@ if (-not $Game -or -not (Test-Path $Game)) {
     $Game = $dialog.FileName
 }
 
+# A build folder made before the project folder moved can't be reused: CMake
+# refuses it. Its build is thrown away (it's remade); the game's path is kept.
+$cache = Join-Path $build "CMakeCache.txt"
+if (Test-Path $cache) {
+    $made = Select-String -Path $cache -Pattern '^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$' | Select-Object -First 1
+    $here = ($root -replace '\\', '/').TrimEnd('/')
+    if ($made -and ($made.Matches[0].Groups[1].Value.TrimEnd('/') -ne $here)) {
+        Write-Host "The project folder has moved since the last build; building afresh." -ForegroundColor Yellow
+        Get-ChildItem -Path $build -Force | Where-Object { $_.Name -ne "game-path.txt" } | Remove-Item -Recurse -Force
+    }
+}
+
 $configure = @("-S", $root, "-B", $build)
 if ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
