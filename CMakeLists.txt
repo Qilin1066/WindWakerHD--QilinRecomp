@@ -7,7 +7,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WindWakerHDQilinRecomp VERSION 0.4.0 LANGUAGES C CXX)
+project(WindWakerHDQilinRecomp VERSION 0.5.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -244,7 +244,7 @@ endif()
 # ---- The game's runtime: everything in windwakerhd but the code lifted from the RPX ----
 set(windwaker_runtime_sources windwaker/src/main.cpp windwaker/src/boot.cpp windwaker/src/coreinit.cpp
     windwaker/src/guest_format.cpp windwaker/src/kernel.cpp windwaker/src/sync.cpp windwaker/src/alarm.cpp
-    windwaker/src/memory.cpp)
+    windwaker/src/memory.cpp windwaker/src/input.cpp windwaker/src/vpad.cpp)
 
 # With the window: the settings file and menu (and the host layer, SDL3, Dear ImGui).
 set(windwaker_window_sources windwaker/src/settings.cpp windwaker/src/menu.cpp)
@@ -277,7 +277,7 @@ function(qilin_add_program target game files)
         list(APPEND sources ${windwaker_window_sources})
     endif()
     add_executable(${target} ${sources} ${gen_sources})
-    target_include_directories(${target} PRIVATE windwaker/src ${gen})
+    target_include_directories(${target} PRIVATE windwaker/src host/include ${gen})
     target_link_libraries(${target} PRIVATE qilin_rt qilin_game)
     target_compile_definitions(${target} PRIVATE QILIN_GAME_NAME="${target}" WINDWAKERHD_VERSION="${PROJECT_VERSION}")
     if(arg_WINDOW)
@@ -327,7 +327,7 @@ set_tests_properties(qilin_program_missing PROPERTIES TIMEOUT 30
 # C programs compiled for the Wii U's CPU (tools/testprog: sources, and how
 # the RPX files were made), each checking a part of Cafe OS as the runtime
 # provides it. Each prints "<name>: all passed", or a FAIL line per check.
-foreach(name threads heaps preinit)
+foreach(name threads heaps preinit vpad)
     qilin_add_program(qilin_cprog_${name} ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/${name}.rpx 1)
     add_test(NAME qilin_cprog_${name} COMMAND qilin_cprog_${name} ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/${name}.rpx)
     set_tests_properties(qilin_cprog_${name} PROPERTIES TIMEOUT 60
@@ -340,7 +340,7 @@ set_tests_properties(qilin_cprog_hang PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "every guest thread is waiting(.|\n)*for OSLockMutex(.|\n)*for OSWaitEvent")
 
 # The settings file: the defaults written, read back the same, and bad lines refused by number.
-add_executable(windwaker_settings_test windwaker/tests/settings_test.cpp windwaker/src/settings.cpp)
+add_executable(windwaker_settings_test windwaker/tests/settings_test.cpp windwaker/src/settings.cpp windwaker/src/input.cpp)
 target_include_directories(windwaker_settings_test PRIVATE windwaker/src host/include)
 target_link_libraries(windwaker_settings_test PRIVATE qilin_rt qilin_warnings)
 add_test(NAME windwaker_settings_test COMMAND windwaker_settings_test)

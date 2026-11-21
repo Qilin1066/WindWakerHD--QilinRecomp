@@ -2,6 +2,18 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.5.0] - 2026-11-21
+
+The GamePad's input.
+
+### Added
+- `vpad` (`windwaker/src/vpad.cpp`): `VPADRead` with the buttons, both sticks and the touch screen from the player's controller and keyboard through the bindings (`input.*`), the touch screen's calibration, rumble, and the GamePad's screen mode. The motion sensors read as a GamePad held still (aiming by motion is still to design).
+- Tests: the bindings make the right GamePad state (buttons by where they sit, keys pushing a stick all the way, two directions clamped to the circle); a C program reads the GamePad as a game does. Checked by hand on a virtual display: keys pressed in the window reach the program's `VPADRead`.
+
+### Fixed
+- The C test programs are compiled for the 750's floating-point unit (the hard-float ABI); they were built for software floating point, which made a program comparing floats call the compiler's helper functions.
+- A name in `settings.cpp` shadowed another, which GCC rejects with warnings as errors (CI's GCC jobs for v0.4.0).
+
 ## [0.4.0] - 2026-11-21
 
 The window and the settings menu, the same as the other Qilin recomps'. The game draws nothing yet: the window is black until GX2 is in.

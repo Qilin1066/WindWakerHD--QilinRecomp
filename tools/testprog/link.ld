@@ -7,6 +7,7 @@ SECTIONS
     . = 0x02000000;
     .text : { *(.text .text.*) }
     .fimport_coreinit ALIGN(32) : { KEEP(*(.fimport_coreinit)) }
+    .fimport_vpad ALIGN(32) : { KEEP(*(.fimport_vpad)) }
     . = 0x10000000;
     .rodata : { *(.rodata .rodata.*) }
     .data : { *(.data .data.* .sdata .sdata.* .sdata2 .sdata2.*) }

@@ -34,13 +34,24 @@ PROGRAMS = {
     "preinit": {"sources": ["preinit.c"], "exports": ["__preinit_user"], "stack": 0x20000},
     "hang": {"sources": ["hang.c"], "exports": [], "stack": 0x20000},
     "idle": {"sources": ["idle.c"], "exports": [], "stack": 0x20000},
+    "vpad": {"sources": ["vpad.c"], "exports": [], "stack": 0x20000},
 }
 
-# Imports that are variables of coreinit's rather than functions.
+# Imports that are variables rather than functions.
 DATA_IMPORTS = {"MEMAllocFromDefaultHeap", "MEMAllocFromDefaultHeapEx", "MEMFreeToDefaultHeap"}
+# The library an import comes from, by its name's prefix (coreinit otherwise).
+# link.ld has a section for each.
+LIBRARIES = [("VPAD", "vpad")]
+
+
+def library_of(name):
+    for prefix, library in LIBRARIES:
+        if name.startswith(prefix):
+            return library
+    return "coreinit"
 
 CFLAGS = [
-    "-target", "powerpc-freestanding-eabi", "-mcpu=750", "-O2", "-g0", "-std=c11",
+    "-target", "powerpc-freestanding-eabihf", "-mcpu=750", "-O2", "-g0", "-std=c11",
     "-ffreestanding", "-fno-builtin", "-fno-pic", "-fno-stack-protector",
     "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
     "-ffunction-sections", "-fdata-sections", "-Wall", "-Werror",
@@ -98,20 +109,24 @@ def undefined_symbols(obj):
 
 
 def import_stubs(functions, data):
-    """Assembly for the import sections: each a header (a count, a signature,
-    the library's name), then an eight-byte slot for each import."""
+    """Assembly for the import sections, one per library and kind: each a
+    header (a count, a signature, the library's name), then an eight-byte
+    slot for each import."""
     out = []
     for kind, names, flags, typ in (("fimport", functions, "ax", "@function"), ("dimport", data, "aw", "@object")):
-        if not names:
-            continue
-        out.append(f'.section .{kind}_coreinit,"{flags}",@progbits')
-        out.append(".balign 32")
-        out.append(f".long {len(names)}")
-        out.append(".long 0")
-        out.append('.asciz "coreinit"')
-        out.append(".balign 8")
-        for n in sorted(names):
-            out += [f".globl {n}", f".type {n},{typ}", f"{n}:", ".long 0", ".long 0", f".size {n},8"]
+        by_library = {}
+        for n in names:
+            by_library.setdefault(library_of(n), []).append(n)
+        for library in sorted(by_library):
+            group = sorted(by_library[library])
+            out.append(f'.section .{kind}_{library},"{flags}",@progbits')
+            out.append(".balign 32")
+            out.append(f".long {len(group)}")
+            out.append(".long 0")
+            out.append(f'.asciz "{library}"')
+            out.append(".balign 8")
+            for n in group:
+                out += [f".globl {n}", f".type {n},{typ}", f"{n}:", ".long 0", ".long 0", f".size {n},8"]
     return "\n".join(out) + "\n"
 
 
@@ -225,7 +240,7 @@ def build(name, spec, workdir):
     open(stubs, "w").write(import_stubs(sorted(needed - DATA_IMPORTS), sorted(needed & DATA_IMPORTS)))
     stub_obj = os.path.join(workdir, "imports.o")
     # Assembled from the work folder by its own name, so no temporary path ends up in the program.
-    zig("cc", "-target", "powerpc-freestanding-eabi", "-mcpu=750", "-c", "imports.s", "-o", "imports.o", cwd=workdir)
+    zig("cc", "-target", "powerpc-freestanding-eabihf", "-mcpu=750", "-c", "imports.s", "-o", "imports.o", cwd=workdir)
     elf = os.path.join(workdir, name + ".elf")
     keep = [f"--undefined={e}" for e in spec["exports"]]  # exported: kept though nothing calls it
     zig("ld.lld", "-T", os.path.join(HERE, "link.ld"), "--emit-relocs", "--gc-sections", "--build-id=none",

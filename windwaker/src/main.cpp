@@ -31,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+#include "input.hpp"
 #include "kernel.hpp"
 #include "menu.hpp"
 #include "qilin/host/display.hpp"
@@ -93,9 +94,23 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     display.present(1920, 1080, black.data(), 16.0f / 9.0f, 1080);
     Running running{&loaded};
     windwaker::kernel::start_host(program_thread, &running);
+    bool rumbling = false;
     while (!running.done && display.poll()) {
         menu.tick();
         if (menu.quit_requested()) break;
+        // The GamePad, from the controller and the keyboard; nothing while the menu has them.
+        if (menu.is_open()) {
+            windwaker::set_gamepad({});
+        } else {
+            float lx, ly, rx, ry;
+            display.left_stick(lx, ly);
+            display.right_stick(rx, ry);
+            windwaker::set_gamepad(windwaker::compose(
+                settings, display.buttons(), [&](const std::string& key) { return display.key_down(display.key_code(key.c_str())); },
+                lx, ly, rx, ry));
+        }
+        const bool rumble = settings.rumble && windwaker::rumble_on() && !menu.is_open();
+        if (rumble != rumbling) display.rumble(rumbling = rumble);
         display.present_again();
         if (!settings.vsync) std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }

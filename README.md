@@ -6,7 +6,7 @@ A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, 
 
 ## Status
 
-**The game does not run yet, and none of this has met the game's own files.** v0.4.0 has the tools that read the game, the recompiler core, the runtime's first part of Cafe OS (threads on three cores, synchronisation, alarms, heaps), and the window with the same settings menu as the other recomps, all checked on test programs: C programs compiled for the Wii U's CPU go from their RPX to native executables and run. There is no file system, graphics, sound or input yet, so the window stays black.
+**The game does not run yet, and none of this has met the game's own files.** v0.5.0 has the tools that read the game, the recompiler core, the runtime's first part of Cafe OS (threads on three cores, synchronisation, alarms, heaps), the window with the same settings menu as the other recomps, and the GamePad's input, all checked on test programs: C programs compiled for the Wii U's CPU go from their RPX to native executables and run. There is no file system, graphics, sound or input yet, so the window stays black.
 
 | Piece | State |
 |---|---|
@@ -20,7 +20,8 @@ A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, 
 | CI: Linux x64 (GCC 14, Clang 19), Linux ARM64, macOS ARM64 and x64, Windows x64, warnings as errors | ✅ |
 | First analysis of the game: its hash, compiler, the Cafe OS libraries and functions it imports, its symbols | next |
 | The window (SDL3, Vulkan) and the settings menu: Controls (the GamePad's buttons and sticks), Display (picture, refresh, enhancements, the GamePad's screen), Game (language, TV sound); F1 or Esc; the game paused while open | ✅ checked by hand on a virtual display with software Vulkan; built on all six CI configurations |
-| The rest of Cafe OS (files, dynamic loading, GX2 on Vulkan, sound, the GamePad's input) | roadmap steps 3 to 5 |
+| The GamePad's input: buttons, sticks, touch calibration, rumble, from a controller and the keyboard through the bindings | ✅ (motion: held still, for now) |
+| The rest of Cafe OS (files, dynamic loading, GX2 on Vulkan, sound) | roadmap steps 3 to 5 |
 | Resolution, widescreen, high refresh rate | roadmap steps 6 to 8 |
 
 ## Versions and changes

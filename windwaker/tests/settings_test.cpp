@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <string>
 
+#include "input.hpp"
+#include "qilin/host/pad.hpp"
 #include "settings.hpp"
 
 using namespace windwaker;
@@ -56,6 +58,25 @@ int main() {
     check(refused("[controls]\nhome = pad:Guide\n", "line 2:"), "a control the GamePad's settings don't have");
     check(refused("vsync = true\n", "line 1:"), "a key before any section");
     check(refused("[controls]\na = pad:A\na = pad:B\n", "line 3:"), "a control set twice");
+    // The GamePad's state from the bindings (input.hpp).
+    {
+        const auto keys = [](std::initializer_list<const char*> held) {
+            return [held](const std::string& k) {
+                for (const char* h : held)
+                    if (k == h) return true;
+                return false;
+            };
+        };
+        GamePadInput in = compose(d, qilin::host::kPadB | qilin::host::kPadLT, keys({"Q", "W"}), 0.0f, 0.0f, 0.5f, 0.25f);
+        check(in.hold == (vpad::kA | vpad::kZL | vpad::kL), "buttons: pad B is A, pad LT is ZL, Q is L");
+        check(in.ly == 1.0f && in.lx == 0.0f, "W pushes the left stick up");
+        check(in.rx == 0.5f && in.ry == 0.25f, "the controller's right stick as it is");
+        in = compose(d, 0, keys({"W", "D"}), 0.0f, 0.0f, 0.0f, 0.0f);
+        check(in.lx > 0.70f && in.lx < 0.71f && in.ly > 0.70f && in.ly < 0.71f, "two directions: clamped to the circle");
+        in = compose(d, qilin::host::kPadLeft | qilin::host::kPadClick, keys({}), 0.0f, 0.0f, 0.0f, 0.0f);
+        check(in.hold == vpad::kLeft, "the D-pad; the mouse is bound to nothing by default");
+        check(vpad_bit(kCtlStickL) == vpad::kStickL && vpad_bit(kCtlLeftUp) == 0, "bits");
+    }
     if (failures) return 1;
     std::puts("settings_test: all passed");
     return 0;

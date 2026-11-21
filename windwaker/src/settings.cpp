@@ -299,9 +299,9 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
         }
         if (section == "console") {
             const auto one_of = [&](std::string& to, const auto& names, const char* list) {
-                for (const char* n : names)
-                    if (v == n) {
-                        to = n;
+                for (const char* candidate : names)
+                    if (v == candidate) {
+                        to = candidate;
                         return true;
                     }
                 return fail(name + " is one of: " + list);
