@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 
 #include "gx2.hpp"
 #include "qilin/host/display.hpp"
@@ -17,7 +18,8 @@ namespace windwaker {
 
 class Renderer {
 public:
-    explicit Renderer(qilin::host::Gpu& gpu);
+    // `shader_file`: the build's translated shaders (shader_blob.hpp).
+    Renderer(qilin::host::Gpu& gpu, const std::string& shader_file);
     ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
@@ -31,6 +33,7 @@ public:
     struct Pictures {
         qilin::host::Display::Drawn tv, drc;
         uint64_t frame = 0;
+        uint64_t draws = 0;  // draws carried out in it
     };
     Pictures latest() const;
 

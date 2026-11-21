@@ -14,4 +14,7 @@ namespace qilin::host {
 // if missing.
 std::filesystem::path user_folder();
 
+// The folder the executable is in (what the build put beside it).
+std::filesystem::path program_folder();
+
 }  // namespace qilin::host

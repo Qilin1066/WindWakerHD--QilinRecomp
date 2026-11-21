@@ -257,9 +257,12 @@ std::vector<Command>& target(size_t core) {
 }
 
 void record(rt::Cpu& c, const char* name) {
-    Command k{name, {}, {}, {}};
+    Command k{name, {}, {}, {}, {}};
     std::memcpy(k.r, &c.r[3], sizeof k.r);
     for (int i = 0; i < 8; ++i) k.f[i] = c.ps0[1 + i];
+    // Integer arguments past the eighth are in the caller's parameter area, from 8(r1).
+    if (const std::string_view n = name; n == "GX2SetDepthStencilControl" || n == "GX2SetPolygonControl")
+        for (uint32_t i = 0; i < 5; ++i) k.stack[i] = rt::peek32(c.r[1] + 8 + 4 * i);
     // GX2Set{Vertex,Pixel,Geometry}UniformReg(offset, count, values): the
     // values go into the command buffer at the call.
     if (std::string_view(name).ends_with("UniformReg")) {
@@ -295,6 +298,14 @@ void record(rt::Cpu& c, const char* name) {
         {"GX2SetVertexShader", {3, 0}, {0x134, 0}},
         {"GX2SetPixelShader", {3, 0}, {0xE8, 0}},
         {"GX2SetGeometryShader", {3, 0}, {0xB0, 0}},
+        // The register structures (GX2Set*Reg): Latte's registers as the game made them.
+        {"GX2SetAlphaTestReg", {3, 0}, {8, 0}},
+        {"GX2SetBlendConstantColorReg", {3, 0}, {16, 0}},
+        {"GX2SetBlendControlReg", {3, 0}, {8, 0}},
+        {"GX2SetColorControlReg", {3, 0}, {4, 0}},
+        {"GX2SetDepthStencilControlReg", {3, 0}, {4, 0}},
+        {"GX2SetPolygonControlReg", {3, 0}, {4, 0}},
+        {"GX2SetPolygonOffsetReg", {3, 0}, {20, 0}},
     };
     for (const Copied& w : kCopied) {
         if (std::string_view(name) != w.call) continue;
@@ -407,7 +418,7 @@ void GX2GetContextStateDisplayList(rt::Cpu& c) {
     const uint32_t state = c.r[3];
     {
         const std::lock_guard g(g_mutex);
-        Command k{kSetContextState, {}, {}, {}};
+        Command k{kSetContextState, {}, {}, {}, {}};
         k.r[0] = state;
         g_lists[state].commands = {k};
     }

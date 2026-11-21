@@ -1,6 +1,8 @@
 // Where this port keeps what it writes (paths.hpp).
 #include "qilin/host/paths.hpp"
 
+#include <SDL3/SDL.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <system_error>
@@ -40,6 +42,11 @@ std::filesystem::path user_folder() {
         return p;
     }();
     return folder;
+}
+
+std::filesystem::path program_folder() {
+    const char* base = SDL_GetBasePath();  // SDL's own string, kept by SDL
+    return base ? std::filesystem::path(base) : std::filesystem::current_path();
 }
 
 }  // namespace qilin::host

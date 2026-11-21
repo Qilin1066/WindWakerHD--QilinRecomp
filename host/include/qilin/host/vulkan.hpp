@@ -39,6 +39,9 @@ struct Gpu {
     // approximates without them, and says so once): GX's logic ops, its line
     // widths and its point sizes.
     bool logic_op = false, wide_lines = false, large_points = false;
+    // A different blend state for each colour attachment (where it's off,
+    // every attachment blends as the first does).
+    bool independent_blend = false;
     float max_line_width = 1.0f, max_point_size = 1.0f;
     // VK_KHR_present_id + VK_KHR_present_wait: the display can wait until a
     // frame is on screen, to keep at most one queued behind it (latency).
