@@ -32,6 +32,7 @@
 #endif
 #if QILIN_WINDOW
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <thread>
 #include <vector>
@@ -39,6 +40,7 @@
 #include "input.hpp"
 #include "kernel.hpp"
 #include "menu.hpp"
+#include "renderer.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/pad.hpp"
@@ -96,6 +98,25 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     host::Display display(o);
     qilin::rt::log("graphics device: %s", display.device_name().c_str());
     windwaker::Menu menu(display, settings, folder);
+    // The renderer, called at each of the program's swaps; detached (under
+    // the lock, so no frame is half done) before it goes.
+    static std::mutex renderer_mutex;
+    static windwaker::Renderer* renderer_now = nullptr;
+    windwaker::Renderer renderer(display.gpu());
+    {
+        const std::lock_guard g(renderer_mutex);
+        renderer_now = &renderer;
+    }
+    windwaker::gx2::set_renderer([](const windwaker::gx2::Frame& f) {
+        const std::lock_guard g(renderer_mutex);
+        if (renderer_now) renderer_now->render(f);
+    });
+    struct Detach {
+        ~Detach() {
+            const std::lock_guard g(renderer_mutex);
+            renderer_now = nullptr;
+        }
+    } detach;
     // The game's sound (AX's mix), to the default playback device; mono if
     // the settings' TV sound says so.
     static host::AudioOut audio;
@@ -201,7 +222,15 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         if (rumble != rumbling) display.rumble(rumbling = rumble);
         display.set_inset(screen == GamePadScreen::inset ? float(settings.gamepad_size) / 100.0f : 0.0f);
         const int now = int(screen) * 2 + (pad_in_front ? 1 : 0);
-        if (now != shown || swaps != shown_swap) {
+        const windwaker::Renderer::Pictures pics = renderer.latest();
+        if (pics.tv.image && (now != shown || pics.frame != shown_swap)) {
+            // The pictures the renderer made (the GamePad's, once it has one).
+            shown_swap = pics.frame;
+            if (pad_in_front && pics.drc.image) display.present_image(pics.drc.image, pics.drc.view, pics.drc.width, pics.drc.height, pics.drc.aspect, pics.drc.lines);
+            else if (screen == GamePadScreen::inset && pics.drc.image) display.present_images(pics.tv, pics.drc);
+            else display.present_image(pics.tv.image, pics.tv.view, pics.tv.width, pics.tv.height, pics.tv.aspect, pics.tv.lines);
+            shown = now;
+        } else if (!pics.tv.image && (now != shown || swaps != shown_swap)) {
             shown_swap = swaps;
             pixel(tv_pixel, tv_colour);
             pixel(pad_pixel, drc_colour);

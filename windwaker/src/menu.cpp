@@ -100,6 +100,8 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
         return;
     }
     display.set_overlay([this](VkCommandBuffer cb) {
+        // Its font texture's uploads submit to the queue.
+        const std::lock_guard q(qilin::host::queue_mutex());
         if (drawn_) ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
     });
     display.set_event_hook([this](const void* e) { return handle(e); });
@@ -113,6 +115,7 @@ Menu::~Menu() {
     display_.set_overlay(nullptr);
     display_.set_event_hook(nullptr);
     if (vulkan_backend_) {
+        const std::lock_guard q(qilin::host::queue_mutex());
         vkDeviceWaitIdle(display_.gpu().device);
         ImGui_ImplVulkan_Shutdown();
     }

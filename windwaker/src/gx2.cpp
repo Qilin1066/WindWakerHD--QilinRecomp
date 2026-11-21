@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "cafe.hpp"
+#include "gx2.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/system.hpp"
 
@@ -231,11 +232,7 @@ void GX2GPUTimeToCPUTime(rt::Cpu&) {}  // uint64_t in r3:r4 to OSTime in r3:r4: 
 // commands yet: the renderer is the next part (docs/graphics.md). Until
 // then each frame's commands are counted, and the counts logged once a
 // second, so what the game does is visible.
-struct Command {
-    const char* name;
-    uint32_t r[8];   // r3-r10
-    double f[4];     // f1-f4
-};
+using gx2::Command;
 struct Recording {
     std::vector<Command> commands;
 };
@@ -260,9 +257,57 @@ std::vector<Command>& target(size_t core) {
 }
 
 void record(rt::Cpu& c, const char* name) {
-    Command k{name, {}, {}};
+    Command k{name, {}, {}, {}};
     std::memcpy(k.r, &c.r[3], sizeof k.r);
-    for (int i = 0; i < 4; ++i) k.f[i] = c.ps0[1 + i];
+    for (int i = 0; i < 8; ++i) k.f[i] = c.ps0[1 + i];
+    // GX2Set{Vertex,Pixel,Geometry}UniformReg(offset, count, values): the
+    // values go into the command buffer at the call.
+    if (std::string_view(name).ends_with("UniformReg")) {
+        const uint32_t count = c.r[4], values = c.r[5];
+        if (count > 1024 || !rt::mapped(values, count * 4)) rt::fatal(&c, "%s with %u values at %08X", name, count, values);
+        k.data.resize(count);
+        for (uint32_t i = 0; i < count; ++i) k.data[i] = rt::peek32(values + 4 * i);
+    }
+    // The structures it was given (wut's sizes), copied.
+    struct Copied {
+        const char* call;
+        uint8_t arg[2];     // which argument (3: r3), 0: none
+        uint32_t size[2];
+    };
+    static constexpr uint32_t kColour = 0x9C, kDepth = 0xAC, kSurface = 0x74, kTexture = 0x9C, kSampler = 0x0C;
+    static constexpr Copied kCopied[] = {
+        {"GX2ClearColor", {3, 0}, {kColour, 0}},
+        {"GX2ClearBuffersEx", {3, 4}, {kColour, kDepth}},
+        {"GX2ClearDepthStencilEx", {3, 0}, {kDepth, 0}},
+        {"GX2CopyColorBufferToScanBuffer", {3, 0}, {kColour, 0}},
+        {"GX2CopySurface", {3, 6}, {kSurface, kSurface}},
+        {"GX2SetColorBuffer", {3, 0}, {kColour, 0}},
+        {"GX2SetDepthBuffer", {3, 0}, {kDepth, 0}},
+        {"GX2ExpandDepthBuffer", {3, 0}, {kDepth, 0}},
+        {"GX2ExpandAAColorBuffer", {3, 0}, {kColour, 0}},
+        {"GX2SetPixelTexture", {3, 0}, {kTexture, 0}},
+        {"GX2SetVertexTexture", {3, 0}, {kTexture, 0}},
+        {"GX2SetGeometryTexture", {3, 0}, {kTexture, 0}},
+        {"GX2SetPixelSampler", {3, 0}, {kSampler, 0}},
+        {"GX2SetVertexSampler", {3, 0}, {kSampler, 0}},
+        {"GX2SetGeometrySampler", {3, 0}, {kSampler, 0}},
+        {"GX2SetFetchShader", {3, 0}, {0x20, 0}},
+        {"GX2SetVertexShader", {3, 0}, {0x134, 0}},
+        {"GX2SetPixelShader", {3, 0}, {0xE8, 0}},
+        {"GX2SetGeometryShader", {3, 0}, {0xB0, 0}},
+    };
+    for (const Copied& w : kCopied) {
+        if (std::string_view(name) != w.call) continue;
+        for (int i = 0; i < 2; ++i) {
+            if (!w.arg[i]) continue;
+            const uint32_t at = c.r[w.arg[i]];
+            if (!at) continue;
+            if (!rt::mapped(at, w.size[i])) rt::fatal(&c, "%s with a structure at %08X, which isn't memory", name, at);
+            k.structs[i] = static_cast<uint32_t>(k.data.size());
+            for (uint32_t o = 0; o < w.size[i]; o += 4) k.data.push_back(rt::peek32(at + o));
+        }
+        break;
+    }
     const size_t core = calling_core(c);
     const std::lock_guard g(g_mutex);
     target(core).push_back(k);
@@ -362,7 +407,7 @@ void GX2GetContextStateDisplayList(rt::Cpu& c) {
     const uint32_t state = c.r[3];
     {
         const std::lock_guard g(g_mutex);
-        Command k{kSetContextState, {}, {}};
+        Command k{kSetContextState, {}, {}, {}};
         k.r[0] = state;
         g_lists[state].commands = {k};
     }
@@ -641,11 +686,11 @@ void carry_out(const std::vector<Command>& commands) {
     for (const Command& k : commands) {
         const std::string_view name = k.name;
         if (name == "GX2ClearColor") {
-            g_cleared[rt::peek32(k.r[0] + kSurfaceImage)] = rgba(k.f);
+            if (k.has(0)) g_cleared[k.word(0, kSurfaceImage)] = rgba(k.f);
         } else if (name == "GX2ClearBuffersEx") {
-            if (k.r[0]) g_cleared[rt::peek32(k.r[0] + kSurfaceImage)] = rgba(k.f);
+            if (k.has(0)) g_cleared[k.word(0, kSurfaceImage)] = rgba(k.f);
         } else if (name == "GX2CopyColorBufferToScanBuffer") {
-            const auto it = g_cleared.find(rt::peek32(k.r[0] + kSurfaceImage));
+            const auto it = k.has(0) ? g_cleared.find(k.word(0, kSurfaceImage)) : g_cleared.end();
             const uint32_t colour = it != g_cleared.end() ? it->second : 0x000000FF;
             if (k.r[1] & 1) g_tv_colour = colour;  // GX2_SCAN_TARGET_TV
             if (k.r[1] & 4) g_drc_colour = colour; // GX2_SCAN_TARGET_DRC
@@ -654,15 +699,28 @@ void carry_out(const std::vector<Command>& commands) {
 }
 
 // The frame's end: carried out, shown, counted, reported once a second, and cleared.
+void (*g_renderer)(const gx2::Frame&) = nullptr;
 void end_frame() {
-    uint32_t tv, drc;
-    uint64_t frame;
-    {
-        const std::lock_guard g(g_mutex);
-        carry_out(g_frame);
-        tv = g_tv_colour, drc = g_drc_colour, frame = g_frames + 1;
+    if (g_renderer) {
+        gx2::Frame f;
+        {
+            const std::lock_guard g(g_mutex);
+            f.commands = g_frame;
+            f.number = g_frames + 1;
+            if (const auto d = tv_dims(g_tv.mode)) f.tv_width = d->w, f.tv_height = d->h;
+            f.tv_enabled = g_tv.enabled, f.drc_enabled = g_drc.enabled;
+        }
+        g_renderer(f);
+    } else {
+        uint32_t tv, drc;
+        uint64_t frame;
+        {
+            const std::lock_guard g(g_mutex);
+            carry_out(g_frame);
+            tv = g_tv_colour, drc = g_drc_colour, frame = g_frames + 1;
+        }
+        if (g_present) g_present(tv, drc, frame);
     }
-    if (g_present) g_present(tv, drc, frame);
     const std::lock_guard g(g_mutex);
     ++g_frames;
     dump_shaders(g_frame);
@@ -673,7 +731,7 @@ void end_frame() {
         for (const Command& k : g_frame) ++counts[k.name];
         std::string line;
         for (const auto& [name, n] : counts) line += " " + name + " " + std::to_string(n);
-        rt::log("GX2: frame %llu: %zu commands (not drawn yet):%s", static_cast<unsigned long long>(g_frames), g_frame.size(),
+        rt::log(g_renderer ? "GX2: frame %llu: %zu commands:%s" : "GX2: frame %llu: %zu commands (not drawn: no renderer):%s", static_cast<unsigned long long>(g_frames), g_frame.size(),
                 line.c_str());
     }
     g_frame.clear();
@@ -761,5 +819,14 @@ const rt::NativeEntry kGx2[] = {
 void provide_gx2() { rt::provide(kGx2); }
 
 void set_present_sink(void (*sink)(uint32_t tv, uint32_t drc, uint64_t frame)) { g_present = sink; }
+
+namespace gx2 {
+void set_renderer(void (*render)(const Frame&)) { g_renderer = render; }
+std::vector<uint8_t> fetch_streams(uint32_t fetch_shader) {
+    const std::lock_guard g(g_mutex);
+    const auto it = g_fetch.find(fetch_shader);
+    return it == g_fetch.end() ? std::vector<uint8_t>{} : it->second;
+}
+}  // namespace gx2
 
 }  // namespace windwaker
