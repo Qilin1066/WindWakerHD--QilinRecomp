@@ -24,6 +24,7 @@
 // Listings are one line per word: address, word, text ("0200310c 4e800020 bclr 20,lt,0").
 // Exit status is non-zero on any error; nothing fails silently.
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
@@ -78,7 +79,7 @@ int usage() {
                "  qilin lift    <game> -o <dir> [--files n]\n"
                "  qilin wua     <file.wua>\n"
                "  qilin extract <file.wua> -o <folder> [--only prefix]\n"
-               "  qilin assets  <content folder> [--list]\n"
+               "  qilin assets  <content folder> [--list] [--check <QILIN_SHADER_DUMP folder>]\n"
                "  qilin --version\n"
                "options: --title <folder in the .wua>\n");
     return 2;
@@ -86,7 +87,7 @@ int usage() {
 
 struct Args {
     std::string command, input;
-    std::optional<std::string> out, json, title, only;
+    std::optional<std::string> out, json, title, only, check;
     uint32_t base = 0, files = 0;
     bool list = false;
 };
@@ -117,6 +118,7 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--base") a.base = parse_u32(value());
         else if (arg == "--title") a.title = value();
         else if (arg == "--only") a.only = value();
+        else if (arg == "--check") a.check = value();
         else if (arg == "--list") a.list = true;
         else if (arg == "--files") a.files = parse_u32(value());
         else if (arg.starts_with("-")) throw Failure{std::format("unknown option {}", arg)};
@@ -519,6 +521,20 @@ int cmd_assets(const Args& a) {
     std::map<uint32_t, Kind> blocks;
     std::vector<std::string> shader_files, errors;
     uint64_t disk_files = 0, disk_bytes = 0;
+    // Distinct programs by their microcode's FNV-1a hash (the one
+    // QILIN_SHADER_DUMP names its files by), and how many times each kind
+    // turns up.
+    std::map<uint64_t, assets::ShaderKind> programs;
+    std::array<uint64_t, 3> instances{};
+    auto fnv1a = [](std::span<const uint8_t> b) {
+        uint64_t h = 0xCBF29CE484222325ull;
+        for (uint8_t x : b) h = (h ^ x) * 0x100000001B3ull;
+        return h;
+    };
+    auto add_program = [&](const assets::Shader& sh) {
+        programs.emplace(fnv1a(sh.program), sh.kind);
+        ++instances[static_cast<size_t>(sh.kind)];
+    };
 
     std::function<void(const std::string&, std::span<const uint8_t>, int)> visit =
         [&](const std::string& where, std::span<const uint8_t> data, int depth) {
@@ -542,17 +558,29 @@ int cmd_assets(const Args& a) {
             } else if (m == "Gfx2") {
                 auto list = assets::gfx2_blocks(data);
                 if (!list) return errors.push_back(std::format("{}: {}", where, list.error()));
-                bool shaders = false;
                 for (const auto& b : *list) {
                     auto& kb = blocks[b.type];
                     ++kb.count;
                     kb.bytes += b.data.size();
-                    shaders = shaders || b.type == assets::kGfx2VertexProgram || b.type == assets::kGfx2PixelProgram ||
-                              b.type == assets::kGfx2GeometryProgram;
                 }
-                if (shaders) shader_files.push_back(where);
+                auto found = assets::gfx2_shaders(data);
+                if (!found) return errors.push_back(std::format("{}: {}", where, found.error()));
+                if (!found->empty()) shader_files.push_back(where);
+                for (const auto& sh : *found) add_program(sh);
             } else if (m == "BAHS") {
+                auto found = assets::bahs_shaders(data);
+                if (!found) return errors.push_back(std::format("{}: {}", where, found.error()));
                 shader_files.push_back(where);
+                for (const auto& sh : *found) add_program(sh);
+            } else {
+                // GX2's shader files kept inside others (a model's embedded files).
+                const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+                for (size_t at = text.find("Gfx2", 4); at != std::string_view::npos; at = text.find("Gfx2", at + 4)) {
+                    auto found = assets::gfx2_shaders(data.subspan(at));
+                    if (!found) continue;  // the four letters by chance
+                    shader_files.push_back(std::format("{} (at {:#x})", where, at));
+                    for (const auto& sh : *found) add_program(sh);
+                }
             }
         };
 
@@ -579,9 +607,25 @@ int cmd_assets(const Args& a) {
         std::println("\nGX2 shader files' blocks, by type:");
         for (const auto& [t, k] : blocks) std::println("  type {:>2}  {:>6} blocks {:>10} bytes", t, k.count, k.bytes);
     }
-    std::println("\n{} files hold shaders (Gfx2 programs or BAHS archives)", shader_files.size());
+    std::array<uint64_t, 3> distinct{};
+    for (const auto& [h, k] : programs) ++distinct[static_cast<size_t>(k)];
+    std::println("\n{} files hold shaders (Gfx2 files, alone or inside others, and BAHS archives)", shader_files.size());
+    std::println("  programs: {} vertex, {} pixel, {} geometry; distinct: {} vertex, {} pixel, {} geometry", instances[0],
+                 instances[1], instances[2], distinct[0], distinct[1], distinct[2]);
     if (a.list)
         for (const auto& f : shader_files) std::println("  {}", f);
+    if (a.check) {
+        // Every program a run dumped should be among those found here.
+        size_t checked = 0;
+        for (const auto& e : fs::directory_iterator(*a.check)) {
+            std::ifstream in(e.path(), std::ios::binary);
+            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), {});
+            ++checked;
+            if (!programs.contains(fnv1a(bytes)))
+                errors.push_back(std::format("{}: a program the game used that isn't in the files", e.path().filename().string()));
+        }
+        std::println("checked {} dumped programs against them", checked);
+    }
     for (const auto& e : errors) std::println(stderr, "qilin: {}", e);
     return errors.empty() ? 0 : 1;
 }

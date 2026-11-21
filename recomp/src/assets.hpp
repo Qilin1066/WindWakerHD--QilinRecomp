@@ -16,7 +16,20 @@
 //        then blocks, each "BLK{", a 32-byte header naming its type and
 //        size, then its data, until the end block.
 //
-// All three are long documented in the open (the Yaz0 and SARC layouts by
+// BAHS   the shader archives the game's engine (agl) builds its materials
+//        from (`.sharcfb`), little-endian. Worked out from the game's own
+//        files (every one of its 945 parses so; no outside description is
+//        used): "BAHS", a version (9), the file's size, 1, 0, the name's
+//        length and the name; then the programs: their section's size
+//        (from its own start) and count, and that many records, back to
+//        back. A record: its size, its kind (0 vertex, 1 pixel, 2
+//        geometry), flags, the size of what follows, then GX2's shader
+//        structure as the console lays it out but little-endian, its
+//        pointers offsets from the structure's start, with the microcode
+//        where its program pointer says. The variations' names and macros
+//        follow the programs (not read yet).
+//
+// Yaz0, SARC and Gfx2 are long documented in the open (the Yaz0 and SARC layouts by
 // the Wii and Wii U modding communities' wikis); this code is our own.
 // Tool code: build time only.
 #pragma once
@@ -47,6 +60,19 @@ struct Gfx2Block {
     std::span<const uint8_t> data;
 };
 std::expected<std::vector<Gfx2Block>, std::string> gfx2_blocks(std::span<const uint8_t> data);
+
+// A shader program and the GX2 structure that describes it, as found in a
+// file: the structure's bytes in the file's byte order (Gfx2: big-endian;
+// BAHS: little-endian, its pointers offsets from its start).
+enum class ShaderKind : uint8_t { Vertex, Pixel, Geometry };
+struct Shader {
+    ShaderKind kind;
+    bool little_endian;
+    std::span<const uint8_t> header;
+    std::span<const uint8_t> program;
+};
+std::expected<std::vector<Shader>, std::string> bahs_shaders(std::span<const uint8_t> data);
+std::expected<std::vector<Shader>, std::string> gfx2_shaders(std::span<const uint8_t> data);
 
 // The block types of version 7 files (the Wii U's released SDKs).
 enum : uint32_t {

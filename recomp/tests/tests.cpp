@@ -1186,6 +1186,57 @@ void test_assets() {
     g.resize(g.size() - 0x20);  // no end block
     CHECK(!assets::gfx2_blocks(g));
     CHECK(assets::magic(std::vector<uint8_t>{0x01, 'A', 'B', 'C'}) == "01414243");
+
+    // Gfx2 shaders: a pixel shader's header (its program's size at 0xA4) and
+    // its program, with a padding block between.
+    std::vector<uint8_t> ps;
+    g.clear();
+    text(g, "Gfx2");
+    be(g, 0x20, 4), be(g, 7, 4), be(g, 1, 4), be(g, 2, 4), be(g, 0, 4), be(g, 0, 4), be(g, 0, 4);
+    block(assets::kGfx2PixelHeader, 0xC0);
+    block(assets::kGfx2Pad, 4);
+    block(assets::kGfx2PixelProgram, 16);
+    block(assets::kGfx2End, 0);
+    auto gs = assets::gfx2_shaders(g);
+    CHECK(gs && gs->size() == 1);
+    if (gs && gs->size() == 1)
+        CHECK((*gs)[0].kind == assets::ShaderKind::Pixel && !(*gs)[0].little_endian && (*gs)[0].header.size() == 0xAC &&
+              (*gs)[0].program.size() == 16);
+
+    // BAHS, little-endian: a name, then two records (a vertex shader and a
+    // pixel shader), each a structure with its program after it.
+    const auto le = [](std::vector<uint8_t>& v, uint32_t x) {
+        for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>(x >> (8 * i)));
+    };
+    const auto record = [&](std::vector<uint8_t>& v, uint32_t kind, uint32_t size_at, uint32_t program_bytes) {
+        const uint32_t body = size_at + 8 + 4 + program_bytes;  // the structure, 4 bytes more, the program
+        le(v, 16 + body), le(v, kind), le(v, 0), le(v, body);
+        const size_t start = v.size();
+        v.resize(start + body, 0);
+        for (int i = 0; i < 4; ++i) v[start + size_at + i] = static_cast<uint8_t>(program_bytes >> (8 * i));
+        for (int i = 0; i < 4; ++i) v[start + size_at + 4 + i] = static_cast<uint8_t>((size_at + 12) >> (8 * i));
+        for (uint32_t i = 0; i < program_bytes; ++i) v[start + size_at + 12 + i] = static_cast<uint8_t>(0xA0 + i);
+    };
+    std::vector<uint8_t> records;
+    record(records, 0, 0xD0, 8);
+    record(records, 1, 0xA4, 12);
+    std::vector<uint8_t> bahs;
+    text(bahs, "BAHS");
+    le(bahs, 9), le(bahs, 0), le(bahs, 1), le(bahs, 0), le(bahs, 2);
+    bahs.push_back('t'), bahs.push_back(0);
+    le(bahs, static_cast<uint32_t>(8 + records.size())), le(bahs, 2);
+    bahs.insert(bahs.end(), records.begin(), records.end());
+    const uint32_t total = static_cast<uint32_t>(bahs.size());
+    for (int i = 0; i < 4; ++i) bahs[8 + i] = static_cast<uint8_t>(total >> (8 * i));
+    auto bs = assets::bahs_shaders(bahs);
+    CHECK(bs && bs->size() == 2);
+    if (bs && bs->size() == 2) {
+        CHECK((*bs)[0].kind == assets::ShaderKind::Vertex && (*bs)[0].program.size() == 8 && (*bs)[0].program[0] == 0xA0);
+        CHECK((*bs)[1].kind == assets::ShaderKind::Pixel && (*bs)[1].program.size() == 12 && (*bs)[1].program[11] == 0xAB);
+        CHECK((*bs)[1].little_endian && (*bs)[1].header.size() == 0xAC);
+    }
+    bahs[0x22 + 12] ^= 1;  // the first record's rest no longer its size less 16
+    CHECK(!assets::bahs_shaders(bahs));
 }
 
 int main() {
