@@ -78,4 +78,4 @@ What it took (each is in `cfg.cpp` and `lift.cpp`):
 - **The Espresso's user-mode GQRs** (SPRs 896-903): the game sets the paired-single quantisation registers through them; they are the GQRs.
 - **`lswi`/`stswi`** (463 each): Green Hills copies small structures with them; lifted, and in the differential test.
 
-What's left unreached: 373 words in 6 spans, Green Hills' save and restore routines for registers nothing saves, and one function nothing refers to. The 157 kinds of instruction the code uses all decode; the decoder cross-check over every word (`verify_decoder.py --game`) is still to run.
+What's left unreached: 373 words in 6 spans, Green Hills' save and restore routines for registers nothing saves, and one function nothing refers to. The 157 kinds of instruction the code uses all decode, and the decoder cross-check over every word (`verify_decoder.py --game`, against GNU objdump's 750CL disassembler) finds no disagreement: 2,351,873 words decode identically, 43 are invalid for both, and the rest are `mfcr`'s known difference in objdump's raw mode.
