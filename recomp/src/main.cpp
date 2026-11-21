@@ -800,7 +800,7 @@ int cmd_shaders(const Args& a) {
     std::vector<std::string> pack_errors(raw.size());
     {
         std::atomic<size_t> next{0};
-        std::vector<std::jthread> workers;
+        std::vector<std::thread> workers;  // (not jthread: macOS x64's library has none)
         const unsigned n = std::max(1u, std::thread::hardware_concurrency());
         for (unsigned t = 0; t < n; ++t)
             workers.emplace_back([&] {
@@ -816,6 +816,7 @@ int cmd_shaders(const Args& a) {
                 }
                 ZSTD_freeCCtx(cx);
             });
+        for (std::thread& t : workers) t.join();
     }
     for (const auto& e : pack_errors)
         if (!e.empty()) throw Failure{std::format("compressing the shaders: {}", e)};
