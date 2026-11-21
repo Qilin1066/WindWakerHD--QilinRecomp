@@ -224,6 +224,13 @@ inline double check_inf(double r, double a, double b) {
 inline double default_nan() { return from_bits(kDefaultNan); }
 inline double check_inf(double r, double, double) { return r; }
 #endif
+// fres and frsqrte of zero: infinity of its sign.
+inline double estimate_of_zero(double v) {
+#ifdef QILIN_FP_NAN_TRAP
+    new_inf();
+#endif
+    return std::copysign(std::numeric_limits<double>::infinity(), v);
+}
 
 // A NaN result: the first NaN operand, made quiet, else the default NaN.
 inline double nan2(double a, double b) { return is_nan(a) ? quiet(a) : is_nan(b) ? quiet(b) : default_nan(); }
@@ -236,7 +243,11 @@ inline double flush(double d) { return (bits(d) & kExp) ? d : from_bits(bits(d) 
 // single before rounding becomes a signed zero.
 inline double single(double v) {
     if ((bits(v) & ~kSign) < 0x3810000000000000ull) return from_bits(bits(v) & kSign);
-    return static_cast<double>(static_cast<float>(v));
+    const double r = static_cast<double>(static_cast<float>(v));
+#ifdef QILIN_FP_NAN_TRAP
+    if (std::isinf(r) && std::isfinite(v)) new_inf();  // overflow rounding to single
+#endif
+    return r;
 }
 
 // frC of single-precision multiplies, rounded to 25 significant bits.
@@ -282,7 +293,7 @@ inline double div(double a, double b) {
 // with b as it was before any negation.
 inline double madd(double a, double c, double b, bool subtract) {
     const double r = fused(a, c, subtract ? -b : b);
-    return is_nan(r) ? nan3(a, b, c) : r;
+    return is_nan(r) ? nan3(a, b, c) : check_inf(r, a * 0.0 + b, c);
 }
 // The single-precision form: frC rounded to 25 bits, a double fma, and where
 // that lands exactly halfway between two singles, the fma's own rounding
@@ -303,7 +314,7 @@ inline double madd_single(double a, double c, double b, bool subtract) {
             err = std::signbit(a) != std::signbit(cr) ? -1.0 : 1.0;
         if (err != 0.0) r = from_bits((err > 0.0) == (r > 0.0) ? rb + 1 : rb - 1);
     }
-    return is_nan(r) ? nan3(a, b, c) : r;
+    return is_nan(r) ? nan3(a, b, c) : check_inf(r, a * 0.0 + b, c);
 }
 inline double neg_unless_nan(double d) { return is_nan(d) ? d : -d; }
 
@@ -384,7 +395,7 @@ inline double estimate_reciprocal(double v) {
     const int64_t i = static_cast<int64_t>(bits(v));
     const int64_t m = i & ((int64_t{1} << 52) - 1), s = static_cast<int64_t>(bits(v) & kSign);
     int64_t e = i & static_cast<int64_t>(kExp);
-    if (m == 0 && e == 0) return std::copysign(std::numeric_limits<double>::infinity(), v);
+    if (m == 0 && e == 0) return estimate_of_zero(v);
     if (e == static_cast<int64_t>(kExp)) return m == 0 ? std::copysign(0.0, v) : quiet(v);
     if (e < (int64_t{895} << 52)) return std::copysign(static_cast<double>(std::numeric_limits<float>::max()), v);
     if (e >= (int64_t{1149} << 52)) return std::copysign(0.0, v);
@@ -398,7 +409,7 @@ inline double estimate_rsqrt(double v) {
     int64_t m = i & ((int64_t{1} << 52) - 1);
     const int64_t s = static_cast<int64_t>(bits(v) & kSign);
     int64_t e = i & static_cast<int64_t>(kExp);
-    if (m == 0 && e == 0) return std::copysign(std::numeric_limits<double>::infinity(), v);
+    if (m == 0 && e == 0) return estimate_of_zero(v);
     if (e == static_cast<int64_t>(kExp)) {
         if (m == 0) return s ? default_nan() : 0.0;
         return quiet(v);
