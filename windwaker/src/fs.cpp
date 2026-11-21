@@ -744,7 +744,7 @@ template <unsigned N, unsigned P>
 Args save_args(rt::Cpu& c) {
     const std::string folder = account_folder(c, arg(c, 2));
     Args args;
-    if (P == 0) {
+    if constexpr (P == 0) {
         g_host_path[0] = folder;
         args.push_back(kHostPath[0]);
     }
