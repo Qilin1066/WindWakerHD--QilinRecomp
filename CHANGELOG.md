@@ -2,6 +2,11 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [Unreleased]
+
+### Fixed
+- The Windows scripts build afresh when the project folder has moved since the last build, instead of stopping on CMake's complaint about the old folder.
+
 ## [0.14.0] - 2026-11-21
 
 The game's swaps reach the window.
