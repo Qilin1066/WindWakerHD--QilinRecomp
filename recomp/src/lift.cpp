@@ -15,6 +15,10 @@ std::string fn_name(uint32_t address) { return std::format("fn_{:08X}", address)
 namespace {
 
 constexpr unsigned kXer = 1, kLr = 8, kCtr = 9, kGqr0 = 912;
+// The Espresso's user-mode copies of the GQRs (UGQR0-7): the same registers,
+// which a Wii U program sets itself (the 750's GQRs at 912 are the supervisor's).
+constexpr unsigned kUgqr0 = 896;
+constexpr unsigned gqr_index(unsigned spr) { return spr >= kGqr0 ? spr - kGqr0 : spr - kUgqr0; }
 
 // The mask rlwinm and friends build from MB and ME (IBM bit numbering).
 uint32_t rot_mask(unsigned mb, unsigned me) {
@@ -54,13 +58,13 @@ bool in_slice(const Insn& in, std::string* why) {
     if (s.flags & ppc::kPrivileged) return no(std::format("privileged ({})", s.name));
     if ((s.flags & ppc::kOe) && in.oe()) return no(std::format("overflow-enable form ({}o)", s.name));
     switch (in.op) {
-    case Op::lswi: case Op::lswx: case Op::stswi: case Op::stswx: return no("string load/store");
+    case Op::lswx: case Op::stswx: return no("string load/store by XER's count");
     case Op::sc: return no("system call");
     case Op::mftb: return no("time base");
     case Op::eciwx: case Op::ecowx: return no("external control");
     case Op::mfspr: case Op::mtspr: {
         const unsigned n = in.spr();
-        if (n == kXer || n == kLr || n == kCtr || (n >= kGqr0 && n < kGqr0 + 8)) return true;
+        if (n == kXer || n == kLr || n == kCtr || (n >= kGqr0 && n < kGqr0 + 8) || (n >= kUgqr0 && n < kUgqr0 + 8)) return true;
         return no(std::format("special-purpose register {}", n));
     }
     default: return true;
@@ -284,7 +288,39 @@ private:
             if (record_form) s += std::format(" {} = record(r{}, {});", CR(0), dst, SO());
             line(s);
         };
-        auto ea_d = [&]() { return a ? R(a) + plus(in.simm()) : std::format("{}u", static_cast<uint32_t>(in.simm())); };
+        // An imported variable's address is the runtime's, not the linked one:
+        // its halves are taken from rt::import_address at run time.
+        const auto ref = f_.data_refs.find(pc);
+        auto ref_value = [&]() {
+            return std::format("(::qilin::rt::import_address(0x{:08X}u) + {}u)", ref->second.import,
+                               static_cast<uint32_t>(ref->second.addend));
+        };
+        auto low_ref = [&]() { return std::format("static_cast<uint32_t>(static_cast<int16_t>({} & 0xFFFFu))", ref_value()); };
+        if (ref != f_.data_refs.end()) {
+            if (ref->second.high) {
+                if (in.op != Op::addis) {
+                    error_ = "the high half of an imported variable's address in something other than addis";
+                    return false;
+                }
+                arith(d, std::format("{} + (({} + 0x8000u) & 0xFFFF0000u)", RA0(a), ref_value()));
+                return true;
+            }
+            if (in.op == Op::addi) {
+                arith(d, std::format("{} + {}", RA0(a), low_ref()));
+                return true;
+            }
+            switch (in.op) {  // the loads and stores whose address is ea_d's
+            case Op::lbz: case Op::lhz: case Op::lha: case Op::lwz: case Op::stb: case Op::sth: case Op::stw:
+            case Op::lfs: case Op::lfd: case Op::stfs: case Op::stfd: break;
+            default:
+                error_ = std::format("the low half of an imported variable's address in {}", ppc::spec(in.op).name);
+                return false;
+            }
+        }
+        auto ea_d = [&]() {
+            if (ref != f_.data_refs.end()) return std::format("{} + {}", RA0(a), low_ref());
+            return a ? R(a) + plus(in.simm()) : std::format("{}u", static_cast<uint32_t>(in.simm()));
+        };
         auto ea_x = [&]() { return std::format("{} + {}", RA0(a), R(b)); };
         switch (in.op) {
         // ---------------------------------------------------------------- integer arithmetic
@@ -400,6 +436,27 @@ private:
             line(s + " }");
             return true;
         }
+        // Load/store string immediate: NB bytes (0: 32) from rA (or 0), four
+        // to a register from rD on, wrapping from r31 to r0; a last register's
+        // unfilled low bytes are zeroed. Green Hills copies small structures so.
+        case Op::lswi: case Op::stswi: {
+            const unsigned nb = in.rb() ? in.rb() : 32;
+            std::string s = std::format("{{ const uint32_t ea = {};", RA0(a));
+            for (unsigned k = 0; k * 4 < nb; ++k) {
+                const unsigned r = (d + k) % 32, bytes = std::min(4u, nb - 4 * k);
+                if (in.op == Op::lswi) {
+                    std::string v;
+                    for (unsigned i = 0; i < bytes; ++i)
+                        v += std::format("{}(read8(c, ea + {}u) << {})", i ? " | " : "", 4 * k + i, 24 - 8 * i);
+                    s += std::format(" {} = {};", R(r), v);
+                } else {
+                    for (unsigned i = 0; i < bytes; ++i)
+                        s += std::format(" write8(c, ea + {}u, static_cast<uint8_t>({} >> {}));", 4 * k + i, R(r), 24 - 8 * i);
+                }
+            }
+            line(s + " }");
+            return true;
+        }
         case Op::lwarx:
             line(std::format("{} = lwarx(c, {});", R(d), ea_x()));
             return true;
@@ -456,7 +513,7 @@ private:
             else if (n == kCtr) line(std::format("{} = {};", R(d), CTR()));
             else if (n == kXer) {
                 line(std::format("{} = ({} << 31) | ({} << 30) | ({} << 29) | (c.xer_bc & 0x7Fu);", R(d), SO(), OV(), CA()));
-            } else line(std::format("{} = c.gqr[{}];", R(d), n - kGqr0));
+            } else line(std::format("{} = c.gqr[{}];", R(d), gqr_index(n)));
             return true;
         }
         case Op::mtspr: {
@@ -465,7 +522,7 @@ private:
             else if (n == kCtr) line(std::format("{} = {};", CTR(), R(d)));
             else if (n == kXer)
                 line(std::format("{0} = {4} >> 31; {1} = ({4} >> 30) & 1u; {2} = ({4} >> 29) & 1u; c.xer_bc = {4} & 0x7Fu;", SO(), OV(), CA(), "", R(d)));
-            else line(std::format("c.gqr[{}] = {};", n - kGqr0, R(d)));
+            else line(std::format("c.gqr[{}] = {};", gqr_index(n), R(d)));
             return true;
         }
         // ---------------------------------------------------------------- traps
@@ -493,6 +550,10 @@ private:
             if (in.lk()) {
                 if (f_.not_calls.contains(pc)) {
                     line(std::format("{} = {};", LR(), hex(pc + 4)));
+                    return true;
+                }
+                if (f_.undefined_calls.contains(pc)) {  // the program checks for it first: never reached
+                    line(trap(pc, "call to a weak function the program doesn't define"));
                     return true;
                 }
                 if (!f_.is_function || !f_.is_function(t)) {
@@ -553,7 +614,11 @@ private:
             if (auto it = tables_.find(pc); it != tables_.end()) {
                 std::string s = std::format("switch ({}) {{", CTR());
                 for (uint32_t t : it->second->targets) s += std::format(" case {}: goto L_{:08X};", hex(t), t);
-                s += std::format(" default: {} }}", trap(pc, "switch to an address outside its table"));
+                // The return after the trap (which doesn't come back) keeps
+                // the default from running on into the first case's label:
+                // Clang 22 crashes on that shape (a switch of gotos whose
+                // default falls out of it), found on the game's code.
+                s += std::format(" default: {} return; }}", trap(pc, "switch to an address outside its table"));
                 line(s);
                 return true;
             }
@@ -715,6 +780,8 @@ LiftInput lift_input(const Cfg& cfg, const Function& f) {
         const Insn i = cfg.insn(a);
         in.insns.emplace_back(a, i);
         if (i.op == Op::b && i.lk() && i.branch_target(a) == a + 4) in.not_calls.insert(a);
+        if (cfg.image().branches_to_undefined_at.contains(a)) in.undefined_calls.insert(a);
+        if (auto it = cfg.image().data_refs.find(a); it != cfg.image().data_refs.end()) in.data_refs.emplace(a, it->second);
     }
     in.jtabs = f.jtabs;
     in.falls_into = f.falls_into;

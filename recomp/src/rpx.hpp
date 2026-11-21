@@ -118,6 +118,9 @@ public:
     uint16_t elf_type = 0;
     uint32_t file_size = 0;
     std::string sha256;  // of the whole file, lower-case hex
+    // Import sections moved to where the program's code expects them (from
+    // the 0xC0000000 the file gives): see place_imports in rpx.cpp.
+    unsigned imports_placed = 0;
     RpxFileInfo info;
     std::vector<RpxSymbol> symbols;
     std::vector<RpxImport> imports;

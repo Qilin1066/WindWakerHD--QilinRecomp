@@ -168,6 +168,12 @@ void init(const Program& program) {
     g->program = program;
     g->natives.assign(program.imports.size(), nullptr);
     g->data_provided.assign(program.imports.size(), false);
+    g_import_address_count = 0;
+    for (const ImportEntry& e : program.imports) {
+        if (!e.data) continue;
+        if (g_import_address_count == std::size(g_import_addresses)) fatal(nullptr, "more than %zu imported variables", std::size(g_import_addresses));
+        g_import_addresses[g_import_address_count++] = {e.address, e.address};  // its slot, until provided elsewhere
+    }
     const char* t = std::getenv("QILIN_TRACE");
     g->trace = t && *t && *t != '0';
     if (!g->memory.reserve()) fatal(nullptr, "cannot reserve 4 GB of address space for the guest");
@@ -261,6 +267,20 @@ bool provide_data(const char* library, const char* name, std::span<const uint8_t
     return false;
 }
 
+bool provide_data_at(const char* library, const char* name, uint32_t address) {
+    const auto& imp = g->program.imports;
+    for (size_t i = 0; i < imp.size(); ++i) {
+        if (std::strcmp(imp[i].name, name) != 0 || std::strcmp(imp[i].library, library) != 0) continue;
+        if (!imp[i].data) fatal(nullptr, "%s (%s) is imported as a function, and was provided as data", name, library);
+        if (g->data_provided[i]) fatal(nullptr, "data import %s (%s) is provided twice", name, library);
+        for (uint32_t k = 0; k < g_import_address_count; ++k)
+            if (g_import_addresses[k].linked == imp[i].address) g_import_addresses[k].actual = address;
+        g->data_provided[i] = true;
+        return true;
+    }
+    return false;
+}
+
 bool provide_data_u32(const char* library, const char* name, uint32_t value) {
     const uint8_t be[4] = {static_cast<uint8_t>(value >> 24), static_cast<uint8_t>(value >> 16),
                            static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value)};
@@ -285,7 +305,7 @@ Native find_native(const char* library, const char* name) {
 
 uint32_t data_export(const char* library, const char* name, uint32_t (*alloc)(uint32_t size)) {
     for (const ImportEntry& e : g->program.imports)
-        if (e.data && std::strcmp(e.name, name) == 0 && std::strcmp(e.library, library) == 0) return e.address;
+        if (e.data && std::strcmp(e.name, name) == 0 && std::strcmp(e.library, library) == 0) return import_address(e.address);
     const std::lock_guard lock(g->exports_mutex);
     for (State::Data& d : g->all_data) {
         if (d.name != name || d.library != library) continue;

@@ -1,6 +1,7 @@
 #include "cfg.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <format>
 #include <optional>
 #include <ranges>
@@ -111,11 +112,21 @@ bool Cfg::is_terminator(const Insn& in) {
 }
 
 bool Cfg::sets_up_frame(uint32_t a) const {
-    // stwu r1,-n(r1), possibly after mflr r0 (mfspr r0,LR)
-    for (uint32_t p = a; p < a + 8; p += 4) {
+    // stwu r1,-n(r1), possibly after mflr r0 (mfspr r0,LR) and Green Hills'
+    // copy of the old stack pointer (mr r11,r1); or mflr r0 then a call (Green
+    // Hills' out-of-line prologue, which saves the registers and makes the frame).
+    bool lr_saved = false;
+    for (uint32_t p = a; p < a + 12; p += 4) {
         const Insn in = insn(p);
         if (in.op == Op::stwu && in.rd() == 1 && in.ra() == 1 && in.simm() < 0) return true;
-        if (!(in.op == Op::mfspr && in.spr() == 8 && in.rd() == 0)) return false;
+        if (in.op == Op::mfspr && in.spr() == 8 && in.rd() == 0) {
+            lr_saved = true;
+            continue;
+        }
+        if (in.op == Op::b && in.lk() && lr_saved) return true;
+        // or r11,r1,r1 (mr r11,r1): or rA,rS,rB has rS in the rD field
+        if (in.op == Op::or_ && in.ra() == 11 && in.rd() == 1 && in.rb() == 1) continue;
+        return false;
     }
     return false;
 }
@@ -150,6 +161,29 @@ bool Cfg::clean_boundary(uint32_t a) const {
     if (a == s->address) return true;
     const Insn prev = insn(a - 4);
     return prev.word == 0 || is_terminator(prev);
+}
+
+// Green Hills' register save and restore routines (and anything like them)
+// are one straight run of loads or stores with an entry at every register: a
+// function saving r28-r31 branches to the store of r28, and runs on to the
+// return. Any word of such a run, all the way to its return, can be a
+// function of its own that falls into the next: nothing branches out of the
+// run, so splitting it there changes nothing.
+bool Cfg::straight_to_return(uint32_t a) const {
+    const ImageSection* s = in_text(a) ? image_.text_section_at(a) : nullptr;
+    if (!s) return false;
+    for (uint32_t p = a, n = 0; p < s->end() && n < 64; p += 4, ++n) {
+        const Insn in = insn(p);
+        if (!in.valid()) return false;
+        switch (in.op) {
+        case Op::bclr: return !in.lk() && branch_always(in.rd());
+        case Op::b: return !in.lk();
+        case Op::bc:
+        case Op::bcctr: return false;
+        default: break;
+        }
+    }
+    return false;
 }
 
 uint32_t Cfg::bound_of(uint32_t start) const {
@@ -501,6 +535,8 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
     }
     if (!mt) return false;
     const auto lw = def_of(insn(*mt).rd(), *mt);
+    if (lw && (insn(*lw).op == Op::add || insn(*lw).op == Op::addi || insn(*lw).op == Op::addic))
+        return resolve_branch_table(start, bound, fend, at, *lw, def_of, out);
     if (!lw || insn(*lw).op != Op::lwzx) return false;
     const Insn load = insn(*lw);
     // The table address: lis rX, hi; addi rA, rX, lo (or ori).
@@ -597,6 +633,115 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t 
     return true;
 }
 
+// Green Hills' switch: a table of branches in the code, entered at
+// table + 4 * index:
+//     cmplwi  crN, rI, N
+//     bgt     crN, default
+//     lis     rX, table@ha
+//     slwi    rB, rI, 2
+//     addic   rX, rX, table@l      (or addi)
+//     add     rT, rB, rX           (either order)
+//     mtctr   rT
+//     bctr
+//     b case0; b case1; ... b caseN
+// or with the scaled index added in the high half's instruction:
+//     slwi    rB, rI, 2
+//     addis   rX, rB, table@ha
+//     addi    rT, rX, table@l
+// The bound is required: the table has no end of its own. Each entry is an
+// unconditional branch, which the function's exploration then follows; the
+// switch's targets are the entries themselves.
+bool Cfg::resolve_branch_table(uint32_t start, uint32_t bound, uint32_t fend, uint32_t at, uint32_t add_at,
+                               const std::function<std::optional<uint32_t>(unsigned, uint32_t)>& def_of,
+                               JumpTable& out) const {
+    (void)fend;
+    const Insn value = insn(add_at);
+    auto scaled_index = [&](unsigned reg, uint32_t before) -> std::optional<std::pair<uint32_t, unsigned>> {
+        const auto shift_at = def_of(reg, before);
+        if (!shift_at) return std::nullopt;
+        const Insn shift = insn(*shift_at);
+        if (shift.op != Op::rlwinm || shift.rb() != 2 || shift.mb() != 0 || shift.me() != 29) return std::nullopt;
+        return std::pair{*shift_at, shift.rd()};  // rlwinm rA, rS, ...: rS is in the rD field
+    };
+    // Each way the table's address and the scaled index may be put together:
+    // the shift's place, the index register, and the table.
+    std::vector<std::tuple<uint32_t, unsigned, uint32_t>> forms;
+    if (value.op == Op::add) {
+        for (int order = 0; order < 2; ++order) {
+            const unsigned scaled = order ? value.rb() : value.ra(), based = order ? value.ra() : value.rb();
+            const auto idx = scaled_index(scaled, add_at);
+            const auto low_at = def_of(based, add_at);
+            if (!idx || !low_at) continue;
+            const Insn low = insn(*low_at);
+            if (!((low.op == Op::addi && low.ra() != 0) || low.op == Op::addic)) continue;
+            const auto high_at = def_of(low.ra(), *low_at);
+            if (!high_at) continue;
+            const Insn high = insn(*high_at);
+            if (high.op != Op::addis || high.ra() != 0) continue;
+            forms.emplace_back(idx->first, idx->second, (high.uimm() << 16) + static_cast<uint32_t>(low.simm()));
+        }
+    } else if (value.ra() != 0) {  // addi/addic rT, rX, lo with rX = addis rX, rB, hi
+        if (const auto high_at = def_of(value.ra(), add_at)) {
+            const Insn high = insn(*high_at);
+            if (high.op == Op::addis && high.ra() != 0)
+                if (const auto idx = scaled_index(high.ra(), *high_at))
+                    forms.emplace_back(idx->first, idx->second, (high.uimm() << 16) + static_cast<uint32_t>(value.simm()));
+        }
+    }
+    for (const auto& [shift_pos, index, table] : forms) {
+        const std::optional<uint32_t> shift_at = shift_pos;
+        if (table % 4 || !in_text(table)) continue;
+        // The bound on the index, on the straight line above the shift.
+        std::optional<uint32_t> count;
+        std::optional<std::pair<unsigned, unsigned>> exit;  // CR bit, branch-if-true
+        for (uint32_t p = at; p > start && !count;) {
+            p -= 4;
+            const Insn in = insn(p);
+            if (!in.valid() || ends_straight_line(in)) break;
+            if ((in.op == Op::bc || in.op == Op::bclr) && !in.lk() && !exit) {
+                exit = std::pair{in.ra(), (in.rd() & 0x1E) == 12 ? 1u : (in.rd() & 0x1E) == 4 ? 0u : 2u};
+                continue;
+            }
+            if (p < *shift_at && writes_gpr(in, index)) break;
+            if (in.op == Op::cmpli && exit && in.ra() == index) {
+                const unsigned crf = in.crfd();
+                if (exit->first == 4 * crf + 1 && exit->second == 1) count = in.uimm() + 1;  // bgt
+                else if (exit->first == 4 * crf + 0 && exit->second == 0) count = in.uimm();  // bge
+                break;
+            }
+        }
+        JumpTable t;
+        t.at = at;
+        t.table = table;
+        auto is_entry = [&](uint32_t entry) {
+            if (!in_text(entry) || entry < start || entry >= bound) return false;
+            const Insn b = insn(entry);
+            return b.op == Op::b && !b.lk();
+        };
+        if (count) {
+            if (*count == 0 || *count > 4096) return false;
+            for (uint32_t k = 0; k < *count; ++k) {
+                if (!is_entry(table + 4 * k)) return false;
+                t.entries.push_back(table + 4 * k);
+            }
+            t.proven = true;
+        } else {
+            // No bound on the index (every path to the bctr sets it to a
+            // constant, say): the table is the run of branches the bctr
+            // lands in, read while they last. Reported, unproven. Should the
+            // run be longer than the table, the extra entries are code of
+            // the function all the same, and the index never reaches them.
+            if (table != at + 4) return false;
+            for (uint32_t k = 0; k < kMaxHeuristicTable && is_entry(table + 4 * k); ++k) t.entries.push_back(table + 4 * k);
+            if (t.entries.size() < 2) return false;
+        }
+        t.targets = t.entries;
+        out = std::move(t);
+        return true;
+    }
+    return false;
+}
+
 Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
     Explored r;
     Function& f = r.f;
@@ -625,7 +770,7 @@ Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
         }
         if (imported_function(target)) return std::nullopt;  // a tail call into Cafe OS
         if (starts_.contains(target)) f.tails.insert(target);
-        else if (clean_boundary(target)) {
+        else if (clean_boundary(target) || straight_to_return(target)) {
             f.tails.insert(target);
             r.new_tails.emplace_back(from, target);
         } else {
@@ -656,7 +801,7 @@ Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
                 if (in.lk()) {
                     if (not_calls_.contains(a)) break;  // reads the PC; execution continues
                     if (in_text(target)) f.calls.insert(target);
-                    else if (!imported_function(target)) f.escapes.push_back(a);
+                    else if (!imported_function(target) && !image_.branches_to_undefined_at.contains(a)) f.escapes.push_back(a);
                     break;
                 }
                 if (auto t = branch_to(a, target)) work.push_back(*t);
@@ -760,7 +905,8 @@ bool Cfg::explore_all() {
     // weakly seeded functions can't split another this way.
     for (const auto& [start, from, target] : tails) {
         const Function& f = funcs_.at(start);
-        if (!inside_span(target) || strong(f.origin) || f.origin == Origin::TailCall) {
+        if (!inside_span(target) || strong(f.origin) || f.origin == Origin::TailCall || straight_to_return(target) ||
+            (clean_boundary(target) && sets_up_frame(target))) {
             add_start(target, Origin::TailCall);
         } else {
             Function& g = funcs_.at(start);
@@ -842,6 +988,61 @@ void Cfg::seed_gaps() {
     }
 }
 
+// A Green Hills switch's branch table, and the cases it branches to, come
+// after its bctr, each after a branch: they look like the starts of
+// functions (and get seeded as such) before the table is known, and then cut
+// the switch's function short so its table can't be read. Every switch a
+// linear scan finds drops the weak starts from its bctr to its last case.
+bool Cfg::drop_starts_in_branch_tables() {
+    std::vector<uint32_t> drop;
+    for (const ImageSection* sec : text_)
+        for (uint32_t a = sec->address; a < sec->end(); a += 4) {
+            const Insn in = insn(a);
+            if (in.op != Op::bcctr || in.lk() || !branch_always(in.rd())) continue;
+            JumpTable t;
+            if (!resolve_table(prologue_before(sec->address, a), sec->end(), prologue_after(a, sec->end()), a, t) ||
+                !in_text(t.table))
+                continue;
+            uint32_t last = t.end() - 4;
+            for (uint32_t e : t.entries) last = std::max(last, insn(e).branch_target(e));
+            for (auto it = starts_.upper_bound(a); it != starts_.end() && it->first <= last; ++it)
+                if (!strong(it->second)) drop.push_back(it->first);
+            // Above the bctr, a weak start the switch's own code branches
+            // past (from before it, or from the cases below) into the code
+            // leading to the bctr: the dispatch is a label of the switch's
+            // function, which a return above it made look like a new start.
+            // The switch's function: from the nearest frame set-up, or the
+            // nearest start a call proves, whichever is the later.
+            uint32_t first = prologue_before(sec->address, a);
+            for (auto it = starts_.upper_bound(a); it != starts_.begin();) {
+                --it;
+                if (strong(it->second)) {
+                    first = std::max(first, it->first);
+                    break;
+                }
+            }
+            for (auto it = starts_.upper_bound(first); it != starts_.end() && it->first < a; ++it) {
+                if (strong(it->second)) continue;
+                const uint32_t s0 = it->first;
+                bool joined = false;
+                for (uint32_t q = first; q <= last && !joined; q += 4) {
+                    if (q >= s0 && q <= a) continue;
+                    const Insn b = insn(q);
+                    if ((b.op == Op::b || b.op == Op::bc) && !b.lk()) {
+                        const uint32_t to = b.branch_target(q);
+                        joined = to >= s0 && to <= a;
+                    }
+                }
+                if (joined) drop.push_back(s0);
+            }
+        }
+    for (uint32_t a : drop) {
+        starts_.erase(a);
+        dropped_.insert(a);
+    }
+    return !drop.empty();
+}
+
 void Cfg::validate() {
     for (;;) {
         std::vector<uint32_t> drop;
@@ -887,6 +1088,10 @@ void Cfg::run() {
     }
     for (;;) {
         const size_t before = starts_.size();
+        if (drop_starts_in_branch_tables()) {
+            while (explore_all()) {
+            }
+        }
         seed_data_pointers();
         while (explore_all()) {
         }

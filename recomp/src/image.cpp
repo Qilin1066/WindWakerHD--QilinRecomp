@@ -1,6 +1,7 @@
 #include "image.hpp"
 
 #include <algorithm>
+#include <string>
 
 #include "bytes.hpp"
 
@@ -53,11 +54,36 @@ Image::Image(const Rpx& rpx) : entry(rpx.entry) {
         if (imports[i - 1].address == imports[i].address)
             throw ImageError("two imports at one address: " + imports[i - 1].name + ", " + imports[i].name);
 
+    // References to imported variables in the code. A word in data holding
+    // one's address couldn't follow the variable to where the runtime puts
+    // it: refused until a game has one.
+    for (const RpxReloc& r : rpx.relocs) {
+        const RpxSymbol& sym = rpx.symbols[r.symbol];
+        if (sym.section == 0 || sym.section >= rpx.sections.size() || rpx.sections[sym.section].type != kShtRplImports ||
+            !rpx.sections[sym.section].name.starts_with(".dimport") || sym.type == 3)
+            continue;
+        if (r.type == 4 || r.type == 6) {  // R_PPC_ADDR16_LO, _HA
+            if (!text_section_at(r.offset & ~3u)) throw ImageError("a reference to " + sym.name + " outside the code");
+            data_refs[r.offset & ~3u] = {sym.value, r.addend, r.type == 6};
+        } else {
+            throw ImageError("a relocation of type " + std::to_string(r.type) + " to the imported variable " + sym.name +
+                             ", which isn't followed yet");
+        }
+    }
+
     // Branch relocations: the target encoded in the instruction should be the
     // one the relocation gives.
     for (const RpxReloc& r : rpx.relocs) {
         if (r.type != 10 && r.type != 11) continue;  // R_PPC_REL24, R_PPC_REL14
         if (!text_section_at(r.offset) || r.offset % 4) throw ImageError("a branch relocation outside the code");
+        // A call to a weak function nothing defines (its symbol undefined,
+        // its address 0): the program tests for it before calling, so the
+        // branch is never taken; it's lifted as the instruction has it.
+        if (rpx.symbols[r.symbol].section == 0) {
+            ++branches_to_undefined;
+            branches_to_undefined_at.insert(r.offset);
+            continue;
+        }
         const uint32_t target = rpx.symbols[r.symbol].value + static_cast<uint32_t>(r.addend);
         const uint32_t word = u32(r.offset);
         const uint32_t encoded = r.type == 10 ? r.offset + (static_cast<uint32_t>(static_cast<int32_t>(word << 6) >> 6) & ~3u)

@@ -2,10 +2,23 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
-## [Unreleased]
+## [0.10.0] - 2026-11-21
+
+The game's own executable: read, analysed, and lifted whole.
+
+### Added
+- The first analysis of the owner's copy (`docs/rpx-analysis.md`): the European release, version 0, Cafe SDK 2.09.11, the Green Hills compiler; 398 imported functions and 10 variables from 18 libraries. Its SHA-256 is recorded as the supported build.
+- Import sections are put where the program's code expects them (`place_imports`, `rpx.cpp`): Nintendo's linker resolved the code's references to Cafe OS as if the imports sat just past the code, leaving the relocations for the console's loader. Every reference to one section must agree, or the load fails.
+- The control-flow pass handles Green Hills' code: its register save and restore routines (entered at any register), its switches (tables of branches in the code, in two forms, with or without a bound), and its out-of-line prologue. On the game: 39,680 functions covering 99.98% of the code, 293 switches, 5 suspects (switches with no bound, reported).
+- The lifter lifts `lswi`/`stswi`, and the Espresso's user-mode GQRs (SPRs 896-903); both are in the differential test. Calls to a weak function nothing defines are lifted as traps (the program checks before calling). On the game: every function lifted, none stubbed.
+- Imported variables can live anywhere: the lifted code takes their addresses from the runtime (`rt::import_address`), so a variable bigger than its import slot (the C library's `_iob`, say) can be given room of its own (`rt::provide_data_at`).
+- `qilin lift --files n` splits the code into files of about the same number of instructions (the compiler's time and memory go by those), not the same number of functions.
 
 ### Changed
 - **Licence: GPL-3.0** (`LICENSE`), as in all the QilinRecomp projects, in place of MIT: anyone may use, share, change and sell it, but whatever they distribute that is built from it must come with its full source under the same licence. Earlier versions stay under MIT.
+
+### Fixed
+- A switch's default case ends with a return after its trap: Clang 22 crashed on the lifted code when it ran on into the first case.
 
 ## [0.9.0] - 2026-11-21
 

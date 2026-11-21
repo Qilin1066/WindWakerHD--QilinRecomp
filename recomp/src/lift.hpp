@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <utility>
@@ -28,6 +29,8 @@ struct LiftInput {
     std::vector<std::pair<uint32_t, ppc::Insn>> insns;  // reachable instructions, by address
     std::vector<JumpTable> jtabs;
     std::set<uint32_t> not_calls;                       // `bl` to the next instruction (reads the PC)
+    std::set<uint32_t> undefined_calls;                 // `bl` to a weak function nothing defines (never taken)
+    std::map<uint32_t, DataRef> data_refs;              // immediates that are halves of an imported variable's address
     uint32_t falls_into = 0;                            // the next function, if execution runs into it
     std::function<bool(uint32_t)> is_function;          // a known function start (tail and call targets)
     // A call target that is pure (idle.hpp), with its effects: lets poll loops call getters.
