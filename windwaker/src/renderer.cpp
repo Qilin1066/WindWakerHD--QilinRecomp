@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -16,6 +18,7 @@
 #include "qilin/rt/system.hpp"
 #include "shader_abi.hpp"
 #include "shader_blob.hpp"
+#include "texture.hpp"
 
 namespace windwaker {
 
@@ -152,7 +155,7 @@ struct Renderer::Impl {
         VkDeviceMemory memory = VK_NULL_HANDLE;
         uint8_t* mapped = nullptr;
         VkDeviceAddress address = 0;
-        VkDeviceSize used = 0;
+        VkDeviceSize used = 0, size = 0;
     };
     static constexpr VkDeviceSize kBlockBytes = 32u << 20;
     struct Slot {
@@ -177,7 +180,19 @@ struct Renderer::Impl {
         uint64_t key;
         const std::vector<uint32_t>* words;
         abi::Interface interface;
+        uint32_t outputs;  // a pixel shader's: the colour targets it writes (bit n: location n)
     };
+    // The locations of a module's Output variables.
+    static uint32_t output_locations(const std::vector<uint32_t>& w) {
+        std::set<uint32_t> outputs;
+        for (size_t i = 5; i < w.size(); i += std::max<uint32_t>(w[i] >> 16, 1))
+            if ((w[i] & 0xFFFF) == 59 && w[i + 3] == 3) outputs.insert(w[i + 2]);  // OpVariable, Output
+        uint32_t mask = 0;
+        for (size_t i = 5; i < w.size(); i += std::max<uint32_t>(w[i] >> 16, 1))
+            if ((w[i] & 0xFFFF) == 71 && (w[i] >> 16) == 4 && w[i + 2] == 30 && outputs.contains(w[i + 1]) && w[i + 3] < 32)
+                mask |= 1u << w[i + 3];
+        return mask;
+    }
     std::map<std::pair<uint64_t, uint32_t>, Module> module_of;  // by (the structure's hash, its program)
     std::map<std::vector<uint32_t>, VkPipeline> pipelines;
     std::map<uint32_t, std::vector<uint8_t>> fetch_streams;  // by fetch shader program
@@ -186,6 +201,24 @@ struct Renderer::Impl {
     VkDeviceMemory dummy_memory = VK_NULL_HANDLE, dummy_depth_memory = VK_NULL_HANDLE;
     VkImageView dummy_view = VK_NULL_HANDLE, dummy_depth_view = VK_NULL_HANDLE;
     bool dummies_ready = false;
+
+    // The game's textures, made linear and uploaded the first time they're
+    // used, by their surface's description; dropped when the game
+    // invalidates their memory (GX2Invalidate), and destroyed once the GPU
+    // is done with the frames that used them.
+    struct Texture {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        uint32_t levels = 1, layers = 1, start = 0, end = 0;  // the guest memory it came from
+        std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, VkImageView> views;  // by first level, levels, slice, component select
+    };
+    std::map<std::vector<uint32_t>, Texture> textures_;
+    std::map<std::array<uint32_t, 3>, VkSampler> samplers_;
+    struct Retired {
+        std::vector<Texture> textures;
+    };
+    std::array<Retired, kSlots> retired{};
 
     // The game's GPU state, and its context states by address.
     std::map<uint32_t, State> contexts;
@@ -299,10 +332,11 @@ struct Renderer::Impl {
         check(vkBindImageMemory(gpu.device, image, memory, 0), "vkBindImageMemory");
         return memory;
     }
-    Block make_block() {
+    Block make_block(VkDeviceSize bytes = kBlockBytes) {
         Block b;
+        b.size = bytes;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bci.size = kBlockBytes;
+        bci.size = bytes;
         bci.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         check(vkCreateBuffer(gpu.device, &bci, nullptr, &b.buffer), "vkCreateBuffer");
         VkMemoryRequirements req;
@@ -329,12 +363,11 @@ struct Renderer::Impl {
         VkDeviceSize offset;
     };
     Upload upload(VkDeviceSize bytes, VkDeviceSize align = 16) {
-        if (bytes > kBlockBytes) rt::fatal(nullptr, "renderer: an upload of %llu bytes, more than a block", (unsigned long long)bytes);
         for (;;) {
-            if (slot->block == slot->blocks.size()) slot->blocks.push_back(make_block());
+            if (slot->block == slot->blocks.size()) slot->blocks.push_back(make_block(std::max(kBlockBytes, (bytes + 0xFFFF) & ~VkDeviceSize(0xFFFF))));
             Block& b = slot->blocks[slot->block];
             const VkDeviceSize at = (b.used + align - 1) & ~(align - 1);
-            if (at + bytes <= kBlockBytes) {
+            if (at + bytes <= b.size) {
                 b.used = at + bytes;
                 return {b.mapped + at, b.address + at, b.buffer, at};
             }
@@ -685,7 +718,9 @@ struct Renderer::Impl {
             if (!k.r[1]) note("GX2SetRasterizerClipControl without z clipping: clipped as usual");
         } else if (name == "GX2SetAlphaToMask") {
             if (k.r[0]) note("alpha to coverage: not carried out (one sample)");
-        } else if (name == "GX2SetShaderModeEx" || name == "GX2Invalidate" || name == "GX2SetClearDepthStencil" ||
+        } else if (name == "GX2Invalidate") {
+            invalidate(k.r[0], k.r[1], k.r[2]);
+        } else if (name == "GX2SetShaderModeEx" || name == "GX2SetClearDepthStencil" ||
                    name == "GX2ExpandDepthBuffer" || name == "GX2ExpandAAColorBuffer") {
             // Nothing to carry out: the hardware's own bookkeeping.
         } else {
@@ -719,7 +754,7 @@ struct Renderer::Impl {
                           static_cast<unsigned long long>(key), error.empty() ? "" : ": ", error.c_str());
             it = modules.emplace(key, std::move(*words)).first;
         }
-        return module_of[ck] = Module{key, &it->second, f};
+        return module_of[ck] = Module{key, &it->second, f, pixel ? output_locations(it->second) : 0};
     }
 
     // The pair's modules with their parameters linked: the pixel shader's
@@ -1025,6 +1060,155 @@ struct Renderer::Impl {
         return out;
     }
 
+    // ------------------------------------------------------------ textures
+
+    static const uint8_t* guest_range(uint32_t address, uint32_t size) {
+        return rt::mapped(address, size) ? rt::guest_ptr(address) : nullptr;
+    }
+    // A GX2Texture's view: its surface uploaded (once), its first level and
+    // slice, its component select. Cubes, arrays and volumes are seen as 2D
+    // (their first slice) until the shaders know their samplers' types.
+    VkImageView texture_view(const Words& t) {
+        texture::Surface s;
+        s.dim = t[0x00 / 4], s.width = std::max<uint32_t>(t[0x04 / 4], 1), s.height = std::max<uint32_t>(t[0x08 / 4], 1);
+        s.depth = std::max<uint32_t>(t[0x0C / 4], 1), s.levels = std::clamp<uint32_t>(t[0x10 / 4], 1, 14), s.format = t[0x14 / 4];
+        s.image = t[0x24 / 4], s.mipmaps = t[0x2C / 4], s.tile = t[0x30 / 4], s.swizzle = t[0x34 / 4], s.pitch = t[0x3C / 4];
+        for (uint32_t i = 0; i < 13; ++i) s.mip_offsets[i] = t[0x40 / 4 + i];
+        if (s.dim != 1) note("cube, array and volume textures: seen as 2D, their first slice");
+        const std::vector<uint32_t> key(t.begin(), t.begin() + 0x74 / 4);  // the surface as described
+        auto it = textures_.find(key);
+        if (it == textures_.end()) {
+            const auto f = texture::format_of(s.format);
+            if (!f) rt::fatal(nullptr, "renderer: a texture of GX2 format %03X, which isn't handled yet", s.format);
+            if (f->compressed && !gpu.bc_textures)
+                rt::fatal(nullptr, "renderer: the game's BC-compressed textures need a GPU with textureCompressionBC (decoding them on the CPU is still to come)");
+            Texture x;
+            x.format = f->vk;
+            x.levels = s.levels;
+            x.layers = s.dim == 1 ? 1 : s.depth;
+            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = f->vk;
+            ici.extent = {s.width, s.height, 1};
+            ici.mipLevels = x.levels;
+            ici.arrayLayers = x.layers;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            if (vkCreateImage(gpu.device, &ici, nullptr, &x.image) != VK_SUCCESS)
+                rt::fatal(nullptr, "renderer: can't make a %ux%u texture of GX2 format %03X", s.width, s.height, s.format);
+            x.memory = bind_memory(x.image);
+            end_pass();
+            layout(x.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            x.start = s.image, x.end = s.image;
+            for (uint32_t l = 0; l < x.levels; ++l) {
+                std::string error;
+                // A volume's levels shrink in depth too; arrays and cubes keep their slices (as layers here).
+                auto level = texture::read_level(s, l, *f, guest_range, error);
+                if (!level)
+                    rt::fatal(nullptr, "renderer: a %ux%u texture (GX2 format %03X, tile mode %u) at %08X, level %u: %s", s.width, s.height,
+                              s.format, s.tile, s.image, l, error.c_str());
+                const Upload u = upload(level->bytes.size(), 16);
+                std::memcpy(u.p, level->bytes.data(), level->bytes.size());
+                VkBufferImageCopy region{};
+                region.bufferOffset = u.offset;
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, std::min(level->slices, x.layers)};
+                region.imageExtent = {level->width, level->height, 1};
+                vkCmdCopyBufferToImage(cmd, u.buffer, x.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                const uint32_t from = l == 0 ? s.image : l == 1 ? s.mipmaps : s.mipmaps + s.mip_offsets[l - 1];
+                x.start = std::min(x.start, from), x.end = std::max<uint32_t>(x.end, from + static_cast<uint32_t>(level->bytes.size()));
+            }
+            layout(x.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+            barrier();
+            it = textures_.emplace(key, std::move(x)).first;
+        }
+        Texture& x = it->second;
+        const uint32_t first = std::min(t[0x74 / 4], x.levels - 1);
+        const uint32_t mips = std::clamp<uint32_t>(t[0x78 / 4], 1, x.levels - first);
+        const uint32_t slice = std::min(t[0x7C / 4], x.layers - 1), select = t[0x84 / 4];
+        const auto vk = std::tuple{first, mips, slice, select};
+        if (auto v = x.views.find(vk); v != x.views.end()) return v->second;
+        auto swz = [](uint32_t c) {
+            switch (c & 7) {
+            case 0: return VK_COMPONENT_SWIZZLE_R;
+            case 1: return VK_COMPONENT_SWIZZLE_G;
+            case 2: return VK_COMPONENT_SWIZZLE_B;
+            case 3: return VK_COMPONENT_SWIZZLE_A;
+            case 4: return VK_COMPONENT_SWIZZLE_ZERO;
+            default: return VK_COMPONENT_SWIZZLE_ONE;
+            }
+        };
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = x.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = x.format;
+        vci.components = {swz(select >> 24), swz(select >> 16), swz(select >> 8), swz(select)};
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, mips, slice, 1};
+        VkImageView v;
+        check(vkCreateImageView(gpu.device, &vci, nullptr, &v), "vkCreateImageView");
+        return x.views[vk] = v;
+    }
+    // GX2Invalidate(mode, address, size): textures over memory the CPU wrote are read again.
+    void invalidate(uint32_t mode, uint32_t address, uint32_t size) {
+        if (!(mode & 2)) return;  // GX2_INVALIDATE_MODE_TEXTURE
+        const uint64_t end = uint64_t(address) + size;
+        for (auto it = textures_.begin(); it != textures_.end();) {
+            if (it->second.start < end && it->second.end > address) {
+                retired[frame % kSlots].textures.push_back(std::move(it->second));
+                it = textures_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    void destroy(Texture& x) {
+        for (auto& [k, v] : x.views) vkDestroyImageView(gpu.device, v, nullptr);
+        vkDestroyImage(gpu.device, x.image, nullptr);
+        vkFreeMemory(gpu.device, x.memory, nullptr);
+    }
+
+    // A GX2Sampler (SQ_TEX_SAMPLER_WORD0-2, gx2.cpp has the fields) as Vulkan's.
+    VkSampler sampler_of(const Words& w, bool compare) {
+        if (w.empty()) return compare ? compare_sampler : sampler;
+        std::array<uint32_t, 3> key{w[0], w[1], compare ? w[2] | 0x80000000u : w[2] & 0x7FFFFFFFu};
+        if (auto it = samplers_.find(key); it != samplers_.end()) return it->second;
+        const uint32_t w0 = w[0], w1 = w[1];
+        auto address = [&](uint32_t m) {
+            switch (m & 7) {
+            case 0: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            case 1: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+            case 2: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            case 3: return gpu.mirror_clamp ? VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;  // the half-border and border modes
+            }
+        };
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.addressModeU = address(w0), sci.addressModeV = address(w0 >> 3), sci.addressModeW = address(w0 >> 6);
+        sci.magFilter = ((w0 >> 9) & 7) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        sci.minFilter = ((w0 >> 12) & 7) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        const uint32_t mip = (w0 >> 17) & 3;
+        sci.mipmapMode = mip == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.minLod = float(w1 & 0x3FF) / 64.0f;
+        sci.maxLod = mip == 0 ? sci.minLod + 0.25f : float((w1 >> 10) & 0x3FF) / 64.0f;
+        sci.mipLodBias = float(int32_t(w1) >> 20) / 64.0f;
+        const uint32_t aniso = (w0 >> 19) & 7;
+        if (aniso && gpu.max_anisotropy > 1.0f) {
+            sci.anisotropyEnable = VK_TRUE;
+            sci.maxAnisotropy = std::min(float(1u << aniso), gpu.max_anisotropy);
+        }
+        const uint32_t border = (w0 >> 22) & 3;
+        sci.borderColor = border == 1 ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+                          : border == 2 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+                                        : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        if (border == 3) note("a sampler's border colour from its register: transparent black instead");
+        if (compare) {
+            sci.compareEnable = VK_TRUE;
+            sci.compareOp = static_cast<VkCompareOp>((w0 >> 26) & 7);
+        }
+        VkSampler v;
+        check(vkCreateSampler(gpu.device, &sci, nullptr, &v), "vkCreateSampler");
+        return samplers_[key] = v;
+    }
+
     // One stage's textures and samplers, written to a new descriptor set.
     VkDescriptorSet textures(Stage& sg) {
         VkDescriptorSet set;
@@ -1054,10 +1238,10 @@ struct Renderer::Impl {
                     found = true;
                     break;
                 }
-                if (!found) note("textures from the game's files: not loaded yet (drawn with a grey stand-in)");
+                if (!found) colour = texture_view(t);
             }
-            info[i] = {sampler, colour, VK_IMAGE_LAYOUT_GENERAL};
-            info[16 + i] = {compare_sampler, depth, VK_IMAGE_LAYOUT_GENERAL};
+            info[i] = {sampler_of(sg.samplers[i], false), colour, VK_IMAGE_LAYOUT_GENERAL};
+            info[16 + i] = {sampler_of(sg.samplers[i], true), depth, VK_IMAGE_LAYOUT_GENERAL};
         }
         for (uint32_t i = 0; i < 32; ++i) {
             VkWriteDescriptorSet& w = writes[i];
@@ -1109,8 +1293,10 @@ struct Renderer::Impl {
         std::vector<uint32_t> used;
         std::vector<VkImageView> views;
         uint32_t width = 8192, height = 8192;
+        const Module vs = shader(st->vs.shader, false), ps = shader(st->ps.shader, true);
         for (uint32_t t = 0; t < 8; ++t) {
-            if (st->colour[t].empty() || !((r.cb_target_mask >> (4 * t)) & 15)) continue;
+            // Only the targets the pixel shader writes: the game leaves others bound from earlier passes.
+            if (st->colour[t].empty() || !((r.cb_target_mask >> (4 * t)) & 15) || !((ps.outputs >> t) & 1)) continue;
             const Surface s = buffer_of(st->colour[t].data());
             Target& tg = target(s, false);
             views.push_back(view(tg, s.view_mip, 1, s.view_slice, 1, VK_IMAGE_ASPECT_COLOR_BIT));
@@ -1136,7 +1322,6 @@ struct Renderer::Impl {
             ++skipped;
             return;  // nothing it could change
         }
-        const Module vs = shader(st->vs.shader, false), ps = shader(st->ps.shader, true);
         // Records, textures (before rendering begins: they can make images).
         const VkDeviceAddress records[2] = {record(st->vs, false), record(st->ps, true)};
         const VkDescriptorSet sets[2] = {textures(st->vs), textures(st->ps)};
@@ -1277,6 +1462,87 @@ struct Renderer::Impl {
         dummies_ready = true;
     }
 
+    // QILIN_DUMP_FRAME=n (with QILIN_DUMP_DIR, default the working folder):
+    // at the end of frame n, every colour buffer and the two pictures as
+    // PPM files (converted to 8 bits a channel by a blit), for looking at
+    // what the renderer made. Waits for the GPU.
+    void dump(uint64_t number) {
+        const char* dir_env = std::getenv("QILIN_DUMP_DIR");
+        const std::string dir = dir_env && *dir_env ? dir_env : ".";
+        struct Item {
+            VkImage image;
+            uint32_t w, h;
+            VkImageLayout layout;
+            std::string name;
+        };
+        std::vector<Item> items;
+        for (auto& [key, t] : targets)
+            if (t.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+                char name[96];
+                std::snprintf(name, sizeof name, "%08X_%ux%u_%u", t.address, t.width, t.height, uint32_t(t.format.vk));
+                items.push_back({t.image, t.width, t.height, VK_IMAGE_LAYOUT_GENERAL, name});
+            }
+        const uint32_t index = uint32_t(number % kSlots);
+        if (tv[index].image) items.push_back({tv[index].image, tv[index].width, tv[index].height, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, "tv"});
+        if (drc[index].image) items.push_back({drc[index].image, drc[index].width, drc[index].height, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, "gamepad"});
+        {
+            const std::lock_guard q(host::queue_mutex());
+            vkDeviceWaitIdle(gpu.device);
+        }
+        for (const Item& it : items) {
+            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ici.extent = {it.w, it.h, 1};
+            ici.mipLevels = ici.arrayLayers = 1;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VkImage tmp;
+            check(vkCreateImage(gpu.device, &ici, nullptr, &tmp), "vkCreateImage");
+            VkDeviceMemory mem = bind_memory(tmp);
+            Block out = make_block(VkDeviceSize(it.w) * it.h * 4);
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            VkCommandBuffer c = slots[index].cmd;
+            check(vkResetCommandPool(gpu.device, slots[index].pool, 0), "vkResetCommandPool");
+            check(vkBeginCommandBuffer(c, &bi), "vkBeginCommandBuffer");
+            cmd = c;
+            layout(tmp, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            VkImageBlit2 region{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
+            region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.srcOffsets[1] = region.dstOffsets[1] = {int32_t(it.w), int32_t(it.h), 1};
+            VkBlitImageInfo2 b{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
+            b.srcImage = it.image, b.srcImageLayout = it.layout, b.dstImage = tmp, b.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.regionCount = 1, b.pRegions = &region, b.filter = VK_FILTER_NEAREST;
+            vkCmdBlitImage2(c, &b);
+            barrier();
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {it.w, it.h, 1};
+            vkCmdCopyImageToBuffer(c, tmp, VK_IMAGE_LAYOUT_GENERAL, out.buffer, 1, &copy);
+            barrier();
+            check(vkEndCommandBuffer(c), "vkEndCommandBuffer");
+            VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+            cbi.commandBuffer = c;
+            VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            si.commandBufferInfoCount = 1;
+            si.pCommandBufferInfos = &cbi;
+            {
+                const std::lock_guard q(host::queue_mutex());
+                check(vkQueueSubmit2(gpu.queue, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit2");
+                vkQueueWaitIdle(gpu.queue);
+            }
+            std::ofstream f(dir + "/frame" + std::to_string(number) + "_" + it.name + ".ppm", std::ios::binary);
+            f << "P6\n" << it.w << " " << it.h << "\n255\n";
+            for (uint32_t i = 0; i < it.w * it.h; ++i) f.write(reinterpret_cast<const char*>(out.mapped + 4 * i), 3);
+            vkDestroyBuffer(gpu.device, out.buffer, nullptr);
+            vkFreeMemory(gpu.device, out.memory, nullptr);
+            vkDestroyImage(gpu.device, tmp, nullptr);
+            vkFreeMemory(gpu.device, mem, nullptr);
+        }
+        rt::log("renderer: frame %llu's %zu pictures written to %s", static_cast<unsigned long long>(number), items.size(), dir.c_str());
+    }
+
     void render(const gx2::Frame& f) {
         const uint32_t index = static_cast<uint32_t>(f.number % kSlots);
         slot = &slots[index];
@@ -1285,6 +1551,8 @@ struct Renderer::Impl {
         check(vkResetFences(gpu.device, 1, &slot->done), "vkResetFences");
         check(vkResetCommandPool(gpu.device, slot->pool, 0), "vkResetCommandPool");
         check(vkResetDescriptorPool(gpu.device, slot->descriptors, 0), "vkResetDescriptorPool");
+        for (Texture& x : retired[index].textures) destroy(x);
+        retired[index].textures.clear();
         for (Block& b : slot->blocks) b.used = 0;
         slot->block = 0;
         uploaded.clear();
@@ -1354,6 +1622,11 @@ struct Renderer::Impl {
         }
         published.frame = f.number;
         published.draws = draws;
+        static const uint64_t dump_at = [] {
+            const char* e = std::getenv("QILIN_DUMP_FRAME");
+            return e && *e ? std::strtoull(e, nullptr, 10) : 0ull;
+        }();
+        if (dump_at && f.number == dump_at) dump(f.number);
         if (f.number % 300 == 1)
             rt::log("renderer: frame %llu: %llu draws (%llu not), %zu pipelines, %zu shaders", static_cast<unsigned long long>(f.number),
                     static_cast<unsigned long long>(draws), static_cast<unsigned long long>(skipped), pipelines.size(), modules.size());
@@ -1455,6 +1728,10 @@ Renderer::~Renderer() {
         vkDestroyFence(dev, s.done, nullptr);
         vkDestroyCommandPool(dev, s.pool, nullptr);
     }
+    for (auto& [k, x] : d.textures_) d.destroy(x);
+    for (auto& r : d.retired)
+        for (auto& x : r.textures) d.destroy(x);
+    for (auto& [k, v] : d.samplers_) vkDestroySampler(dev, v, nullptr);
     for (auto& [k, p] : d.pipelines) vkDestroyPipeline(dev, p, nullptr);
     for (VkImageView v : {d.dummy_view, d.dummy_depth_view})
         if (v) vkDestroyImageView(dev, v, nullptr);

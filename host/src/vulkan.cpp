@@ -167,6 +167,13 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     qci.pQueuePriorities = &priority;
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     f12.bufferDeviceAddress = VK_TRUE;
+    {
+        VkPhysicalDeviceVulkan12Features have12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have12};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        f12.samplerMirrorClampToEdge = have12.samplerMirrorClampToEdge;
+        g.mirror_clamp = have12.samplerMirrorClampToEdge;
+    }
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     for (const auto& r : kRequired13) f13.*r.f13 = VK_TRUE;
     // Optional features: on where the device has them.
@@ -179,6 +186,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     f2.features.samplerAnisotropy = have.samplerAnisotropy;
     f2.features.independentBlend = have.independentBlend;
     g.independent_blend = have.independentBlend;
+    f2.features.textureCompressionBC = have.textureCompressionBC;
+    g.bc_textures = have.textureCompressionBC;
     if (have.samplerAnisotropy) g.max_anisotropy = g.properties.limits.maxSamplerAnisotropy;
     g.logic_op = have.logicOp;
     g.wide_lines = have.wideLines;
