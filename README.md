@@ -77,4 +77,4 @@ In the game, **F1 or Esc** (a controller: Back and Start together) opens the set
 
 ## Licence
 
-MIT (`LICENSE`), for this project's own code. The game is Nintendo's and is not part of it.
+GPL-3.0 (`LICENSE`), for this project's own code, as in the other QilinRecomp projects: you may use, share, change and sell it, but anything you distribute that is built from it must come with its full source under the same licence. (Versions before 2026-11-21 were released under MIT, and those copies stay under MIT.) The game is Nintendo's and is not part of it.
