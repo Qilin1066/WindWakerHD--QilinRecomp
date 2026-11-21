@@ -417,4 +417,14 @@ void log(const char* format, ...) {
     va_end(args);
 }
 
+// QILIN_FP_NAN_TRAP's stopping point (cpu.hpp): defined here, so not inlined
+// into lifted code, and a debugger can break on it. The counter keeps the
+// call from being optimised away.
+namespace fp {
+void new_nan() {
+    static std::atomic<uint64_t> made{0};
+    made.fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace fp
+
 }  // namespace qilin::rt

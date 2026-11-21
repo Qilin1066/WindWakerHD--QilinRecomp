@@ -16,6 +16,7 @@
 #include "decoder.hpp"
 #include "idle.hpp"
 #include "image.hpp"
+#include "latte.hpp"
 #include "inflate.hpp"
 #include "lift.hpp"
 #include "qilin/rt/cpu.hpp"
@@ -1239,6 +1240,58 @@ void test_assets() {
     CHECK(!assets::bahs_shaders(bahs));
 }
 
+// Latte microcode, encoded by hand from the R700 ISA's tables: an ALU clause
+// (a MOV of a literal, then a MUL by 0.5), a texture clause (SAMPLE) and the
+// export that ends the program.
+void test_latte() {
+    using namespace qilin;
+    std::vector<uint32_t> w(20, 0);  // 10 slots of 64 bits
+    const auto slot = [&](size_t i, uint32_t a, uint32_t b) { w[2 * i] = a, w[2 * i + 1] = b; };
+    slot(0, 4, (8u << 26) | (2u << 18));                       // ALU @4, 3 slots
+    slot(1, 8, 1u << 23);                                      // TEX @8, 1 instruction
+    slot(2, 0, (0u | 1u << 3 | 2u << 6 | 3u << 9) | 1u << 21 | 40u << 23);  // EXPORT_DONE R0.xyzw, END
+    slot(4, 253u | 1u << 31, 25u << 7 | 1u << 4 | 1u << 21);  // MOV R1.x, literal.x ;
+    slot(5, 0x3F800000, 0);                                    // the literals
+    slot(6, 1u | 252u << 13 | 1u << 31, 1u << 7 | 1u << 4 | 1u << 21 | 1u << 29);  // MUL R1.y, R1.x, 0.5 ;
+    slot(8, 16u | 1u << 16, 2u | 0u << 9 | 1u << 12 | 2u << 15 | 3u << 18);       // SAMPLE R2.xyzw, R1, t0 s0
+    slot(9, 0u << 20 | 1u << 23 | 2u << 26 | 3u << 29, 0);
+    std::vector<uint8_t> code;
+    for (uint32_t x : w)
+        for (int i = 0; i < 4; ++i) code.push_back(static_cast<uint8_t>(x >> (8 * i)));
+    auto p = latte::decode(code);
+    CHECK(p.has_value());
+    if (!p) {
+        std::println(stderr, "  {}", p.error());
+        return;
+    }
+    CHECK(p->cf.size() == 3 && p->clauses.size() == 2);
+    CHECK(p->cf[0].format == latte::CfFormat::Alu && p->cf[0].count == 3);
+    CHECK(p->cf[2].format == latte::CfFormat::Export && p->cf[2].end_of_program && p->cf[2].sel[3] == 3);
+    const auto& alu = p->clauses[0].alu;
+    CHECK(alu.size() == 2);
+    if (alu.size() == 2) {
+        CHECK(alu[0].literal_count == 1 && alu[0].literals[0] == 0x3F800000);
+        CHECK(std::string_view(latte::alu_name(alu[0].insts[0])) == "MOV" && alu[0].insts[0].unit == 0);
+        CHECK(std::string_view(latte::alu_name(alu[1].insts[0])) == "MUL" && alu[1].insts[0].dst_chan == 1 &&
+              alu[1].insts[0].unit == 1 && alu[1].insts[0].src[1].sel == latte::kSrcHalf);
+    }
+    const auto& tex = p->clauses[1].tex;
+    CHECK(tex.size() == 1 && tex[0].inst == 16 && tex[0].dst_gpr == 2 && tex[0].src_gpr == 1 && tex[0].src_sel[3] == 3);
+    CHECK(latte::disassemble(*p).contains("SAMPLE R2.xyzw, R1, t0 s0"));
+
+    // A reserved ALU instruction, a clause past the end, no end at all: errors.
+    auto bad = code;
+    bad[6 * 8 + 4 + 1] = static_cast<uint8_t>((90u << 7) >> 8);  // MUL -> OP2 90 (reserved)
+    bad[6 * 8 + 4] = static_cast<uint8_t>(((90u << 7) & 0x80) | 0x10);
+    CHECK(!latte::decode(bad));
+    bad = code;
+    bad[0] = 9;  // the ALU clause at slot 9: runs past the end
+    CHECK(!latte::decode(bad));
+    bad.assign(code.begin(), code.begin() + 3 * 8);  // the control flow alone, its end cleared: runs off
+    bad[2 * 8 + 6] &= static_cast<uint8_t>(~0x20);
+    CHECK(!latte::decode(bad));
+}
+
 int main() {
     test_sha256();
     test_decoder();
@@ -1252,6 +1305,7 @@ int main() {
     test_fp();
     test_poll_loops();
     test_assets();
+    test_latte();
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);
         return 1;
