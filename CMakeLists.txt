@@ -98,7 +98,11 @@ target_link_libraries(qilin_game PRIVATE qilin_warnings qilin_zstd)
 
 # ---- Recompiler core ----
 add_library(qilin_core STATIC
+    recomp/src/cfg.cpp
     recomp/src/decoder.cpp
+    recomp/src/idle.cpp
+    recomp/src/image.cpp
+    recomp/src/lift.cpp
     recomp/src/rpx_json.cpp
 )
 target_include_directories(qilin_core PUBLIC recomp/src)
@@ -110,12 +114,56 @@ target_link_libraries(qilin PRIVATE qilin_core qilin_warnings)
 qilin_tool(qilin)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 
+# ---- Runtime (what players run: no std::format) ----
+add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/report.cpp)
+target_include_directories(qilin_rt PUBLIC runtime/include)
+target_link_libraries(qilin_rt PRIVATE qilin_warnings)
+
 enable_testing()
 add_executable(qilin_tests recomp/tests/tests.cpp)
-target_link_libraries(qilin_tests PRIVATE qilin_core qilin_warnings)
+target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)
 qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
 # qilin's exit codes: a usage error is 2, a missing file 1, the version 0.
 add_test(NAME qilin_version COMMAND qilin --version)
 add_test(NAME qilin_missing_file COMMAND qilin info no-such-file.rpx)
 set_tests_properties(qilin_missing_file PROPERTIES WILL_FAIL ON)
+
+# The lifter's differential test: random encodings of every instruction in the
+# slice, lifted at build time, run against an independent reference interpreter.
+add_executable(qilin_difftest_gen recomp/tests/difftest/gen.cpp)
+target_link_libraries(qilin_difftest_gen PRIVATE qilin_core qilin_warnings)
+qilin_tool(qilin_difftest_gen)
+add_custom_command(
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp
+    COMMAND qilin_difftest_gen ${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp
+    DEPENDS qilin_difftest_gen
+    COMMENT "Generating the lifter's differential test cases")
+add_executable(qilin_difftest
+    recomp/tests/difftest/run.cpp
+    recomp/tests/difftest/ref.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp)
+target_include_directories(qilin_difftest PRIVATE recomp/tests/difftest)
+target_link_libraries(qilin_difftest PRIVATE qilin_core qilin_rt qilin_warnings)
+qilin_tool(qilin_difftest)
+# Generated code: the lifter's output isn't held to our warning set (unused labels, locals).
+if(MSVC)
+    set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp PROPERTIES COMPILE_OPTIONS "/w")
+else()
+    set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/difftest_cases.cpp PROPERTIES COMPILE_OPTIONS "-w")
+endif()
+add_test(NAME qilin_difftest COMMAND qilin_difftest)
+
+# The runtime's floating-point helpers against exact rational arithmetic
+# (recomp/tests/fp/fp_check.py): rounding, the NI flush, round25, the single
+# multiply-add's one rounding, conversions, quantisation, and fres/frsqrte
+# (with hardware results for frsqrte). Built with this compiler and run on this
+# CPU, so each CI platform checks its own FPU's part in the results.
+add_executable(qilin_fp_eval recomp/tests/fp/fp_eval.cpp)
+target_link_libraries(qilin_fp_eval PRIVATE qilin_rt qilin_warnings)
+qilin_tool(qilin_fp_eval)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+    add_test(NAME qilin_fp_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/recomp/tests/fp/fp_check.py
+             $<TARGET_FILE:qilin_fp_eval> --cases 40000)
+endif()

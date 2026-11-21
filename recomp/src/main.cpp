@@ -11,6 +11,9 @@
 //   qilin disasm  <words.bin> [--base addr] [-o out.txt]
 //                                            a file of big-endian words, decoded (encoding sweep)
 //   qilin profile <game>                     instruction profile of the code sections
+//   qilin cfg     <game> [--json out.json]   function discovery + control flow, summary
+//   qilin coverage <game> [--list]           word accounting of the code: code / padding / dead / unknown
+//   qilin suspects <game>                    functions with problems, for review
 //   qilin wua     <file.wua>                 what a .wua archive holds
 //   qilin extract <file.wua> -o <folder> [--only prefix]
 //                                            its files (or those under a prefix) written out
@@ -33,8 +36,10 @@
 #include <string_view>
 #include <vector>
 
-#include "decoder.hpp"
 #include "bytes.hpp"
+#include "cfg.hpp"
+#include "decoder.hpp"
+#include "image.hpp"
 #include "rpx.hpp"
 #include "wua.hpp"
 
@@ -61,6 +66,9 @@ int usage() {
                "  qilin insns   <game> [-o out.txt]\n"
                "  qilin disasm  <words.bin> [--base addr] [-o out.txt]\n"
                "  qilin profile <game>\n"
+               "  qilin cfg     <game> [--json out.json]\n"
+               "  qilin coverage <game> [--list]\n"
+               "  qilin suspects <game>\n"
                "  qilin wua     <file.wua>\n"
                "  qilin extract <file.wua> -o <folder> [--only prefix]\n"
                "  qilin --version\n"
@@ -72,6 +80,7 @@ struct Args {
     std::string command, input;
     std::optional<std::string> out, json, title, only;
     uint32_t base = 0;
+    bool list = false;
 };
 
 uint32_t parse_u32(std::string_view s) {
@@ -100,6 +109,7 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--base") a.base = parse_u32(value());
         else if (arg == "--title") a.title = value();
         else if (arg == "--only") a.only = value();
+        else if (arg == "--list") a.list = true;
         else if (arg.starts_with("-")) throw Failure{std::format("unknown option {}", arg)};
         else if (a.input.empty()) a.input = arg;
         else throw Failure{std::format("unexpected argument {}", arg)};
@@ -282,6 +292,59 @@ int cmd_profile(const Args& a) {
     return 0;
 }
 
+Image load_image(const Args& a) {
+    const Rpx rpx = load_game(a);
+    try {
+        return Image(rpx);
+    } catch (const ImageError& e) {
+        throw Failure{std::format("{}: {}", a.input, e.what())};
+    }
+}
+
+int cmd_cfg(const Args& a) {
+    const Image image = load_image(a);
+    Cfg cfg(image);
+    cfg.run();
+    std::print("{}", cfg.summary());
+    std::println("from the executable's own tables: {} function symbols, {} relocated pointers in data ({} of them not already the linked value)",
+                 image.function_symbols.size(), image.pointer_sites.size(), image.relocations_applied);
+    if (a.json) {
+        std::ofstream f(*a.json, std::ios::binary);
+        if (!(f << cfg.to_json())) throw Failure{std::format("cannot write {}", *a.json)};
+    }
+    return 0;
+}
+
+int cmd_coverage(const Args& a) {
+    const Image image = load_image(a);
+    Cfg cfg(image);
+    cfg.run();
+    uint64_t unknown = 0;
+    for (const Coverage& c : cfg.coverage()) {
+        const uint64_t words = c.code + c.padding + c.dead + c.unknown;
+        std::println("{} {:08X}-{:08X}: {} words: code {} ({}), padding {}, dead {}, unknown {} ({}) in {} spans", c.section,
+                     c.lo, c.hi, words, c.code, percent(c.code, words, 3), c.padding, c.dead, c.unknown,
+                     percent(c.unknown, words, 3), c.unknown_spans.size());
+        if (a.list) {
+            for (const auto& [lo, hi] : c.unknown_spans) std::println("  {:08X}-{:08X} ({} words)", lo, hi, (hi - lo) / 4);
+            for (const auto& [lo, hi] : c.dead_spans) std::println("  dead {:08X}-{:08X} ({} words)", lo, hi, (hi - lo) / 4);
+        }
+        unknown += c.unknown;
+    }
+    return unknown ? 3 : 0;
+}
+
+int cmd_suspects(const Args& a) {
+    const Image image = load_image(a);
+    Cfg cfg(image);
+    cfg.run();
+    for (const Suspect& s : cfg.suspects()) std::println("{:08X} {}", s.start, s.why);
+    std::string rejected;
+    for (uint32_t r : cfg.rejected()) rejected += std::format(" {:08X}", r);
+    std::println("{} suspects; rejected starts: {}{}", cfg.suspects().size(), cfg.rejected().size(), rejected);
+    return 0;
+}
+
 int cmd_wua(const Args& a) {
     const Wua wua = open_wua(a.input);
     // Each top-level folder (a title), then its own folders with their totals.
@@ -358,6 +421,9 @@ int main(int argc, char** argv) {
         if (a.command == "insns") return cmd_insns(a);
         if (a.command == "disasm") return cmd_disasm(a);
         if (a.command == "profile") return cmd_profile(a);
+        if (a.command == "cfg") return cmd_cfg(a);
+        if (a.command == "coverage") return cmd_coverage(a);
+        if (a.command == "suspects") return cmd_suspects(a);
         if (a.command == "wua") return cmd_wua(a);
         if (a.command == "extract") return cmd_extract(a);
         return usage();

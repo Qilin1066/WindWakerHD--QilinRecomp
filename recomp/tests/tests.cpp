@@ -4,14 +4,20 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <print>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "bytes.hpp"
+#include "cfg.hpp"
 #include "decoder.hpp"
+#include "idle.hpp"
+#include "image.hpp"
 #include "inflate.hpp"
+#include "lift.hpp"
+#include "qilin/rt/cpu.hpp"
 #include "rpx.hpp"
 #include "sha256.hpp"
 #include "wua.hpp"
@@ -694,6 +700,486 @@ void test_rpx() {
     CHECK(fails(with([](RpxBuilder& b) { put_be32(b.secs[6].data, 16, 500); })));          // a symbol's name
 }
 
+// ---------------------------------------------------------------- CFG
+
+// A synthetic program with one function for each way a function is found,
+// a CodeWarrior switch, a register-save chain, the get-PC idiom, an indirect
+// tail call, padding and dead code. Code at 0x80003100-0x80003300, data at
+// 0x80005000 (the Wii recomps' test program, at their addresses: the pass
+// doesn't care where a program sits). The bytes hold the code at 0x100 and
+// the data at 0x300.
+struct Program {
+    std::vector<uint8_t> bytes = std::vector<uint8_t>(0x400, 0);
+    static constexpr uint32_t kText = 0x80003100, kData = 0x80005000;
+
+    void word(uint32_t a, uint32_t w) {
+        put_be32(bytes, a >= kData ? 0x300 + (a - kData) : 0x100 + (a - kText), w);
+    }
+    static uint32_t b(uint32_t pc, uint32_t to, bool link = false) {
+        return 0x48000000u | ((to - pc) & 0x03FFFFFCu) | (link ? 1u : 0u);
+    }
+    static uint32_t bc(uint32_t pc, unsigned bo, unsigned bi, uint32_t to) {
+        return (16u << 26) | (bo << 21) | (bi << 16) | ((to - pc) & 0xFFFCu);
+    }
+    static uint32_t li(unsigned rd, int16_t v) { return (14u << 26) | (rd << 21) | static_cast<uint16_t>(v); }
+
+    Program() {
+
+        // 80003100 entry: calls, a lis/addi pointer, then a tail call.
+        word(0x80003100, 0x9421FFF0);                     // stwu r1,-16(r1)
+        word(0x80003104, b(0x80003104, 0x80003140, true)); // bl switch
+        word(0x80003108, b(0x80003108, 0x80003180, true)); // bl save chain, first entry
+        word(0x8000310C, b(0x8000310C, 0x80003184, true)); // bl save chain, second entry
+        word(0x80003110, b(0x80003110, 0x800031A0, true)); // bl get-PC user
+        word(0x80003114, 0x3C608000);                     // lis r3,0x8000
+        word(0x80003118, 0x386331D0);                     // addi r3,r3,0x31D0: thread entry
+        word(0x8000311C, 0x38210010);                     // addi r1,r1,16
+        word(0x80003120, b(0x80003120, 0x800031C0));      // b: tail call
+        // 80003140 switch (r3) with cases 0, 1, 2 and a default.
+        word(0x80003140, 0x28030002);                     // cmplwi r3,2
+        word(0x80003144, bc(0x80003144, 12, 1, 0x80003170)); // bgt default
+        word(0x80003148, 0x3C808000);                     // lis r4,0x8000
+        word(0x8000314C, 0x5460103A);                     // slwi r0,r3,2
+        word(0x80003150, 0x38845000);                     // addi r4,r4,0x5000
+        word(0x80003154, 0x7C04002E);                     // lwzx r0,r4,r0
+        word(0x80003158, 0x7C0903A6);                     // mtctr r0
+        word(0x8000315C, 0x4E800420);                     // bctr
+        word(0x80003160, li(3, 0));
+        word(0x80003164, 0x4E800020);
+        word(0x80003168, li(3, 1));
+        word(0x8000316C, 0x4E800020);
+        word(0x80003170, li(3, -1));                      // default
+        word(0x80003174, 0x4E800020);
+        word(0x80003178, li(3, 2));                       // case 2, after the default
+        word(0x8000317C, 0x4E800020);
+        // 80003180 register-save chain: two entry points, the first falls into the second.
+        word(0x80003180, 0x91CBFFF8);                     // stw r14,-8(r11)
+        word(0x80003184, 0x91EBFFFC);                     // stw r15,-4(r11)
+        word(0x80003188, 0x4E800020);
+        // 800031A0 reads the PC: bl to the next instruction is not a call.
+        word(0x800031A0, b(0x800031A0, 0x800031A4, true));
+        word(0x800031A4, 0x7C6802A6);                     // mflr r3
+        word(0x800031A8, 0x4E800020);
+        word(0x800031C0, li(3, 5));                       // reached only by the tail call
+        word(0x800031C4, 0x4E800020);
+        word(0x800031D0, li(3, 6));                       // reached only through lis/addi
+        word(0x800031D4, 0x4E800020);
+        word(0x800031E0, li(3, 7));                       // reached only through a vtable in data
+        word(0x800031E4, b(0x800031E4, 0x800031EC));
+        word(0x800031E8, li(3, 9));                       // dead: nothing reaches it
+        word(0x800031EC, 0x4E800020);
+        word(0x80003200, li(3, 8));                       // referenced by nothing: a gap
+        word(0x80003204, 0x4E800020);
+        word(0x80003210, 0x81830000);                     // lwz r12,0(r3)
+        word(0x80003214, 0x7D8903A6);                     // mtctr r12
+        word(0x80003218, 0x4E800420);                     // bctr: an indirect tail call
+        // 80003220 tail-calls a function that sets up a frame inside its own
+        // bound, leaving its blr unreachable after the tail call.
+        word(0x80003220, li(3, 1));
+        word(0x80003224, b(0x80003224, 0x8000322C));
+        word(0x80003228, 0x4E800020);                     // leftover blr: dead
+        word(0x8000322C, 0x9421FFF0);                     // stwu r1,-16(r1): a function
+        word(0x80003230, 0x38210010);
+        word(0x80003234, 0x4E800020);
+        // 80003240 ends with a call through bctr; its epilogue stays behind.
+        word(0x80003240, 0x9421FFF0);
+        word(0x80003244, 0x7C6903A6);                     // mtctr r3
+        word(0x80003248, 0x4E800420);                     // bctr
+        word(0x8000324C, 0x38210010);                     // leftover epilogue: dead
+        word(0x80003250, 0x4E800020);
+
+        word(0x80005000, 0x80003160);                     // the switch's table
+        word(0x80005004, 0x80003168);
+        word(0x80005008, 0x80003178);
+        word(0x8000500C, 0x800031E0);                     // a vtable
+        word(0x80005010, 0x80003210);
+        word(0x80005014, 0x80003220);
+        word(0x80005018, 0x80003240);
+    }
+};
+
+// The program as an image: no relocations, so any word of data may be a pointer.
+std::optional<Image> image_of(const std::vector<uint8_t>& bytes) {
+    Image image;
+    image.entry = Program::kText;
+    const auto at = [&](size_t lo, size_t hi) { return std::vector<uint8_t>(bytes.begin() + static_cast<std::ptrdiff_t>(lo), bytes.begin() + static_cast<std::ptrdiff_t>(hi)); };
+    if (!image.add({"text", true, Program::kText, 0x200, at(0x100, 0x300)})) return std::nullopt;
+    if (!image.add({"data", false, Program::kData, 0x100, at(0x300, 0x400)})) return std::nullopt;
+    return image;
+}
+
+void test_cfg() {
+    const Program p;
+    auto dol = image_of(p.bytes);
+    CHECK(dol.has_value());
+    if (!dol) return;
+    Cfg cfg(*dol);
+    cfg.run();
+    const auto& fs = cfg.functions();
+    const std::vector<std::pair<uint32_t, Origin>> expected = {
+        {0x80003100, Origin::Entry},   {0x80003140, Origin::Call},    {0x80003180, Origin::Call},
+        {0x80003184, Origin::Call},    {0x800031A0, Origin::Call},    {0x800031C0, Origin::TailCall},
+        {0x800031D0, Origin::ImmPtr},  {0x800031E0, Origin::DataPtr}, {0x80003200, Origin::Gap},
+        {0x80003210, Origin::DataPtr}, {0x80003220, Origin::DataPtr}, {0x8000322C, Origin::TailCall},
+        {0x80003240, Origin::DataPtr},
+    };
+    CHECK(fs.size() == expected.size());
+    for (const auto& [start, origin] : expected) {
+        auto it = fs.find(start);
+        if (it == fs.end() || it->second.origin != origin)
+            std::println(stderr, "  function {:08x}: {}", start, it == fs.end() ? "missing" : origin_name(it->second.origin));
+        CHECK(it != fs.end() && it->second.origin == origin);
+    }
+    if (fs.size() != expected.size()) return;
+
+    const Function& entry = fs.at(0x80003100);
+    CHECK(entry.calls == (std::set<uint32_t>{0x80003140, 0x80003180, 0x80003184, 0x800031A0}));
+    CHECK(entry.tails == (std::set<uint32_t>{0x800031C0}));
+    CHECK(entry.insns.size() == 9);
+    const Function& sw = fs.at(0x80003140);
+    CHECK(sw.jtabs.size() == 1);
+    if (sw.jtabs.size() == 1) {
+        CHECK(sw.jtabs[0].proven);
+        CHECK(sw.jtabs[0].table == 0x80005000);
+        CHECK(sw.jtabs[0].entries == (std::vector<uint32_t>{0x80003160, 0x80003168, 0x80003178}));
+    }
+    CHECK(sw.insns.size() == 16);
+    CHECK(sw.leaders.contains(0x80003178) && sw.leaders.contains(0x80003170));
+    CHECK(fs.at(0x80003180).falls_into == 0x80003184 && fs.at(0x80003180).insns.size() == 1);
+    CHECK(fs.at(0x800031A0).calls.empty() && fs.at(0x800031A0).insns.size() == 3);
+    CHECK(fs.at(0x800031E0).insns.size() == 3);
+    CHECK(fs.at(0x80003210).itails == (std::vector<uint32_t>{0x80003218}));
+    CHECK(fs.at(0x80003220).tails == (std::set<uint32_t>{0x8000322C}) && fs.at(0x80003220).insns.size() == 2);
+    CHECK(fs.at(0x80003240).itails == (std::vector<uint32_t>{0x80003248}));
+    CHECK(cfg.suspects().empty());
+    CHECK(cfg.rejected().empty());
+
+    const auto cov = cfg.coverage();
+    CHECK(cov.size() == 1);
+    if (cov.size() == 1) {
+        CHECK(cov[0].code == 51);
+        CHECK(cov[0].dead == 4);  // 800031E8, the leftover blr at 80003228, the epilogue at 8000324C
+        CHECK(cov[0].unknown == 0);
+        CHECK(cov[0].padding == 128 - 55);
+    }
+    CHECK(cfg.to_json().contains("\"falls_into\": \"0x80003184\""));
+    CHECK(percent(1, 3, 2) == "33.33%" && percent(2, 3, 0) == "67%" && percent(0, 0, 1) == "n/a");
+
+    // Weak evidence that reaches an invalid word is rejected: a data pointer
+    // to a clean boundary whose code runs into a reserved encoding.
+    Program q;
+    q.word(0x80003260, Program::li(3, 1));
+    q.word(0x80003264, 0x7C83202F);  // lwzx with the record bit: invalid
+    q.word(0x80005020, 0x80003260);
+    auto dol2 = image_of(q.bytes);
+    CHECK(dol2.has_value());
+    if (!dol2) return;
+    Cfg cfg2(*dol2);
+    cfg2.run();
+    CHECK(!cfg2.functions().contains(0x80003260));
+    CHECK(cfg2.rejected() == (std::vector<uint32_t>{0x80003260}));
+    CHECK(cfg2.coverage()[0].unknown == 2);
+}
+
+// Switches found in Punch-Out!!: each case adds one function at 0x80003260,
+// reached through a pointer in data (0x80005048), with its table at
+// 0x80005040 (two entries). `run` returns that function's tables.
+struct SwitchCase {
+    std::vector<std::pair<uint32_t, uint32_t>> code;
+    std::vector<uint32_t> table;
+    std::vector<std::pair<uint32_t, uint32_t>> extra_data = {};
+};
+
+std::optional<Function> run_switch(const SwitchCase& c, std::vector<uint32_t>* starts = nullptr) {
+    Program p;
+    for (const auto& [a, w] : c.code) p.word(a, w);
+    for (size_t k = 0; k < c.table.size(); ++k) p.word(0x80005040 + 4 * static_cast<uint32_t>(k), c.table[k]);
+    p.word(0x80005048, 0x80003260);
+    for (const auto& [a, w] : c.extra_data) p.word(a, w);
+    auto dol = image_of(p.bytes);
+    if (!dol) return std::nullopt;
+    Cfg cfg(*dol);
+    cfg.run();
+    if (starts)
+        for (const auto& [s, f] : cfg.functions()) starts->push_back(s);
+    auto it = cfg.functions().find(0x80003260);
+    if (it == cfg.functions().end()) return std::nullopt;
+    return it->second;
+}
+
+bool proven_two(const std::optional<Function>& f, uint32_t c0, uint32_t c1) {
+    return f && f->jtabs.size() == 1 && f->jtabs[0].proven && f->jtabs[0].table == 0x80005040 &&
+           f->jtabs[0].entries == std::vector<uint32_t>{c0, c1};
+}
+
+// The lifter on the synthetic program: control flow (its semantics are the
+// differential test's job, qilin_difftest).
+void test_lift() {
+    const Program p;
+    auto dol = image_of(p.bytes);
+    CHECK(dol.has_value());
+    if (!dol) return;
+    Cfg cfg(*dol);
+    cfg.run();
+    const auto& fs = cfg.functions();
+    auto lifted = [&](uint32_t a) { return lift(lift_input(cfg, fs.at(a))); };
+    const Lifted entry = lifted(0x80003100);
+    CHECK(entry.ok);
+    CHECK(entry.code.contains("void fn_80003100(Cpu& c)"));
+    CHECK(entry.code.contains("fn_80003140(c);"));          // a call
+    CHECK(entry.code.contains("fn_800031C0(c); return;"));  // the tail call
+    const Lifted sw = lifted(0x80003140);
+    CHECK(sw.ok);
+    CHECK(sw.code.contains("switch (ctr) { case 0x80003160u: goto L_80003160; case 0x80003168u: goto L_80003168; case 0x80003178u: goto L_80003178;"));
+    const Lifted pc = lifted(0x800031A0);  // the get-PC idiom: LR gets the next address, no call
+    CHECK(pc.ok && pc.code.contains("lr = 0x800031A4u;") && !pc.code.contains("fn_800031A4"));
+    const Lifted itail = lifted(0x80003210);
+    CHECK(itail.ok && itail.code.contains("c.hooks->call(c, ctr & ~3u); return;"));
+    const Lifted chain = lifted(0x80003180);  // falls into the next entry point
+    CHECK(chain.ok && chain.code.contains("fn_80003184(c); return;"));
+    // Floating point: ps0 locals, single-precision results in both halves.
+    LiftInput fp;
+    fp.start = 0x80003000;
+    fp.insns = {{0x80003000, ppc::decode(0xFC21102Au)},   // fadd f1,f1,f2
+                {0x80003004, ppc::decode(0xEC6400B2u)},   // fmuls f3,f4,f2
+                {0x80003008, ppc::decode(0x4E800020u)}};  // blr
+    const Lifted fl = lift(fp);
+    CHECK(fl.ok && fl.code.contains("f1 = fp::flush(fp::add(f1, f2));"));
+    CHECK(fl.code.contains("fp::single(fp::mul(f4, fp::round25(f2)))") && fl.code.contains("p3 = t;"));
+    // Outside the slice: the reason, and where.
+    LiftInput ps;
+    ps.start = 0x80003000;
+    ps.insns = {{0x80003000, ppc::decode(0x100327ECu)}, {0x80003004, ppc::decode(0x4E800020u)}};  // dcbz_l r3,r4; blr
+    const Lifted no = lift(ps);
+    CHECK(!no.ok && no.why == "locked cache (dcbz_l)" && no.why_at == 0x80003000);
+    // Paired singles: both halves from the old values, then written.
+    LiftInput pa;
+    pa.start = 0x80003000;
+    pa.insns = {{0x80003000, ppc::decode(0x1021102Au)}, {0x80003004, ppc::decode(0x4E800020u)}};  // ps_add f1,f1,f2; blr
+    const Lifted pl = lift(pa);
+    CHECK(pl.ok && pl.code.contains("const double t0 = fp::single(fp::add(f1, f2)); const double t1 = fp::single(fp::add(p1, p2)); f1 = t0; p1 = t1;"));
+    std::string why;
+    CHECK(!in_slice(ppc::decode(0x7C632614u), &why) && why.contains("overflow-enable"));  // addo r3,r3,r4
+}
+
+// The floating-point primitives lifted code and the differential test's
+// reference both use (rt::fp), against known answers.
+void test_fp() {
+    namespace fp = ::qilin::rt::fp;
+    auto b = [](double d) { return fp::bits(d); };
+    auto d = [](uint64_t x) { return fp::from_bits(x); };
+    // GQR quantisation (psq_l / psq_st): types 4 u8, 5 u16, 6 s8, 7 s16, 0 float;
+    // the 6-bit scale is signed (63 means -1), loads multiply by 2^-s, stores by 2^s.
+    CHECK(fp::dequantize(4, 0, 0xFF) == 255.0 && fp::dequantize(6, 0, 0x80) == -128.0);
+    CHECK(fp::dequantize(5, 4, 4096) == 256.0 && fp::dequantize(7, 63, 0xFFFF) == -2.0);
+    CHECK(fp::dequantize(7, 8, 0x0180) == 1.5 && fp::dequantize(0, 17, 0x3F800000u) == 1.0);  // float ignores the scale
+    CHECK(fp::quantize(7, 0, 1e6) == 0x7FFF && fp::quantize(7, 0, -1e6) == 0x8000);              // clamped
+    CHECK(fp::quantize(6, 0, -200.0) == 0x80 && fp::quantize(4, 0, -3.0) == 0 && fp::quantize(5, 0, 70000.0) == 0xFFFF);
+    CHECK(fp::quantize(6, 0, 2.9) == 2 && fp::quantize(6, 0, -2.9) == 0xFE);                     // toward zero
+    CHECK(fp::quantize(4, 1, 3.0) == 6 && fp::quantize(7, 63, 9.0) == 4);                         // 2^1, 2^-1 (4.5 → 4)
+    CHECK(fp::quantize(7, 0, std::numeric_limits<double>::quiet_NaN()) == 0);
+    CHECK(fp::quantize(0, 0, 1.0) == 0x3F800000u && fp::quantize(0, 0, -0.0) == 0x80000000u);
+    CHECK(fp::quantize(0, 0, d(0x3800000000000000ull)) == 0 && fp::quantize(0, 0, -d(0x3800000000000000ull)) == 0x80000000u);  // 2^-127: single subnormal → signed zero
+    CHECK(fp::quantize(0, 0, d(0x3810000000000000ull)) == 0x00800000u);                          // 2^-126: smallest normal kept
+    // frsqrte: input and Broadway's result, from the Dolphin project's hardware-derived
+    // unit tests (Source/UnitTests/Common/FloatUtilsTest.cpp, Core/PowerPC/TestValues.h).
+    static const std::pair<uint64_t, uint64_t> rsqrt[] = {
+        {0x0000000000000000ull, 0x7FF0000000000000ull}, {0x0000000000000001ull, 0x617FFE8000000000ull}, {0x0000000001000000ull, 0x60BFFE8000000000ull},
+        {0x000FFFFFFFFFFFFFull, 0x5FE000082C000000ull}, {0x0010000000000000ull, 0x5FDFFE8000000000ull}, {0x0010000000000002ull, 0x5FDFFE8000000000ull},
+        {0x3FF0000000000000ull, 0x3FEFFE8000000000ull}, {0x7FEFFFFFFFFFFFFFull, 0x1FF000082C000000ull}, {0x7FF0000000000000ull, 0x0000000000000000ull},
+        {0x7FF0000000000001ull, 0x7FF8000000000001ull}, {0x7FF7FFFFFFFFFFFFull, 0x7FFFFFFFFFFFFFFFull}, {0x7FF8000000000000ull, 0x7FF8000000000000ull},
+        {0x7FFFFFFFFFFFFFFFull, 0x7FFFFFFFFFFFFFFFull}, {0x8000000000000000ull, 0xFFF0000000000000ull}, {0x8000000000000001ull, 0x7FF8000000000000ull},
+        {0x8000000001000000ull, 0x7FF8000000000000ull}, {0x800FFFFFFFFFFFFFull, 0x7FF8000000000000ull}, {0x8010000000000000ull, 0x7FF8000000000000ull},
+        {0x8010000000000002ull, 0x7FF8000000000000ull}, {0xBFF0000000000000ull, 0x7FF8000000000000ull}, {0xFFEFFFFFFFFFFFFFull, 0x7FF8000000000000ull},
+        {0xFFF0000000000000ull, 0x7FF8000000000000ull}, {0xFFF0000000000001ull, 0xFFF8000000000001ull}, {0xFFF7FFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull},
+        {0xFFF8000000000000ull, 0xFFF8000000000000ull}, {0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull}, {0x3800000000000000ull, 0x43E69FA000000000ull},
+        {0x3810000000000000ull, 0x43DFFE8000000000ull}, {0xB800000000000000ull, 0x7FF8000000000000ull}, {0xB810000000000000ull, 0x7FF8000000000000ull},
+        {0x3800123456789ABCull, 0x43E6936060000000ull}, {0x3810123456789ABCull, 0x43DFED3070000000ull}, {0xB800123456789ABCull, 0x7FF8000000000000ull},
+        {0xB810123456789ABCull, 0x7FF8000000000000ull}, {0x3680000000000000ull, 0x44A69FA000000000ull}, {0x36A0000000000000ull, 0x44969FA000000000ull},
+        {0x36B0000000000000ull, 0x448FFE8000000000ull}, {0xB680000000000000ull, 0x7FF8000000000000ull}, {0xB6A0000000000000ull, 0x7FF8000000000000ull},
+        {0xB6B0000000000000ull, 0x7FF8000000000000ull}, {0x3680123456789ABCull, 0x44A6936060000000ull}, {0x36A0123456789ABCull, 0x4496936060000000ull},
+        {0x36B0123456789ABCull, 0x448FED3070000000ull}, {0xB680123456789ABCull, 0x7FF8000000000000ull}, {0xB6A0123456789ABCull, 0x7FF8000000000000ull},
+        {0xB6B0123456789ABCull, 0x7FF8000000000000ull}, {0x47C0000000000000ull, 0x3C069FA000000000ull}, {0x47D0000000000000ull, 0x3BFFFE8000000000ull},
+        {0xC7C0000000000000ull, 0x7FF8000000000000ull}, {0xC7D0000000000000ull, 0x7FF8000000000000ull}, {0x37F0000000000000ull, 0x43EFFE8000000000ull},
+        {0x37E0000000000000ull, 0x43F69FA000000000ull}, {0xB7F0000000000000ull, 0x7FF8000000000000ull}, {0xB7E0000000000000ull, 0x7FF8000000000000ull},
+        {0x3FF8000000000000ull, 0x3FEA204000000000ull}, {0x408F400000000000ull, 0x3FA0310800000000ull}, {0xC008000000000000ull, 0x7FF8000000000000ull}};
+    for (const auto& [in, want] : rsqrt) {
+        if (b(fp::estimate_rsqrt(d(in))) != want) std::println(stderr, "  frsqrte({:016X}) = {:016X}, not {:016X}", in, b(fp::estimate_rsqrt(d(in))), want);
+        CHECK(b(fp::estimate_rsqrt(d(in))) == want);
+    }
+    CHECK(b(fp::estimate_reciprocal(1.0)) == 0x3FEFFF0000000000ull);  // the table's first entry, by hand
+    // fmadds rounds once: the case found in Mario Strikers Charged, where a double fma
+    // rounded again to single gives 0xBF55BF18 instead of hardware's 0xBF55BF17.
+    const double ma = fp::load_single(0x42480000u), mc = fp::load_single(0xBC88CC38u), mb = fp::load_single(0x1B1C72A0u);
+    CHECK(fp::store_single(fp::single(fp::madd_single(ma, mc, mb, false))) == 0xBF55BF17u);
+    CHECK(fp::store_single(static_cast<double>(static_cast<float>(std::fma(ma, mc, mb)))) == 0xBF55BF18u);
+    // lfs / stfs: the manual's bitwise conversions.
+    CHECK(fp::load_single(0x3F800000u) == 1.0);
+    CHECK(b(fp::load_single(0x7F800001u)) == 0x7FF0000020000000ull);  // a signalling NaN stays signalling
+    CHECK(b(fp::load_single(0x00000001u)) == 0x36A0000000000000ull);  // the smallest subnormal single, normalised
+    CHECK(fp::store_single(1.0) == 0x3F800000u);
+    CHECK(fp::store_single(d(0x36A0000000000000ull)) == 0x00000001u);  // 2^-149
+    CHECK(fp::store_single(d(0x36B0000000000000ull)) == 0x00000002u);  // 2^-148
+    CHECK(fp::store_single(d(0x3FF0000010000001ull)) == 0x3F800000u);  // truncates, doesn't round
+    // frC's 25-bit rounding.
+    CHECK(b(fp::round25(d(0x3FF0000004000000ull))) == 0x3FF0000000000000ull);
+    CHECK(b(fp::round25(d(0x3FF0000008000000ull))) == 0x3FF0000010000000ull);
+    // fctiw / fctiwz.
+    CHECK(b(fp::to_int(3.7, true)) == 0xFFF8000000000003ull);
+    CHECK(b(fp::to_int(2.5, false)) == 0xFFF8000000000002ull);  // ties to even
+    CHECK(b(fp::to_int(-0.5, true)) == 0xFFF8000100000000ull);  // negative, converts to zero
+    CHECK(b(fp::to_int(1e10, true)) == 0xFFF800007FFFFFFFull);
+    CHECK(b(fp::to_int(-1e10, true)) == 0xFFF8000080000000ull);
+    CHECK(b(fp::to_int(d(fp::kDefaultNan), true)) == 0xFFF8000080000000ull);
+    // NaNs: the first NaN operand made quiet, else the default NaN (positive, unlike x86's).
+    CHECK(b(fp::add(d(0x7FF0000000000001ull), 1.0)) == 0x7FF8000000000001ull);
+    CHECK(b(fp::add(1.0, d(0xFFF8000000000005ull))) == 0xFFF8000000000005ull);
+    CHECK(b(fp::sub(std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity())) == fp::kDefaultNan);
+    CHECK(b(fp::madd(1.0, d(0x7FF8000000000003ull), d(0x7FF8000000000002ull), true)) == 0x7FF8000000000002ull);  // b before c, unnegated
+    // FPSCR[NI]: subnormal results become signed zeros.
+    CHECK(b(fp::flush(d(0x8000000000000001ull))) == 0x8000000000000000ull);
+    CHECK(b(fp::single(d(0xB800000000000000ull))) == 0x8000000000000000ull);  // -2^-127: a subnormal single
+    CHECK(fp::single(d(0x3810000000000000ull)) == d(0x3810000000000000ull));   // 2^-126: the smallest normal single
+    CHECK(fp::compare(1.0, d(fp::kDefaultNan)) == 1 && fp::compare(1.0, 2.0) == 8 && fp::compare(-0.0, 0.0) == 2);
+}
+
+void test_cfg_switches() {
+    using P = Program;
+    const uint32_t blr = 0x4E800020, mtctr_r0 = 0x7C0903A6, bctr = 0x4E800420;
+
+    // A word in data that happens to equal a case label must not make the
+    // label a function: that would cut the switch's function short.
+    {
+        const SwitchCase c{{{0x80003260, 0x28030001},                            // cmplwi r3,1
+                            {0x80003264, P::bc(0x80003264, 12, 1, 0x80003284)},  // bgt default
+                            {0x80003268, 0x3C808000},                            // lis r4,0x8000
+                            {0x8000326C, 0x5460103A},                            // slwi r0,r3,2
+                            {0x80003270, 0x38845040},                            // addi r4,r4,0x5040
+                            {0x80003274, 0x7C04002E},                            // lwzx r0,r4,r0
+                            {0x80003278, mtctr_r0},
+                            {0x8000327C, bctr},
+                            {0x80003280, P::li(3, 0)},
+                            {0x80003284, blr},
+                            {0x80003288, P::li(3, 1)},
+                            {0x8000328C, P::b(0x8000328C, 0x80003284)}},
+                           {0x80003280, 0x80003288},
+                           {{0x80005050, 0x80003288}}};  // the stray "pointer"
+        std::vector<uint32_t> starts;
+        const auto f = run_switch(c, &starts);
+        CHECK(proven_two(f, 0x80003280, 0x80003288));
+        CHECK(std::ranges::find(starts, 0x80003288u) == starts.end());
+    }
+    // The bound check after the shift, and the index register reused for the
+    // table's address after the check.
+    {
+        const SwitchCase c{{{0x80003260, 0x5469103A},                            // slwi r9,r3,2
+                            {0x80003264, 0x28030001},                            // cmplwi r3,1
+                            {0x80003268, P::bc(0x80003268, 12, 1, 0x80003288)},  // bgt default
+                            {0x8000326C, 0x3C608000},                            // lis r3,0x8000
+                            {0x80003270, 0x38635040},                            // addi r3,r3,0x5040
+                            {0x80003274, 0x7C63482E},                            // lwzx r3,r3,r9
+                            {0x80003278, 0x7C6903A6},                            // mtctr r3
+                            {0x8000327C, bctr},
+                            {0x80003280, P::li(3, 0)},
+                            {0x80003284, blr},
+                            {0x80003288, P::li(3, 1)},
+                            {0x8000328C, blr}},
+                           {0x80003280, 0x80003288}};
+        CHECK(proven_two(run_switch(c), 0x80003280, 0x80003288));
+        // ... but not if the index changes between the shift and the check.
+        SwitchCase d = c;
+        d.code.insert(d.code.begin() + 1, {0x80003264, 0x38630001});  // addi r3,r3,1 (overrides the cmplwi)
+        d.code.erase(d.code.begin() + 2);
+        d.code.push_back({0x80003290, 0x28030001});  // keep a check, but out of line
+        const auto g = run_switch(d);
+        CHECK(g && (g->jtabs.empty() || !g->jtabs[0].proven));
+    }
+    // A loop whose table base is set (lis r31) after an earlier, unrelated use
+    // of r31: constant from the loop's head on.
+    const std::vector<std::pair<uint32_t, uint32_t>> loop_base = {
+        {0x80003260, P::li(31, 0)},                         // li r31,0
+        {0x80003264, 0x7FE3FB78},                           // mr r3,r31
+        {0x80003268, 0x3FE08000},                           // lis r31,0x8000 (the region's head)
+        {0x8000326C, 0x28040001},                           // cmplwi r4,1 (loop top)
+        {0x80003270, P::bc(0x80003270, 12, 1, 0x80003294)}, // bgt latch
+        {0x80003274, 0x5480103A},                           // slwi r0,r4,2
+        {0x80003278, 0x38BF5040},                           // addi r5,r31,0x5040
+        {0x8000327C, 0x7CA5002E},                           // lwzx r5,r5,r0
+        {0x80003280, 0x7CA903A6},                           // mtctr r5
+        {0x80003284, bctr},
+        {0x80003288, P::li(3, 0)},
+        {0x8000328C, P::b(0x8000328C, 0x80003294)},
+        {0x80003290, P::li(3, 1)},
+        {0x80003294, 0x38840001},                           // addi r4,r4,1 (latch)
+        {0x80003298, 0x2C040004},                           // cmpwi r4,4
+        {0x8000329C, P::bc(0x8000329C, 12, 0, 0x8000326C)}, // blt loop top
+        {0x800032A0, blr}};
+    CHECK(proven_two(run_switch({loop_base, {0x80003288, 0x80003290}}), 0x80003288, 0x80003290));
+    {
+        SwitchCase c{loop_base, {0x80003288, 0x80003290}};
+        c.code.push_back({0x80003290, 0x3BE00000});  // case 1 rewrites r31 inside the loop
+        const auto f = run_switch(c);
+        CHECK(f && (f->jtabs.empty() || !f->jtabs[0].proven));
+    }
+    // A loop with a strength-reduced index: the table is indexed by r19 (+4 a
+    // turn) and bounds-checked on r24 (+1 a turn).
+    const std::vector<std::pair<uint32_t, uint32_t>> loop_scaled = {
+        {0x80003260, P::li(24, 0)},
+        {0x80003264, P::li(19, 0)},
+        {0x80003268, 0x28180001},                           // cmplwi r24,1 (loop top)
+        {0x8000326C, P::bc(0x8000326C, 12, 1, 0x80003290)}, // bgt latch
+        {0x80003270, 0x3C608000},                           // lis r3,0x8000
+        {0x80003274, 0x38635040},                           // addi r3,r3,0x5040
+        {0x80003278, 0x7C63982E},                           // lwzx r3,r3,r19
+        {0x8000327C, 0x7C6903A6},                           // mtctr r3
+        {0x80003280, bctr},
+        {0x80003284, P::li(5, 0)},
+        {0x80003288, P::b(0x80003288, 0x80003290)},
+        {0x8000328C, P::li(5, 1)},
+        {0x80003290, 0x3B180001},                           // addi r24,r24,1
+        {0x80003294, 0x3A730004},                           // addi r19,r19,4
+        {0x80003298, 0x2C180007},                           // cmpwi r24,7
+        {0x8000329C, P::bc(0x8000329C, 12, 0, 0x80003268)}, // blt loop top
+        {0x800032A0, blr}};
+    CHECK(proven_two(run_switch({loop_scaled, {0x80003284, 0x8000328C}}), 0x80003284, 0x8000328C));
+    {
+        SwitchCase c{loop_scaled, {0x80003284, 0x8000328C}};
+        c.code.push_back({0x80003294, 0x3A730008});  // r19 steps by 8: not 4 * r24
+        const auto f = run_switch(c);
+        CHECK(f && f->jtabs.empty());
+    }
+}
+
+
+
+// Poll loops (idle.hpp): waiting on memory, not scanning it.
+void test_poll_loops() {
+    using namespace qilin;
+    const auto loop = [](std::initializer_list<uint32_t> words) {
+        std::vector<std::pair<uint32_t, ppc::Insn>> v;
+        uint32_t a = 0x80001000;
+        for (uint32_t w : words) v.emplace_back(a, ppc::decode(w)), a += 4;
+        return poll_loop(v, 0x80001000, a - 4, [](uint32_t, RegEffects&) { return false; });
+    };
+    // lwz r0,-14408(r13); cmpwi r0,0; beq back: waits for a flag.
+    CHECK(loop({0x800DC7B8, 0x2C000000, 0x4182FFF8}));
+    // A local kept on its own frame doesn't change that: + stw r0,8(r1).
+    CHECK(loop({0x800DC7B8, 0x90010008, 0x2C000000, 0x4082FFF4}));
+    // lbzu r0,1(r3); cmpwi; bne back: a scan (r3 advances).
+    CHECK(!loop({0x8C030001, 0x2C000000, 0x4082FFF8}));
+    // lbz r0,0(r3); addi r3,r3,1; cmpwi; bne back: the same scan, spelt out.
+    CHECK(!loop({0x88030000, 0x38630001, 0x2C000000, 0x4082FFF4}));
+    // A store anywhere but the frame: stw r0,0(r4).
+    CHECK(!loop({0x800DC7B8, 0x90040000, 0x2C000000, 0x4082FFF4}));
+    // A list walk through a local: lwz r5,8(r1); lwz r4,0(r5); stw r4,8(r1); cmpwi; bne back.
+    CHECK(!loop({0x80A10008, 0x80850000, 0x90810008, 0x2C000000, 0x4082FFF0}));
+    // A list walk where the write to r3 is on another path: cmpwi r31,0; bne +12;
+    // li r3,1; b out; lwz r3,0(r3); cmpwi r3,0; bne back.
+    CHECK(!loop({0x2C1F0000, 0x4082000C, 0x38600001, 0x48000014, 0x80630000, 0x2C030000, 0x4082FFE8}));
+    // bdnz counts down CTR: a delay loop, not a poll.
+    CHECK(!loop({0x800DC7B8, 0x4200FFF8}));
+}
+
 }  // namespace
 
 int main() {
@@ -702,6 +1188,11 @@ int main() {
     test_inflate();
     test_wua();
     test_rpx();
+    test_cfg();
+    test_cfg_switches();
+    test_lift();
+    test_fp();
+    test_poll_loops();
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);
         return 1;
