@@ -289,6 +289,8 @@ std::expected<Rpx, std::string> Rpx::parse(std::span<const uint8_t> file) {
                 return bad(sec.name + " has a relocation outside " + target.name);
             ++counts[info & 0xFF];
             ++r.relocations;
+            r.relocs.push_back({offset, info >> 8, static_cast<int32_t>(read_be32(sec.data.data() + o + 8)),
+                                static_cast<uint8_t>(info)});
         }
     }
     for (const auto& [type, count] : counts) r.relocation_counts.push_back({type, count});

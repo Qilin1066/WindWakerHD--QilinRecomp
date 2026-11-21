@@ -63,6 +63,13 @@ struct RpxSymbol {
     uint16_t section = 0;
 };
 
+struct RpxReloc {
+    uint32_t offset = 0;  // the address relocated
+    uint32_t symbol = 0;  // index into the symbol table
+    int32_t addend = 0;
+    uint8_t type = 0;     // the ELF's R_PPC number
+};
+
 struct RpxImport {
     std::string library;           // "coreinit", "gx2", ...
     unsigned section = 0;
@@ -122,6 +129,7 @@ public:
     };
     std::vector<RelocCount> relocation_counts;
     uint64_t relocations = 0;
+    std::vector<RpxReloc> relocs;  // every one, in file order
 
     const RpxSection* section_at(uint32_t address) const;  // among those loaded into memory
     const RpxSection* find(std::string_view name) const;
