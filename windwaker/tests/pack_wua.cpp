@@ -77,7 +77,6 @@ int main(int argc, char** argv) {
             data.insert(data.end(), bytes.begin(), bytes.end());
         }
     }
-    const uint64_t data_size = data.size();
     data.resize((data.size() + kBlock - 1) / kBlock * kBlock);
     const uint64_t blocks = data.size() / kBlock;
     for (size_t i = 0; i < nodes.size(); ++i) {
@@ -98,7 +97,6 @@ int main(int argc, char** argv) {
         be(records, b * kBlock, 8);
         for (int i = 0; i < 16; ++i) be(records, kBlock - 1, 2);  // every block stored whole
     }
-    (void)data_size;
 
     std::vector<uint8_t> out = data;
     const uint64_t records_at = out.size();
@@ -109,7 +107,7 @@ int main(int argc, char** argv) {
     out.insert(out.end(), tree.begin(), tree.end());
     const uint64_t footer = out.size();
     std::vector<uint8_t> f;
-    for (const auto [at, n] : {std::pair{uint64_t{0}, uint64_t{data.size()}}, {records_at, records.size()}, {names_at, names.size()},
+    for (const auto& [at, n] : {std::pair{uint64_t{0}, uint64_t{data.size()}}, {records_at, records.size()}, {names_at, names.size()},
                                {tree_at, tree.size()}, {footer, uint64_t{0}}, {footer, uint64_t{0}}}) {
         be(f, at, 8);
         be(f, n, 8);
