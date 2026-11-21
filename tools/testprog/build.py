@@ -51,10 +51,10 @@ SHT_RPL_EXPORTS, SHT_RPL_IMPORTS, SHT_RPL_CRCS, SHT_RPL_FILEINFO = 0x80000001, 0
 SHF_ALLOC, SHF_EXECINSTR, SHF_RPL_ZLIB = 2, 4, 0x08000000
 
 
-def zig(*args):
+def zig(*args, cwd=None):
     # zig passes -mabi=ieeelongdouble for PowerPC, which Clang then calls unused.
     subprocess.run([sys.executable, "-m", "ziglang", *args, *(["-Wno-unused-command-line-argument"] if args[0] == "cc" else [])],
-                   check=True)
+                   check=True, cwd=cwd)
 
 
 class Section:
@@ -223,7 +223,8 @@ def build(name, spec, workdir):
     stubs = os.path.join(workdir, "imports.s")
     open(stubs, "w").write(import_stubs(sorted(needed - DATA_IMPORTS), sorted(needed & DATA_IMPORTS)))
     stub_obj = os.path.join(workdir, "imports.o")
-    zig("cc", "-target", "powerpc-freestanding-eabi", "-mcpu=750", "-c", stubs, "-o", stub_obj)
+    # Assembled from the work folder by its own name, so no temporary path ends up in the program.
+    zig("cc", "-target", "powerpc-freestanding-eabi", "-mcpu=750", "-c", "imports.s", "-o", "imports.o", cwd=workdir)
     elf = os.path.join(workdir, name + ".elf")
     keep = [f"--undefined={e}" for e in spec["exports"]]  # exported: kept though nothing calls it
     zig("ld.lld", "-T", os.path.join(HERE, "link.ld"), "--emit-relocs", "--gc-sections", "--build-id=none",
