@@ -6,10 +6,10 @@ What exists that bears on this port, and what we may take from each. The rule is
 
 | Project | What carries over |
 |---|---|
-| [PunchOutWii-QilinRecomp](https://github.com/Qilin1066/PunchOutWii-QilinRecomp) | The newest of the family and the model for this one: the PowerPC decoder (brought over as it is, v0.1.0), the shape of the CFG pass and the lifter, the host layer (SDL3 window, input and audio, Vulkan through volk), the Dear ImGui settings menu, the Windows launchers and the player kit |
-| [BeatTheBeat-QilinRecomp](https://github.com/Qilin1066/BeatTheBeat-QilinRecomp) | The differential test of lifted code, the render thread, the frame pacing and low-latency sound work, the lockstep bot for scripted play |
-| [GBTGhoulies-QilinRecomp](https://github.com/Qilin1066/GBTGhoulies-QilinRecomp) | The requirements and scope all of them share; resolution scaling, widescreen and unlocked frame rate on a game that wasn't written for them; FSR 1 and SMAA |
-| [ApbArcade-QilinRecomp](https://github.com/Qilin1066/ApbArcade-QilinRecomp) | Saved-data protection, input replay, checks against an independent reference |
+| [PunchOutWii--QilinRecomp](https://github.com/Qilin1066/PunchOutWii--QilinRecomp) | The newest of the family and the model for this one: the PowerPC decoder (brought over as it is, v0.1.0), the shape of the CFG pass and the lifter, the host layer (SDL3 window, input and audio, Vulkan through volk), the Dear ImGui settings menu, the Windows launchers and the player kit |
+| [RhythmHeavenFever--QilinRecomp](https://github.com/Qilin1066/RhythmHeavenFever--QilinRecomp) | The differential test of lifted code, the render thread, the frame pacing and low-latency sound work, the lockstep bot for scripted play |
+| [GBTGhoulies--QilinRecomp](https://github.com/Qilin1066/GBTGhoulies--QilinRecomp) | The requirements and scope all of them share; resolution scaling, widescreen and unlocked frame rate on a game that wasn't written for them; FSR 1 and SMAA |
+| [ApbArcade--QilinRecomp](https://github.com/Qilin1066/ApbArcade--QilinRecomp) | Saved-data protection, input replay, checks against an independent reference |
 
 The Wii recomps' *runtimes* do not carry over: the Wii's SDK is linked into the game and drives hardware registers, while a Wii U game calls Cafe OS through an import table (`roadmap-and-design-targets.md`).
 
