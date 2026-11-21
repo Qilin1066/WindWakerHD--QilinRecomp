@@ -35,6 +35,10 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
+option(QILIN_FP_NAN_TRAP "Call qilin::rt::fp::new_nan() wherever lifted code makes a NaN from operands that aren't (for a debugger)" OFF)
+if(QILIN_FP_NAN_TRAP)
+    add_compile_definitions(QILIN_FP_NAN_TRAP)
+endif()
 
 # Floating point is bit-exact with the guest: the host compiler must not fuse
 # a multiply and an add on its own (Espresso's fmadd family is fused, and is
@@ -176,6 +180,7 @@ add_library(qilin_core STATIC
     recomp/src/decoder.cpp
     recomp/src/idle.cpp
     recomp/src/image.cpp
+    recomp/src/latte.cpp
     recomp/src/lift.cpp
     recomp/src/rpx_json.cpp
 )

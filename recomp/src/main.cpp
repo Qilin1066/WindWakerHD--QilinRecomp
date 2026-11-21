@@ -45,6 +45,7 @@
 #include "cfg.hpp"
 #include "decoder.hpp"
 #include "image.hpp"
+#include "latte.hpp"
 #include "lift.hpp"
 #include "rpx.hpp"
 #include "title.hpp"
@@ -79,7 +80,7 @@ int usage() {
                "  qilin lift    <game> -o <dir> [--files n]\n"
                "  qilin wua     <file.wua>\n"
                "  qilin extract <file.wua> -o <folder> [--only prefix]\n"
-               "  qilin assets  <content folder> [--list] [--check <QILIN_SHADER_DUMP folder>]\n"
+               "  qilin assets  <content folder> [--list] [--check <QILIN_SHADER_DUMP folder>] [--decode] [--show <hash>]\n"
                "  qilin --version\n"
                "options: --title <folder in the .wua>\n");
     return 2;
@@ -87,9 +88,9 @@ int usage() {
 
 struct Args {
     std::string command, input;
-    std::optional<std::string> out, json, title, only, check;
+    std::optional<std::string> out, json, title, only, check, show;
     uint32_t base = 0, files = 0;
-    bool list = false;
+    bool list = false, decode = false;
 };
 
 uint32_t parse_u32(std::string_view s) {
@@ -119,6 +120,8 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--title") a.title = value();
         else if (arg == "--only") a.only = value();
         else if (arg == "--check") a.check = value();
+        else if (arg == "--show") a.show = value();
+        else if (arg == "--decode") a.decode = true;
         else if (arg == "--list") a.list = true;
         else if (arg == "--files") a.files = parse_u32(value());
         else if (arg.starts_with("-")) throw Failure{std::format("unknown option {}", arg)};
@@ -531,9 +534,31 @@ int cmd_assets(const Args& a) {
         for (uint8_t x : b) h = (h ^ x) * 0x100000001B3ull;
         return h;
     };
+    // --decode: each distinct program decoded as Latte microcode, and what
+    // it uses counted; --show <hash>: one program's disassembly.
+    std::map<std::string, uint64_t> uses;
+    std::map<std::string, std::string> decode_errors;  // the first program each error is seen in
+    size_t decoded = 0;
+    std::string shown;
     auto add_program = [&](const assets::Shader& sh) {
-        programs.emplace(fnv1a(sh.program), sh.kind);
+        const uint64_t h = fnv1a(sh.program);
         ++instances[static_cast<size_t>(sh.kind)];
+        if (!programs.emplace(h, sh.kind).second || (!a.decode && !a.show)) return;
+        const std::string name = std::format("{:016x}", h);
+        auto p = latte::decode(sh.program);
+        if (!p) {
+            decode_errors.emplace(p.error(), name);
+            return;
+        }
+        ++decoded;
+        if (a.show && *a.show == name) shown = latte::disassemble(*p);
+        for (const latte::Cf& cf : p->cf) ++uses[std::format("CF {}", latte::cf_name(cf))];
+        for (const latte::Clause& c : p->clauses) {
+            for (const latte::AluGroup& g : c.alu)
+                for (const latte::Alu& x : g.insts) ++uses[std::format("ALU {}", latte::alu_name(x))];
+            for (const latte::Tex& t : c.tex) ++uses[std::format("TEX {}", latte::tex_name(t.inst))];
+            for (const latte::Vtx& v : c.vtx) ++uses[std::format("VTX {} fmt {}", v.inst, v.data_format)];
+        }
     };
 
     std::function<void(const std::string&, std::span<const uint8_t>, int)> visit =
@@ -614,6 +639,15 @@ int cmd_assets(const Args& a) {
                  instances[1], instances[2], distinct[0], distinct[1], distinct[2]);
     if (a.list)
         for (const auto& f : shader_files) std::println("  {}", f);
+    if (a.decode) {
+        std::println("\ndecoded {} of {} distinct programs; {} kinds of error", decoded, programs.size(), decode_errors.size());
+        for (const auto& [e, first] : decode_errors) std::println("  {} (first in {})", e, first);
+        for (const auto& [what, n] : uses) std::println("  {:<28} {:>9}", what, n);
+    }
+    if (a.show) {
+        if (shown.empty()) errors.push_back(std::format("{}: no such program (or it doesn't decode)", *a.show));
+        else std::print("\n{}", shown);
+    }
     if (a.check) {
         // Every program a run dumped should be among those found here.
         size_t checked = 0;

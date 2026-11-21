@@ -205,9 +205,22 @@ inline double from_bits(uint64_t b) { return std::bit_cast<double>(b); }
 inline bool is_nan(double d) { return (bits(d) & ~kSign) > kExp; }
 inline double quiet(double d) { return from_bits(bits(d) | kQuiet); }
 
+// QILIN_FP_NAN_TRAP (a CMake option, for finding where a NaN starts): every
+// NaN made from operands that weren't calls new_nan(), where a debugger can
+// stop. Off, it costs nothing.
+#ifdef QILIN_FP_NAN_TRAP
+void new_nan();
+inline double default_nan() {
+    new_nan();
+    return from_bits(kDefaultNan);
+}
+#else
+inline double default_nan() { return from_bits(kDefaultNan); }
+#endif
+
 // A NaN result: the first NaN operand, made quiet, else the default NaN.
-inline double nan2(double a, double b) { return is_nan(a) ? quiet(a) : is_nan(b) ? quiet(b) : from_bits(kDefaultNan); }
-inline double nan3(double a, double b, double c) { return is_nan(a) || is_nan(b) ? nan2(a, b) : is_nan(c) ? quiet(c) : from_bits(kDefaultNan); }
+inline double nan2(double a, double b) { return is_nan(a) ? quiet(a) : is_nan(b) ? quiet(b) : default_nan(); }
+inline double nan3(double a, double b, double c) { return is_nan(a) || is_nan(b) ? nan2(a, b) : is_nan(c) ? quiet(c) : default_nan(); }
 
 // FPSCR[NI]: a subnormal double result is a signed zero.
 inline double flush(double d) { return (bits(d) & kExp) ? d : from_bits(bits(d) & kSign); }
@@ -380,10 +393,10 @@ inline double estimate_rsqrt(double v) {
     int64_t e = i & static_cast<int64_t>(kExp);
     if (m == 0 && e == 0) return std::copysign(std::numeric_limits<double>::infinity(), v);
     if (e == static_cast<int64_t>(kExp)) {
-        if (m == 0) return s ? std::numeric_limits<double>::quiet_NaN() : 0.0;
+        if (m == 0) return s ? default_nan() : 0.0;
         return quiet(v);
     }
-    if (s) return std::numeric_limits<double>::quiet_NaN();
+    if (s) return default_nan();
     if (!e) {  // normalise a subnormal
         do {
             e -= int64_t{1} << 52;
