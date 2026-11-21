@@ -1,8 +1,9 @@
 // The libraries for what this port doesn't have: the network (nn_ac,
 // nsysnet, nlibcurl), the Nintendo Network account (nn_act), SpotPass
 // (nn_boss), Miiverse (nn_olv: the game's Tingle Bottles), the Wii Remotes
-// (padscore), the system's own applications (sysapp), and the GamePad's
-// headphone socket (vpadbase).
+// (padscore), the system's own applications (sysapp), the error viewer
+// (erreula), the software keyboard (swkbd), and the GamePad's headphone
+// socket (vpadbase).
 //
 // Each answers as the console does with no network, no Nintendo Network ID,
 // no Wii Remote and nothing in the headphone socket: the game has paths for
@@ -13,6 +14,7 @@
 // Results are nn::Result values: success is 0 or positive; a failure is the
 // level in bits 29-31, the module in bits 20-28 and a description.
 #include <cstring>
+#include <string>
 
 #include "cafe.hpp"
 #include "qilin/rt/system.hpp"
@@ -128,6 +130,41 @@ void SYSLaunchAccount(rt::Cpu& c) {
 // int32_t VPADBASEGetHeadphoneStatus(VPADChan): nothing plugged in.
 void VPADBASEGetHeadphoneStatus(rt::Cpu& c) { c.r[3] = 0; }
 
+// ---------------------------------------------------------------- erreula: the error viewer
+
+// The console's error viewer draws a dialog over the game for an error code
+// or message. There's none here: it stays hidden, and a program that asks
+// for it to appear is stopped, with the error, so nothing is hidden from the
+// player either. The "HOME Menu isn't available" sign is only noted.
+// AppearArg (wut's layout): the type at 0x00, the error code at 0x10, the
+// message (UTF-16, big-endian, or null) at 0x18.
+void ErrEulaAppearError(rt::Cpu& c) {
+    const uint32_t arg = c.r[3];
+    std::string message;
+    if (const uint32_t m = rt::peek32(arg + 0x18))
+        for (uint32_t i = 0; i < 200; ++i) {
+            const uint16_t ch = rt::peek16(m + 2 * i);
+            if (!ch) break;
+            message += ch < 0x80 ? static_cast<char>(ch) : '?';
+        }
+    rt::fatal(&c, "the game shows the error viewer: type %u, error %u%s%s", rt::peek32(arg), rt::peek32(arg + 0x10),
+              message.empty() ? "" : ": ", message.c_str());
+}
+void ErrEulaAppearHomeNixSign(rt::Cpu&) {
+    static bool said = false;
+    if (!said) rt::log("erreula: the game shows the \"HOME Menu isn't available\" sign (not drawn)");
+    said = true;
+}
+
+// ---------------------------------------------------------------- swkbd: the software keyboard
+
+// The console's keyboard is a library drawn over the game (naming Link,
+// writing a Tingle Bottle). It starts and stays hidden here; showing it is
+// still to do (with the host's keyboard), so a program that asks for it
+// stops, saying so.
+void one(rt::Cpu& c) { c.r[3] = 1; }
+void SwkbdAppear(rt::Cpu& c) { rt::fatal(&c, "the game shows the software keyboard, which isn't here yet"); }
+
 const rt::NativeEntry kOffline[] = {
     {"nn_act", "Initialize__Q2_2nn3actFv", ok},
     {"nn_act", "Finalize__Q2_2nn3actFv", ok},
@@ -224,6 +261,63 @@ const rt::NativeEntry kOffline[] = {
     {"padscore", "WPADSendStreamData", no_controller},
     {"padscore", "WENCGetEncodeData", zero},
     {"padscore", "WPADGetBatteryLevel", WPADGetBatteryLevel},
+
+    {"erreula", "ErrEulaCreate__3RplFPUcQ3_2nn7erreula10RegionTypeQ3_2nn7erreula8LangTypeP8FSClient", nothing},
+    {"erreula", "ErrEulaDestroy__3RplFv", nothing},
+    {"erreula", "ErrEulaCalc__3RplFRCQ3_2nn7erreula14ControllerInfo", nothing},
+    {"erreula", "ErrEulaDrawTV__3RplFv", nothing},
+    {"erreula", "ErrEulaDrawDRC__3RplFv", nothing},
+    {"erreula", "ErrEulaChangeLang__3RplFQ3_2nn7erreula8LangType", nothing},
+    {"erreula", "ErrEulaSetControllerRemo__3RplFQ3_2nn7erreula14ControllerType", nothing},
+    {"erreula", "ErrEulaAppearError__3RplFRCQ3_2nn7erreula9AppearArg", ErrEulaAppearError},
+    {"erreula", "ErrEulaDisappearError__3RplFv", nothing},
+    {"erreula", "ErrEulaAppearHomeNixSign__3RplFRCQ3_2nn7erreula14HomeNixSignArg", ErrEulaAppearHomeNixSign},
+    {"erreula", "ErrEulaDisappearHomeNixSign__3RplFv", nothing},
+    {"erreula", "ErrEulaIsAppearHomeNixSign__3RplFv", zero},
+    {"erreula", "ErrEulaGetStateErrorViewer__3RplFv", zero},  // hidden
+    {"erreula", "ErrEulaIsDecideSelectButtonError__3RplFv", zero},
+    {"erreula", "ErrEulaIsDecideSelectLeftButtonError__3RplFv", zero},
+    {"erreula", "ErrEulaIsDecideSelectRightButtonError__3RplFv", zero},
+    {"erreula", "ErrEulaIsSelectCursorActive__3RplFv", zero},
+    {"erreula", "ErrEulaGetSelectButtonNumError__3RplFv", zero},
+    {"erreula", "ErrEulaGetResultCode__3RplFv", zero},
+    {"erreula", "ErrEulaGetResultType__3RplFv", zero},
+
+    {"swkbd", "SwkbdCreate__3RplFPUcQ3_2nn5swkbd10RegionTypeUiP8FSClient", one},
+    {"swkbd", "SwkbdDestroy__3RplFv", nothing},
+    {"swkbd", "SwkbdCalc__3RplFRCQ3_2nn5swkbd14ControllerInfo", nothing},
+    {"swkbd", "SwkbdCalcSubThreadFont__3RplFv", nothing},
+    {"swkbd", "SwkbdCalcSubThreadPredict__3RplFv", nothing},
+    {"swkbd", "SwkbdIsNeedCalcSubThreadFont__3RplFv", zero},
+    {"swkbd", "SwkbdIsNeedCalcSubThreadPredict__3RplFv", zero},
+    {"swkbd", "SwkbdDrawTV__3RplFv", nothing},
+    {"swkbd", "SwkbdDrawDRC__3RplFv", nothing},
+    {"swkbd", "SwkbdAppearInputForm__3RplFRCQ3_2nn5swkbd9AppearArg", SwkbdAppear},
+    {"swkbd", "SwkbdAppearKeyboard__3RplFRCQ3_2nn5swkbd11KeyboardArg", SwkbdAppear},
+    {"swkbd", "SwkbdDisappearInputForm__3RplFv", zero},
+    {"swkbd", "SwkbdDisappearKeyboard__3RplFv", zero},
+    {"swkbd", "SwkbdGetStateInputForm__3RplFv", zero},
+    {"swkbd", "SwkbdGetStateKeyboard__3RplFv", zero},
+    {"swkbd", "SwkbdGetInputFormString__3RplFv", zero},
+    {"swkbd", "SwkbdSetInputFormString__3RplFPCw", nothing},
+    {"swkbd", "SwkbdGetDrawStringInfo__3RplFPQ3_2nn5swkbd14DrawStringInfo", nothing},
+    {"swkbd", "SwkbdGetKeyboardCondition__3RplFPQ3_2nn5swkbd17KeyboardCondition", nothing},
+    {"swkbd", "SwkbdIsDecideOkButton__3RplFPb", zero},
+    {"swkbd", "SwkbdIsDecideCancelButton__3RplFPb", zero},
+    {"swkbd", "SwkbdIsSelectCursorActive__3RplFv", zero},
+    {"swkbd", "SwkbdInactivateSelectCursor__3RplFv", nothing},
+    {"swkbd", "SwkbdIsCoveredWithSubWindow__3RplFv", zero},
+    {"swkbd", "SwkbdIsKeyboardTarget__3RplFPQ3_2nn5swkbd14IEventReceiver", zero},
+    {"swkbd", "SwkbdConfirmUnfixAll__3RplFv", nothing},
+    {"swkbd", "SwkbdInitLearnDic__3RplFPv", one},
+    {"swkbd", "SwkbdMuteAllSound__3RplFb", nothing},
+    {"swkbd", "SwkbdSetControllerRemo__3RplFQ3_2nn5swkbd14ControllerType", nothing},
+    {"swkbd", "SwkbdSetCursorPos__3RplFi", nothing},
+    {"swkbd", "SwkbdSetEnableOkButton__3RplFb", nothing},
+    {"swkbd", "SwkbdSetReceiver__3RplFRCQ3_2nn5swkbd11ReceiverArg", nothing},
+    {"swkbd", "SwkbdSetSelectFrom__3RplFi", nothing},
+    {"swkbd", "SwkbdSetUserControllerEventObj__3RplFPQ3_2nn5swkbd19IControllerEventObj", nothing},
+    {"swkbd", "SwkbdSetUserSoundObj__3RplFPQ3_2nn5swkbd9ISoundObj", nothing},
 
     {"sysapp", "SYSLaunchSettings", SYSLaunchSettings},
     {"sysapp", "SYSLaunchAccount", SYSLaunchAccount},

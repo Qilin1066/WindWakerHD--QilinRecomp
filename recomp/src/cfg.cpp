@@ -850,19 +850,20 @@ Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
     std::ranges::sort(f.insns);
     f.end = f.insns.empty() ? start : f.insns.back() + 4;
 
-    // lis/addi (or lis/ori) pairs that build an address in text: callbacks,
-    // thread entry points, function pointers stored at run time.
+    // lis/addi (or lis/ori, or lis/addic) pairs that build an address in
+    // text: callbacks, thread entry points, function pointers stored at run
+    // time. Green Hills uses addic for some (its rA of 0 is r0, not zero).
     for (uint32_t a : f.insns) {
         const Insn in = insn(a);
-        if (!((in.op == Op::addi && in.ra() != 0) || in.op == Op::ori)) continue;
-        const unsigned high_reg = in.op == Op::addi ? in.ra() : in.rd();
+        if (!((in.op == Op::addi && in.ra() != 0) || in.op == Op::addic || in.op == Op::ori)) continue;
+        const unsigned high_reg = in.op == Op::ori ? in.rd() : in.ra();
         for (uint32_t p = a; p > start && a - p < 64;) {
             p -= 4;
             const Insn h = insn(p);
             if (!h.valid() || is_terminator(h)) break;
             if (!writes_gpr(h, high_reg)) continue;
             if (h.op == Op::addis && h.ra() == 0) {
-                const uint32_t v = (h.uimm() << 16) + (in.op == Op::addi ? static_cast<uint32_t>(in.simm()) : in.uimm());
+                const uint32_t v = (h.uimm() << 16) + (in.op == Op::ori ? in.uimm() : static_cast<uint32_t>(in.simm()));
                 if (in_text(v)) f.imm_ptrs.push_back(v);
             }
             break;

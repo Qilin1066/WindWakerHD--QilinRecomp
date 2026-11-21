@@ -11,6 +11,7 @@
 //
 // Names, enum values and structure layouts are from wut's headers (zlib licence).
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -219,7 +220,8 @@ void GX2GPUTimeToCPUTime(rt::Cpu&) {}  // uint64_t in r3:r4 to OSTime in r3:r4: 
 
 // Every drawing call is recorded as a command: its name and arguments, into
 // the frame being built, or into a display list between
-// GX2BeginDisplayListEx and GX2EndDisplayList. A display list called later
+// GX2BeginDisplayListEx and GX2EndDisplayList (one open list a core: as on
+// the console, each core can build its own). A display list called later
 // is replayed into wherever recording goes then. Nothing is drawn from the
 // commands yet: the renderer is the next part (docs/graphics.md). Until
 // then each frame's commands are counted, and the counts logged once a
@@ -234,19 +236,31 @@ struct Recording {
 };
 
 std::map<uint32_t, Recording> g_lists;  // display lists, by the buffer the game gave
-uint32_t g_open_list = 0;                // the buffer being recorded into (0: the frame)
+std::array<uint32_t, 3> g_open_list{};  // each core's buffer being recorded into (0: the frame)
 std::vector<Command> g_frame;
 uint64_t g_frames = 0;
 kernel::Clock::time_point g_last_report{};
 
-std::vector<Command>& target() { return g_open_list ? g_lists[g_open_list].commands : g_frame; }
+// The core the calling guest thread runs on (taken before g_mutex: the
+// kernel's lock comes first).
+size_t calling_core(rt::Cpu& c) {
+    auto lk = kernel::lock();
+    const int core = kernel::core_of(kernel::current());
+    if (core < 0 || core > 2) rt::fatal(&c, "GX2 called from a thread that holds no core");
+    return static_cast<size_t>(core);
+}
+
+std::vector<Command>& target(size_t core) {
+    return g_open_list[core] ? g_lists[g_open_list[core]].commands : g_frame;
+}
 
 void record(rt::Cpu& c, const char* name) {
     Command k{name, {}, {}};
     std::memcpy(k.r, &c.r[3], sizeof k.r);
     for (int i = 0; i < 4; ++i) k.f[i] = c.ps0[1 + i];
+    const size_t core = calling_core(c);
     const std::lock_guard g(g_mutex);
-    target().push_back(k);
+    target(core).push_back(k);
 }
 
 // A drawing call recorded as it is (the renderer will carry it out).
@@ -255,36 +269,45 @@ void recorded(rt::Cpu& c) { record(c, Name); }
 
 // void GX2BeginDisplayListEx(void* list, uint32_t bytes, BOOL profiling)
 void GX2BeginDisplayListEx(rt::Cpu& c) {
+    const size_t core = calling_core(c);
     const std::lock_guard g(g_mutex);
-    if (g_open_list) rt::fatal(&c, "GX2BeginDisplayListEx at %08X while %08X is being recorded", c.r[3], g_open_list);
-    g_open_list = c.r[3];
-    g_lists[g_open_list].commands.clear();
+    if (g_open_list[core])
+        rt::fatal(&c, "GX2BeginDisplayListEx at %08X while %08X is being recorded on this core", c.r[3], g_open_list[core]);
+    for (size_t other = 0; other < g_open_list.size(); ++other)
+        if (g_open_list[other] == c.r[3]) rt::fatal(&c, "GX2BeginDisplayListEx at %08X, which core %zu is recording", c.r[3], other);
+    g_open_list[core] = c.r[3];
+    g_lists[c.r[3]].commands.clear();
 }
 // uint32_t GX2EndDisplayList(void* list): the bytes used. The list is the
 // runtime's, not command packets: a size of 4 bytes a command, as close to
 // the console's count as matters (a program only uses it to call the list).
 void GX2EndDisplayList(rt::Cpu& c) {
+    const size_t core = calling_core(c);
     const std::lock_guard g(g_mutex);
-    if (g_open_list != c.r[3]) rt::fatal(&c, "GX2EndDisplayList(%08X) while %08X is being recorded", c.r[3], g_open_list);
-    const uint32_t used = static_cast<uint32_t>(std::max<size_t>(g_lists[g_open_list].commands.size(), 1) * 4);
-    g_open_list = 0;
+    if (g_open_list[core] != c.r[3])
+        rt::fatal(&c, "GX2EndDisplayList(%08X) while %08X is being recorded on this core", c.r[3], g_open_list[core]);
+    const uint32_t used = static_cast<uint32_t>(std::max<size_t>(g_lists[c.r[3]].commands.size(), 1) * 4);
+    g_open_list[core] = 0;
     c.r[3] = used;
 }
 // void GX2CallDisplayList(const void* list, uint32_t bytes), and Direct.
 void GX2CallDisplayList(rt::Cpu& c) {
+    const size_t core = calling_core(c);
     const std::lock_guard g(g_mutex);
     const auto it = g_lists.find(c.r[3]);
     if (it == g_lists.end())
         rt::fatal(&c, "GX2CallDisplayList(%08X): nothing was recorded there (a list made some other way isn't handled)", c.r[3]);
     const std::vector<Command> copy = it->second.commands;  // a list may be called into itself's target
-    auto& t = target();
+    auto& t = target(core);
     t.insert(t.end(), copy.begin(), copy.end());
 }
 // void GX2GetCurrentDisplayList(void** list, uint32_t* bytes)
 void GX2GetCurrentDisplayList(rt::Cpu& c) {
+    const size_t core = calling_core(c);
     const std::lock_guard g(g_mutex);
-    if (c.r[3]) rt::poke32(c.r[3], g_open_list);
-    if (c.r[4]) rt::poke32(c.r[4], g_open_list ? static_cast<uint32_t>(g_lists[g_open_list].commands.size() * 4) : 0);
+    const uint32_t open = g_open_list[core];
+    if (c.r[3]) rt::poke32(c.r[3], open);
+    if (c.r[4]) rt::poke32(c.r[4], open ? static_cast<uint32_t>(g_lists[open].commands.size() * 4) : 0);
 }
 
 // void GX2SetupContextStateEx(GX2ContextState*, BOOL profiling): the state

@@ -2,9 +2,20 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
-## [Unreleased]
+## [0.15.0] - 2026-11-21
+
+The game reaches its first frames and its logo scene.
+
+### Added
+- `qilin assets <content folder>`: opens Yaz0 and SARC archives as deep as they go and GX2's shader files, and counts the rest by type (the plan for the shaders' translation: `docs/graphics.md`).
+- AX runs the game's final-mix callbacks after each mix (the television's comes back to be played). The game's audio thread waits for them.
+- The error viewer (`erreula`) and the software keyboard (`swkbd`), both hidden: showing either stops the program, saying so (the keyboard is still to make).
+- The file system logs each path the game asks for and doesn't find, once.
 
 ### Fixed
+- Function addresses built with `lis`/`addic` (as Green Hills builds some) are found as functions: 27 more, one of which the game calls through a pointer.
+- GX2 keeps an open display list for each core, as the console does: the game records on two at once.
+- `OSSetThreadAffinity` on a thread object not yet created sets its attributes, as the game expects, instead of stopping.
 - The Windows scripts build afresh when the project folder has moved since the last build, instead of stopping on CMake's complaint about the old folder.
 
 ## [0.14.0] - 2026-11-21

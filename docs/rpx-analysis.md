@@ -68,12 +68,13 @@ The file puts each import section at `0xC0000000` and up, but the game's code wa
 
 ### What the control-flow pass finds
 
-`qilin cfg` (13 s here) finds 39,680 functions covering **99.98% of the code** (2,351,708 words), with 293 switches and 5 suspects; `qilin lift` lifts every one of them (100%, no stubs) into 289 MB of C++.
+`qilin cfg` (13 s here) finds 39,707 functions covering **99.98% of the code** (2,351,735 words), with 293 switches and 5 suspects; `qilin lift` lifts every one of them (100%, no stubs) into 289 MB of C++.
 
 What it took (each is in `cfg.cpp` and `lift.cpp`):
 
 - **Green Hills' register save and restore routines**: one run of `stw` (or `lwz`, `stfd`, `lfd`) per register, entered at the register a function needs (`bl` to save, `b` to restore and return). Any branch into such a straight run to a return makes a function there that falls into the next (`straight_to_return`).
 - **Green Hills' switches** are tables of branches in the code: `bctr` to `table + 4 * index`, the table's address built with `lis`/`addic` (or the scaled index added in the `addis`), each entry a `b` to its case. 288 have a `cmplwi`/`bgt` bound; 5 have none (every path sets the index to a constant): those read the run of branches after the `bctr` and are listed as suspects. The cases and the table sit after the `bctr`, each after a branch, so they first looked like functions: a switch found by a linear scan drops the weak starts from its dispatch to its last case.
+- **Function addresses built with `lis`/`addic`**: Green Hills builds some callbacks' addresses so (not only with `addi`); one, a function that is only a `blr` right after another function's, was found only when the game called it (27 functions in all, 2026-11-21).
 - **Green Hills' prologue** `mflr r0` then `bl` to the save routine (no `stwu` at the entry): recognised as a frame set-up.
 - **The Espresso's user-mode GQRs** (SPRs 896-903): the game sets the paired-single quantisation registers through them; they are the GQRs.
 - **`lswi`/`stswi`** (463 each): Green Hills copies small structures with them; lifted, and in the differential test.

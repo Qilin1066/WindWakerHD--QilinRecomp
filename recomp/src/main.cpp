@@ -39,6 +39,7 @@
 #include <string_view>
 #include <vector>
 
+#include "assets.hpp"
 #include "bytes.hpp"
 #include "cfg.hpp"
 #include "decoder.hpp"
@@ -77,6 +78,7 @@ int usage() {
                "  qilin lift    <game> -o <dir> [--files n]\n"
                "  qilin wua     <file.wua>\n"
                "  qilin extract <file.wua> -o <folder> [--only prefix]\n"
+               "  qilin assets  <content folder> [--list]\n"
                "  qilin --version\n"
                "options: --title <folder in the .wua>\n");
     return 2;
@@ -503,6 +505,87 @@ int cmd_extract(const Args& a) {
     return 0;
 }
 
+// What a content folder holds, unpacked as deep as it goes: files counted by
+// their first four bytes, Yaz0 and SARC opened, GX2 shader files' blocks
+// counted. --list names every file that holds shaders. For planning the
+// build-time translation; the output describes the game, so it isn't kept
+// in the repository.
+int cmd_assets(const Args& a) {
+    namespace fs = std::filesystem;
+    struct Kind {
+        uint64_t count = 0, bytes = 0;
+    };
+    std::map<std::string, Kind> kinds;
+    std::map<uint32_t, Kind> blocks;
+    std::vector<std::string> shader_files, errors;
+    uint64_t disk_files = 0, disk_bytes = 0;
+
+    std::function<void(const std::string&, std::span<const uint8_t>, int)> visit =
+        [&](const std::string& where, std::span<const uint8_t> data, int depth) {
+            const std::string m = assets::magic(data);
+            auto& k = kinds[m];
+            ++k.count;
+            k.bytes += data.size();
+            if (depth > 8) {
+                errors.push_back(std::format("{}: nested too deeply", where));
+                return;
+            }
+            if (m == "Yaz0") {
+                auto out = assets::yaz0_decode(data);
+                if (!out) return errors.push_back(std::format("{}: {}", where, out.error()));
+                visit(where + " (unpacked)", *out, depth + 1);
+            } else if (m == "SARC") {
+                auto files = assets::sarc_files(data);
+                if (!files) return errors.push_back(std::format("{}: {}", where, files.error()));
+                for (const auto& f : *files)
+                    visit(where + "/" + (f.name.empty() ? std::format("#{:08X}", f.hash) : f.name), f.data, depth + 1);
+            } else if (m == "Gfx2") {
+                auto list = assets::gfx2_blocks(data);
+                if (!list) return errors.push_back(std::format("{}: {}", where, list.error()));
+                bool shaders = false;
+                for (const auto& b : *list) {
+                    auto& kb = blocks[b.type];
+                    ++kb.count;
+                    kb.bytes += b.data.size();
+                    shaders = shaders || b.type == assets::kGfx2VertexProgram || b.type == assets::kGfx2PixelProgram ||
+                              b.type == assets::kGfx2GeometryProgram;
+                }
+                if (shaders) shader_files.push_back(where);
+            } else if (m == "BAHS") {
+                shader_files.push_back(where);
+            }
+        };
+
+    if (!fs::is_directory(a.input)) throw Failure{std::format("{}: not a folder", a.input)};
+    std::vector<fs::path> paths;
+    for (const auto& e : fs::recursive_directory_iterator(a.input))
+        if (e.is_regular_file()) paths.push_back(e.path());
+    std::ranges::sort(paths);
+    for (const auto& path : paths) {
+        std::ifstream in(path, std::ios::binary);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), {});
+        if (!in.good() && !in.eof()) throw Failure{std::format("{}: can't read", path.string())};
+        ++disk_files;
+        disk_bytes += data.size();
+        visit(fs::relative(path, a.input).generic_string(), data, 0);
+    }
+
+    std::println("{} files on disk, {} bytes", disk_files, disk_bytes);
+    std::println("\nby their first four bytes (every level, packed and unpacked):");
+    std::vector<std::pair<std::string, Kind>> sorted(kinds.begin(), kinds.end());
+    std::ranges::sort(sorted, [](const auto& x, const auto& y) { return x.second.bytes > y.second.bytes; });
+    for (const auto& [m, k] : sorted) std::println("  {:<10} {:>7} files {:>12} bytes", m, k.count, k.bytes);
+    if (!blocks.empty()) {
+        std::println("\nGX2 shader files' blocks, by type:");
+        for (const auto& [t, k] : blocks) std::println("  type {:>2}  {:>6} blocks {:>10} bytes", t, k.count, k.bytes);
+    }
+    std::println("\n{} files hold shaders (Gfx2 programs or BAHS archives)", shader_files.size());
+    if (a.list)
+        for (const auto& f : shader_files) std::println("  {}", f);
+    for (const auto& e : errors) std::println(stderr, "qilin: {}", e);
+    return errors.empty() ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -525,6 +608,7 @@ int main(int argc, char** argv) {
         if (a.command == "lift") return cmd_lift(a);
         if (a.command == "wua") return cmd_wua(a);
         if (a.command == "extract") return cmd_extract(a);
+        if (a.command == "assets") return cmd_assets(a);
         return usage();
     } catch (const Failure& f) {
         std::println(stderr, "qilin: {}", f.message);

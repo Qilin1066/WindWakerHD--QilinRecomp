@@ -490,10 +490,23 @@ void OSGetThreadPriority(rt::Cpu& c) {
 // BOOL OSSetThreadAffinity(OSThread*, uint32_t)
 void OSSetThreadAffinity(rt::Cpu& c) {
     auto lk = lock();
-    Thread* t = thread_arg(c, c.r[3], "OSSetThreadAffinity");
     const uint32_t a = c.r[4] & kAffinityAny;
     if (a == 0) {
         c.r[3] = 0;
+        return;
+    }
+    Thread* t = find(c.r[3]);
+    if (!t) {
+        // The game sets the affinity of a thread object it has cleared and
+        // not yet created (and ignores the answer). Only the object's
+        // attribute byte changes, as on the console; OSCreateThread's own
+        // attributes decide later. Said once, in case it matters.
+        static bool said = false;
+        if (!said) rt::log("OSSetThreadAffinity on %08X before it is created: the object's attributes set", c.r[3]);
+        said = true;
+        rt::poke8(c.r[3] + thread_field::attr,
+                  static_cast<uint8_t>((rt::peek8(c.r[3] + thread_field::attr) & ~kAffinityAny) | a));
+        c.r[3] = 1;
         return;
     }
     t->affinity = a;
