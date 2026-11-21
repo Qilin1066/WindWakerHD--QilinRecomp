@@ -2,6 +2,15 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.13.0] - 2026-11-21
+
+Sound: AX's voices, mixed and played.
+
+### Added
+- AX (`snd_core`, `windwaker/src/ax.cpp`): 96 voices by priority, 16-bit and 8-bit PCM and DSP ADPCM with loops, pitch, volume ramps, the mix into the television's stereo at 48 kHz every 3 ms, the game's frame callbacks on the runtime's AX thread, and the mix to the host's audio (mono if the settings ask). The aux buses (reverb, echo), final-mix callbacks, voice filters and the GamePad's own mix aren't in yet: each is logged once when the game first uses it.
+- A C test program plays a PCM voice at twice its pitch to its end and an ADPCM voice in a loop, and counts the frame callbacks.
+- The decoder agrees with GNU objdump over every word of the game's code (`docs/rpx-analysis.md`).
+
 ## [0.12.0] - 2026-11-21
 
 GX2's first part: the game initialises its graphics and builds its render targets.

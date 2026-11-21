@@ -112,6 +112,7 @@ void provide_cafe() {
     provide_crt();
     provide_offline();
     provide_gx2();
+    provide_ax();
 }
 
 }  // namespace windwaker
