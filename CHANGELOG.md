@@ -10,6 +10,9 @@ The game's swaps reach the window.
 - GX2 carries out the clears and the copies to the scan buffers at each swap, and the window shows both pictures as the game last cleared them (the rest of the drawing is recorded, not drawn yet). Without a window, the first swaps' colours go to the log.
 - A C test program starts GX2 as a game does (the scan buffers, two colour buffers, a clear inside a display list), swaps twice and checks the pictures' colours.
 
+### Fixed
+- The sound test counts the mixer's frames against the time that actually passed, so a busy machine that oversleeps no longer fails it (it failed once on CI's macOS runner).
+
 ## [0.13.0] - 2026-11-21
 
 Sound: AX's voices, mixed and played.

@@ -75,8 +75,14 @@ void qilin_test(void) {
     AXUserEnd();
     CHECK_EQ(state_of(a), 1);
 
+    /* The frames are counted against the time that passed, not the time asked
+     * for: a loaded machine (CI's) oversleeps. */
+    const uint32_t before = frames;
+    const OSTime start = OSGetTime();
     OSSleepTicks(OS_TIMER_HZ / 5); /* 200 ms */
-    CHECK(frames >= 30 && frames <= 90); /* every 3 ms: about 66 */
+    const uint32_t counted = frames - before;
+    const uint32_t expected = (uint32_t)(OSGetTime() - start) / (OS_TIMER_HZ / 1000) / 3; /* one every 3 ms */
+    CHECK(counted * 2 >= expected && counted <= expected * 2 + 4);
     CHECK_EQ(state_of(a), 0);           /* ended, not looping */
     AXVoiceOffsets now;
     AXGetVoiceOffsets(a, &now);
