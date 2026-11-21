@@ -13,6 +13,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - `QILIN_FP_NAN_TRAP` (a CMake option, off by default): lifted code calls `qilin::rt::fp::new_nan()` wherever it makes a NaN from operands that aren't, for a debugger to stop on.
 
 ### Fixed
+- Threads start with the paired-single quantisation registers GQR2-5 in the fast-cast formats (u8, u16, s8, s16). The game's cloth simulation loads 16-bit angles through GQR3 on a thread that never sets it; with zero there it read floats, diverged, and the title's scene stopped on a NaN. With this the title runs.
 - A DSP ADPCM voice's current offset is never left on a frame's header (it steps to the next frame's first sample at once), as a program reading it expects; the sound test caught it on macOS.
 
 ## [0.16.0] - 2026-11-21

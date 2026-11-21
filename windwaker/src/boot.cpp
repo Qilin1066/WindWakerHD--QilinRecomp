@@ -53,6 +53,7 @@ Loaded load_program(const Rpx& rpx) {
 
 uint32_t run_program(const Loaded& l) {
     rt::Cpu c = rt::new_cpu();
+    kernel::init_context(c);
     const uint32_t thread = kernel::system_alloc(kernel::kThreadSize, 8);
     const uint32_t stack = kernel::system_alloc(l.stack_size, 16);
     kernel::set_small_data(l.sda2, l.sda);
