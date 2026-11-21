@@ -64,6 +64,33 @@ public:
     // layout, with sampled usage and a colour view, its work submitted to the
     // same queue before this call), the same way. It's left as it was given.
     void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
+    // Two pictures: the television's, placed as above, and a second (the
+    // GamePad's) in the window's bottom-right corner over it, at the size
+    // set_inset gives (not drawn while that is 0). Uploaded, or drawn on this
+    // display's GPU (as present_image's).
+    struct Frame {
+        uint32_t width = 0, height = 0;
+        const uint8_t* rgba = nullptr;
+        float aspect = 16.0f / 9.0f;
+        uint32_t lines = 0;
+    };
+    void present_pair(const Frame& main, const Frame& second);
+    struct Drawn {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        uint32_t width = 0, height = 0;
+        float aspect = 16.0f / 9.0f;
+        uint32_t lines = 0;
+    };
+    void present_images(const Drawn& main, const Drawn& second);
+    // The second picture's width, as a fraction of the window's (clamped to
+    // 0.05-0.5; 0: not shown), from the next present.
+    void set_inset(float fraction);
+    // Where the mouse is, as of the last poll, 0 to 1 across and down: on
+    // the second picture as last drawn, or on the main one where the second
+    // isn't over it. False when it isn't on that picture.
+    bool mouse_on_inset(float& u, float& v) const;
+    bool mouse_on_picture(float& u, float& v) const;
     // Show the last picture again (for a menu over a paused game). Not
     // counted in frame_times().
     void present_again();

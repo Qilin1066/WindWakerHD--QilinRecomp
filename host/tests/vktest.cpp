@@ -105,6 +105,35 @@ int main() {
             ++failures;
         }
     }
+    // Two pictures: red stretched over the window, green (the GamePad's,
+    // 854:480) half its width in the bottom-right corner: 32x18 at (31,17),
+    // the margin rounded away. Not drawn while the inset is 0.
+    pic = {};
+    pic.scaling = qilin::host::Scaling::stretch;
+    d.set_picture(pic);
+    std::vector<uint8_t> green(4 * 4 * 4);
+    for (size_t i = 0; i < green.size(); i += 4) green[i] = 0, green[i + 1] = 255, green[i + 2] = 0, green[i + 3] = 255;
+    const qilin::host::Display::Frame tv{8, 4, frame.data(), 2.0f, 4}, pad{4, 4, green.data(), 854.0f / 480.0f, 480};
+    d.set_inset(0.5f);
+    d.present_pair(tv, pad);
+    for (int pass = 0; pass < 2; ++pass) {  // presented, then shown again (present_again)
+        const std::vector<uint8_t> s = d.read_back();
+        auto px2 = [&](int x, int y) { return &s[static_cast<size_t>(y * 64 + x) * 4]; };
+        auto is = [&](int x, int y, uint8_t r, uint8_t g) { return px2(x, y)[0] == r && px2(x, y)[1] == g; };
+        if (!is(10, 10, 255, 0) || !is(30, 30, 255, 0) || !is(31, 16, 255, 0) || !is(32, 18, 0, 255) || !is(62, 34, 0, 255)) {
+            std::printf("vktest: the inset (pass %d): (10,10) %u,%u (30,30) %u,%u (31,16) %u,%u (32,18) %u,%u (62,34) %u,%u\n",
+                        pass, px2(10, 10)[0], px2(10, 10)[1], px2(30, 30)[0], px2(30, 30)[1], px2(31, 16)[0], px2(31, 16)[1],
+                        px2(32, 18)[0], px2(32, 18)[1], px2(62, 34)[0], px2(62, 34)[1]);
+            ++failures;
+        }
+        d.present_again();
+    }
+    d.set_inset(0);
+    d.present_pair(tv, pad);
+    if (d.read_back()[(30 * 64 + 50) * 4 + 1] != 0) {
+        std::puts("vktest: the inset is drawn while it's set to 0");
+        ++failures;
+    }
     std::printf("vktest: %s on %s\n", failures ? "FAILED" : "passed", d.device_name().c_str());
     return failures ? 1 : 0;
 }

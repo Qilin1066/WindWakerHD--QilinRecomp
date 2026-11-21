@@ -2,6 +2,21 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.8.0] - 2026-11-21
+
+The GamePad's picture and its touch screen.
+
+### Added
+- The window shows a second picture, the GamePad's, as the settings choose: in the bottom-right corner over the television's (its size adjustable), swapped in with Tab, or hidden. The host layer draws two pictures (`Display::present_pair` and `present_images`) and says where the mouse is on each.
+- The touch screen: the mouse on the GamePad's picture, its left button held, is a touch where the pointer is (and not also the GamePad button bound to the mouse).
+- The idle test program reports touches. Tests: the corner picture's place (`qilin_layout_test`, and drawn into a headless target in `qilin_vktest`, which skips without a GPU).
+
+### Changed
+- The settings menu offers "A window of its own" greyed out (not made yet), and says that clicking the GamePad's picture touches it.
+
+### Fixed
+- A choice in `fs.cpp` made at compile time is written `if constexpr` (MSVC's warning C4127, CI's Windows job for v0.7.0).
+
 ## [0.7.0] - 2026-11-21
 
 Saves, libraries found by name, and closing the game.

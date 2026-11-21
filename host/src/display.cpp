@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "qilin/host/layout.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "shaders.inc"
 
@@ -96,6 +97,14 @@ SDL_DisplayID display_named(const std::string& name) {
 }  // namespace
 
 struct Display::Impl {
+    // A picture to show: drawn by the caller (image), or uploaded (null: frame, or frame2 for the second).
+    struct Src {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        uint32_t w = 0, h = 0;
+        float aspect = 16.0f / 9.0f;
+        uint32_t lines = 0;
+    };
     Options options;
     Picture picture;
     SDL_Window* window = nullptr;
@@ -113,6 +122,8 @@ struct Display::Impl {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     Buffer staging;
     Image frame;      // the uploaded frame
+    Buffer staging2;  // the second picture's (the GamePad's), when it's uploaded
+    Image frame2;
     Image target;     // headless: what's presented
     bool need_rebuild = false;
     bool vsync_built = true;  // the present mode the swapchain has
@@ -161,17 +172,19 @@ struct Display::Impl {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE;
-    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE, set2 = VK_NULL_HANDLE;  // the picture's, the second's
     VkSampler linear = VK_NULL_HANDLE, nearest = VK_NULL_HANDLE;
     VkFormat pipeline_format = VK_FORMAT_UNDEFINED;
     VkPipeline pipelines[2] = {};  // by Look
 
     // What was shown last, for present_again.
-    VkImage last_image = VK_NULL_HANDLE;  // null: the uploaded frame
-    VkImageView last_view = VK_NULL_HANDLE;
-    uint32_t last_w = 0, last_h = 0, last_lines = 0;
-    float last_aspect = 16.0f / 9.0f;
+    Src last, last_second;
+    bool last_had_second = false;
     bool shown_any = false;
+    // The second picture: its width as a fraction of the window's (0: not
+    // shown), and where it was drawn last.
+    float inset_fraction = 0;
+    Rect inset{};
     FrameTimes times;
     std::string mode_note;  // what fullscreen chose, and why (even_mode)
     std::chrono::steady_clock::time_point last_new{};  // when the last new picture was presented
@@ -182,7 +195,19 @@ struct Display::Impl {
         last_new = now, counting = true;
     }
 
-    void show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines);
+    void show(const Src& main, const Src* second);
+    void upload(Buffer& stage, Image& im, uint32_t width, uint32_t height, const uint8_t* rgba) {
+        const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
+        if (stage.size < bytes) {
+            stage.destroy(gpu);
+            stage = Buffer::host_visible(gpu, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        }
+        if (im.width != width || im.height != height) {
+            im.destroy(gpu);
+            im = Image::create(gpu, width, height, kFrameFormat, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        }
+        std::memcpy(stage.mapped, rgba, bytes);
+    }
 
     void make_drawing() {
         vert = module(gpu, kPresentVert, sizeof kPresentVert);
@@ -200,9 +225,9 @@ struct Display::Impl {
         pli.pushConstantRangeCount = 1;
         pli.pPushConstantRanges = &pr;
         check(vkCreatePipelineLayout(gpu.device, &pli, nullptr, &layout), "vkCreatePipelineLayout");
-        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpi.maxSets = 1;
+        dpi.maxSets = 2;
         dpi.poolSizeCount = 1;
         dpi.pPoolSizes = &size;
         check(vkCreateDescriptorPool(gpu.device, &dpi, nullptr, &dpool), "vkCreateDescriptorPool");
@@ -211,6 +236,7 @@ struct Display::Impl {
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &set_layout;
         check(vkAllocateDescriptorSets(gpu.device, &ai, &set), "vkAllocateDescriptorSets");
+        check(vkAllocateDescriptorSets(gpu.device, &ai, &set2), "vkAllocateDescriptorSets");
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
         sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -370,20 +396,26 @@ struct Display::Impl {
         return {{x, y}, {uint32_t(std::lround(w)), uint32_t(std::lround(h))}};
     }
 
-    // Record: the source ready to sample (uploading the frame if it's ours),
-    // then the drawing into dst, left in final_layout.
-    void record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkImageLayout final_layout, float aspect, uint32_t lines,
-                VkImage src) {
-        if (src == VK_NULL_HANDLE) {
-            transition(cmd, frame.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    // A source ready to sample: the uploaded frame copied in, or the caller's image waited for.
+    void prepare(const Src& src, const Buffer& stage, const Image& im) {
+        if (src.image == VK_NULL_HANDLE) {
+            transition(cmd, im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageExtent = {frame.width, frame.height, 1};
-            vkCmdCopyBufferToImage(cmd, staging.buffer, frame.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-            transition(cmd, frame.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            region.imageExtent = {im.width, im.height, 1};
+            vkCmdCopyBufferToImage(cmd, stage.buffer, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            transition(cmd, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         } else {  // drawn by the caller: wait for it
-            transition(cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            transition(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
+    }
+
+    // Record: the sources ready to sample, then the drawing into dst (the
+    // picture, and the second in its corner), left in final_layout.
+    void record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkImageLayout final_layout, const Src& main,
+                const Src* second) {
+        prepare(main, staging, frame);
+        if (second) prepare(*second, staging2, frame2);
         transition(cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = dst_view;
@@ -397,7 +429,7 @@ struct Display::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        const VkRect2D r = place(dst_size, aspect, lines);
+        const VkRect2D r = place(dst_size, main.aspect, main.lines);
         pic_x = float(r.offset.x), pic_y = float(r.offset.y), pic_w = float(r.extent.width), pic_h = float(r.extent.height);
         const VkViewport vp{pic_x, pic_y, pic_w, pic_h, 0, 1};
         const VkRect2D whole{{0, 0}, dst_size};
@@ -405,9 +437,22 @@ struct Display::Impl {
         vkCmdSetScissor(cmd, 0, 1, &whole);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[picture.look == Look::crt ? 1 : 0]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-        const Push p{{lines ? float(std::lround(lines * aspect)) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines, picture.mask};
+        const uint32_t lines = main.lines;
+        const Push p{{lines ? float(std::lround(lines * main.aspect)) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines,
+                     picture.mask};
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
+        inset = {};
+        if (second) {  // plain, always: the CRT look is the television's
+            inset = corner_inset(float(dst_size.width), float(dst_size.height), inset_fraction, second->aspect);
+            const VkViewport ivp{std::round(inset.x), std::round(inset.y), std::round(inset.w), std::round(inset.h), 0, 1};
+            vkCmdSetViewport(cmd, 0, 1, &ivp);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[0]);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set2, 0, nullptr);
+            const Push q{{ivp.width, ivp.height}, 0, 0};
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof q, &q);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
         if (overlay) {
             const VkViewport full{0, 0, float(dst_size.width), float(dst_size.height), 0, 1};
             vkCmdSetViewport(cmd, 0, 1, &full);
@@ -415,8 +460,11 @@ struct Display::Impl {
         }
         vkCmdEndRendering(cmd);
         transition(cmd, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
-        if (src != VK_NULL_HANDLE)  // back as the caller gave it
-            transition(cmd, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        // The caller's images back as it gave them.
+        if (main.image != VK_NULL_HANDLE)
+            transition(cmd, main.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (second && second->image != VK_NULL_HANDLE)
+            transition(cmd, second->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     }
 };
 
@@ -484,6 +532,8 @@ Display::~Display() {
         vkDeviceWaitIdle(d.gpu.device);
         d.staging.destroy(d.gpu);
         d.frame.destroy(d.gpu);
+        d.staging2.destroy(d.gpu);
+        d.frame2.destroy(d.gpu);
         d.target.destroy(d.gpu);
         d.destroy_pipelines();
         vkDestroySampler(d.gpu.device, d.linear, nullptr);
@@ -621,9 +671,13 @@ void Display::rumble(bool on) {
     SDL_RumbleGamepad(d.pad, on ? 0xFFFF : 0, on ? 0xFFFF : 0, on ? 60000 : 0);
 }
 
-void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines) {
+void Display::Impl::show(const Src& main, const Src* second) {
     Impl& d = *this;
-    last_image = src, last_view = view, last_w = sw, last_h = sh, last_aspect = aspect, last_lines = lines, shown_any = true;
+    if (second && inset_fraction <= 0) second = nullptr;  // not wanted
+    last = main;
+    last_had_second = second != nullptr;
+    if (second) last_second = *second;
+    shown_any = true;
     VkImage dst;
     VkImageView dst_view;
     VkExtent2D dst_size;
@@ -657,24 +711,28 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         dst_view = d.target.view;
         dst_size = {d.target.width, d.target.height};
     }
-    // The source, through the sampler the settings ask for (the fence was
-    // waited for: the set isn't in use).
-    VkDescriptorImageInfo ii{d.picture.smooth || d.picture.look == Look::crt ? d.linear : d.nearest,
-                             src ? view : d.frame.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    wr.dstSet = d.set;
-    wr.descriptorCount = 1;
-    wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    wr.pImageInfo = &ii;
-    vkUpdateDescriptorSets(d.gpu.device, 1, &wr, 0, nullptr);
+    // The sources, through the sampler the settings ask for (the fence was
+    // waited for: the sets aren't in use). The second is always smooth: it
+    // is drawn smaller than it is.
+    VkDescriptorImageInfo ii[2]{
+        {d.picture.smooth || d.picture.look == Look::crt ? d.linear : d.nearest, main.image ? main.view : d.frame.view,
+         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {d.linear, second && second->image ? second->view : d.frame2.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    VkWriteDescriptorSet wr[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    for (int i = 0; i < 2; ++i) {
+        wr[i].dstSet = i ? d.set2 : d.set;
+        wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wr[i].pImageInfo = &ii[i];
+    }
+    vkUpdateDescriptorSets(d.gpu.device, second ? 2 : 1, wr, 0, nullptr);
 
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(d.cmd, &bi), "vkBeginCommandBuffer");
-    d.record(dst, dst_view, dst_size, d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect,
-             lines, src);
+    d.record(dst, dst_view, dst_size, d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, main, second);
     check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
 
     VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
@@ -716,25 +774,51 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
 void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
     Impl& d = *impl_;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
-    if (d.staging.size < bytes) {
-        d.staging.destroy(d.gpu);
-        d.staging = Buffer::host_visible(d.gpu, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    }
-    if (d.frame.width != width || d.frame.height != height) {
-        d.frame.destroy(d.gpu);
-        d.frame = Image::create(d.gpu, width, height, kFrameFormat, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    }
-    std::memcpy(d.staging.mapped, rgba, bytes);
-    d.show(VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines);
+    d.upload(d.staging, d.frame, width, height, rgba);
+    d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines}, nullptr);
     d.count_new();
 }
 
 void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
     Impl& d = *impl_;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    d.show(image, view, width, height, aspect, lines);
+    d.show({image, view, width, height, aspect, lines}, nullptr);
     d.count_new();
+}
+
+void Display::present_pair(const Frame& main, const Frame& second) {
+    Impl& d = *impl_;
+    check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    d.upload(d.staging, d.frame, main.width, main.height, main.rgba);
+    d.upload(d.staging2, d.frame2, second.width, second.height, second.rgba);
+    const Impl::Src b{VK_NULL_HANDLE, VK_NULL_HANDLE, second.width, second.height, second.aspect, second.lines};
+    d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, main.width, main.height, main.aspect, main.lines}, &b);
+    d.count_new();
+}
+
+void Display::present_images(const Drawn& main, const Drawn& second) {
+    Impl& d = *impl_;
+    check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    const Impl::Src b{second.image, second.view, second.width, second.height, second.aspect, second.lines};
+    d.show({main.image, main.view, main.width, main.height, main.aspect, main.lines}, &b);
+    d.count_new();
+}
+
+void Display::set_inset(float fraction) { impl_->inset_fraction = fraction; }
+
+bool Display::mouse_on_inset(float& u, float& v) const {
+    const Impl& d = *impl_;
+    return point_in(d.inset, d.mouse_x, d.mouse_y, u, v);
+}
+
+bool Display::mouse_on_picture(float& u, float& v) const {
+    const Impl& d = *impl_;
+    float a = 0, b = 0;
+    if (!point_in({d.pic_x, d.pic_y, d.pic_w, d.pic_h}, d.mouse_x, d.mouse_y, a, b)) return false;
+    float iu = 0, iv = 0;
+    if (point_in(d.inset, d.mouse_x, d.mouse_y, iu, iv)) return false;  // the second picture is over it there
+    u = a, v = b;
+    return true;
 }
 
 Display::PresentStats Display::take_present_stats() {
@@ -753,7 +837,7 @@ void Display::present_again() {
         present(1, 1, black, 16.0f / 9.0f, 0);
         return;
     }
-    d.show(d.last_image, d.last_view, d.last_w, d.last_h, d.last_aspect, d.last_lines);
+    d.show(d.last, d.last_had_second ? &d.last_second : nullptr);
 }
 
 Gpu& Display::gpu() { return impl_->gpu; }

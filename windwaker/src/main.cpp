@@ -39,6 +39,7 @@
 #include "kernel.hpp"
 #include "menu.hpp"
 #include "qilin/host/display.hpp"
+#include "qilin/host/pad.hpp"
 #include "qilin/host/paths.hpp"
 #include "settings.hpp"
 #endif
@@ -93,29 +94,65 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     host::Display display(o);
     qilin::rt::log("graphics device: %s", display.device_name().c_str());
     windwaker::Menu menu(display, settings, folder);
-    // Black until the game draws (GX2 is the next part: docs/roadmap-and-design-targets.md).
-    const std::vector<uint8_t> black(1920 * 1080 * 4, 0);
-    display.present(1920, 1080, black.data(), 16.0f / 9.0f, 1080);
+    // The two pictures: the television's, and the GamePad's in a corner, or
+    // swapped in by Tab, or hidden (the settings' "The GamePad's screen").
+    // Blank until the game draws them (GX2 is the next part:
+    // docs/roadmap-and-design-targets.md): black, and the GamePad's dark
+    // grey so its place shows.
+    static const uint8_t black[4] = {0, 0, 0, 255}, grey[4] = {28, 28, 28, 255};
+    const host::Display::Frame tv{1, 1, black, 16.0f / 9.0f, 1080}, pad{1, 1, grey, 854.0f / 480.0f, 480};
+    using windwaker::GamePadScreen;
+    bool pad_in_front = false;  // swapped: the GamePad's picture fills the window
+    bool tab_was_down = false;
+    int shown = -1;  // what was last presented: the mode, and whether swapped
+    const int tab = display.key_code("Tab");
     Running running{&loaded};
     windwaker::kernel::start_host(program_thread, &running);
     bool rumbling = false;
     while (!running.done && display.poll()) {
         menu.tick();
         if (menu.quit_requested()) break;
+        const GamePadScreen screen = settings.gamepad_screen;
+        const bool tab_down = display.key_down(tab);
+        if (screen == GamePadScreen::swap && tab_down && !tab_was_down && !menu.is_open()) pad_in_front = !pad_in_front;
+        tab_was_down = tab_down;
+        if (screen != GamePadScreen::swap) pad_in_front = false;
+        // The touch screen: the mouse on the GamePad's picture, pressed. A
+        // click there is a touch, not also the button bound to the mouse.
+        float u = 0, v = 0;
+        const bool on_pad = screen == GamePadScreen::inset ? display.mouse_on_inset(u, v)
+                            : pad_in_front                 ? display.mouse_on_picture(u, v)
+                                                           : false;
         // The GamePad, from the controller and the keyboard; nothing while the menu has them.
         if (menu.is_open()) {
             windwaker::set_gamepad({});
         } else {
+            uint32_t buttons = display.buttons();
+            const bool touching = on_pad && (buttons & host::kPadClick);
+            if (on_pad) buttons &= ~host::kPadClick;
             float lx, ly, rx, ry;
             display.left_stick(lx, ly);
             display.right_stick(rx, ry);
-            windwaker::set_gamepad(windwaker::compose(
-                settings, display.buttons(), [&](const std::string& key) { return display.key_down(display.key_code(key.c_str())); },
-                lx, ly, rx, ry));
+            windwaker::GamePadInput in = windwaker::compose(
+                settings, buttons, [&](const std::string& key) { return display.key_down(display.key_code(key.c_str())); }, lx, ly,
+                rx, ry);
+            in.touched = touching;
+            in.touch_x = u;
+            in.touch_y = v;
+            windwaker::set_gamepad(in);
         }
         const bool rumble = settings.rumble && windwaker::rumble_on() && !menu.is_open();
         if (rumble != rumbling) display.rumble(rumbling = rumble);
-        display.present_again();
+        display.set_inset(screen == GamePadScreen::inset ? float(settings.gamepad_size) / 100.0f : 0.0f);
+        const int now = int(screen) * 2 + (pad_in_front ? 1 : 0);
+        if (now != shown) {
+            if (screen == GamePadScreen::inset) display.present_pair(tv, pad);
+            else if (pad_in_front) display.present(1, 1, grey, 854.0f / 480.0f, 480);
+            else display.present(1, 1, black, 16.0f / 9.0f, 1080);
+            shown = now;
+        } else {
+            display.present_again();
+        }
         if (!settings.vsync) std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
     // Closed by the player: a program that uses ProcUI is told it is exiting

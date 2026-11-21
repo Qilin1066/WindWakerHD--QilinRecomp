@@ -7,7 +7,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WindWakerHDQilinRecomp VERSION 0.7.0 LANGUAGES C CXX)
+project(WindWakerHDQilinRecomp VERSION 0.8.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -413,6 +413,11 @@ if(QILIN_GAME)
 endif()
 
 # The frame-time statistics (host/include/qilin/host/frame_times.hpp): no window needed.
+add_executable(qilin_layout_test host/tests/layout_test.cpp)
+target_include_directories(qilin_layout_test PRIVATE host/include)
+target_link_libraries(qilin_layout_test PRIVATE qilin_warnings)
+qilin_tool(qilin_layout_test)
+add_test(NAME qilin_layout_test COMMAND qilin_layout_test)
 add_executable(qilin_frame_times_test host/tests/frame_times_test.cpp)
 target_include_directories(qilin_frame_times_test PRIVATE host/include)
 target_link_libraries(qilin_frame_times_test PRIVATE qilin_warnings)
