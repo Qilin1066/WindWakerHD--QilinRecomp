@@ -113,11 +113,22 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     });
     // The two pictures: the television's, and the GamePad's in a corner, or
     // swapped in by Tab, or hidden (the settings' "The GamePad's screen").
-    // Blank until the game draws them (GX2 is the next part:
-    // docs/roadmap-and-design-targets.md): black, and the GamePad's dark
-    // grey so its place shows.
-    static const uint8_t black[4] = {0, 0, 0, 255}, grey[4] = {28, 28, 28, 255};
-    const host::Display::Frame tv{1, 1, black, 16.0f / 9.0f, 1080}, pad{1, 1, grey, 854.0f / 480.0f, 480};
+    // What the game's swaps show (for now, the colours its pictures were
+    // cleared to: gx2.cpp); until its first swap, black, and the GamePad's
+    // dark grey so its place shows.
+    static std::atomic<uint32_t> tv_colour{0x000000FF}, drc_colour{0x1C1C1CFF};
+    static std::atomic<uint64_t> swaps{0};
+    windwaker::set_present_sink([](uint32_t tv, uint32_t drc, uint64_t frame) {
+        tv_colour = tv;
+        drc_colour = drc;
+        swaps = frame;
+    });
+    uint8_t tv_pixel[4] = {}, pad_pixel[4] = {};
+    auto pixel = [](uint8_t* p, uint32_t c) {
+        p[0] = uint8_t(c >> 24), p[1] = uint8_t(c >> 16), p[2] = uint8_t(c >> 8), p[3] = 255;
+    };
+    const host::Display::Frame tv{1, 1, tv_pixel, 16.0f / 9.0f, 1080}, pad{1, 1, pad_pixel, 854.0f / 480.0f, 480};
+    uint64_t shown_swap = ~uint64_t{0};
     using windwaker::GamePadScreen;
     bool pad_in_front = false;  // swapped: the GamePad's picture fills the window
     bool tab_was_down = false;
@@ -189,10 +200,13 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         if (rumble != rumbling) display.rumble(rumbling = rumble);
         display.set_inset(screen == GamePadScreen::inset ? float(settings.gamepad_size) / 100.0f : 0.0f);
         const int now = int(screen) * 2 + (pad_in_front ? 1 : 0);
-        if (now != shown) {
+        if (now != shown || swaps != shown_swap) {
+            shown_swap = swaps;
+            pixel(tv_pixel, tv_colour);
+            pixel(pad_pixel, drc_colour);
             if (screen == GamePadScreen::inset) display.present_pair(tv, pad);
-            else if (pad_in_front) display.present(1, 1, grey, 854.0f / 480.0f, 480);
-            else display.present(1, 1, black, 16.0f / 9.0f, 1080);
+            else if (pad_in_front) display.present(1, 1, pad_pixel, 854.0f / 480.0f, 480);
+            else display.present(1, 1, tv_pixel, 16.0f / 9.0f, 1080);
             shown = now;
         } else {
             display.present_again();
@@ -282,6 +296,10 @@ int main(int argc, char** argv) {
             windwaker::request_exit();
         }).detach();
     }
+    // Without a window, the first swaps' pictures go to the log (the tests read them).
+    windwaker::set_present_sink([](uint32_t tv, uint32_t drc, uint64_t frame) {
+        if (frame <= 3) rt::log("GX2: swap %llu: television %08X, GamePad %08X", static_cast<unsigned long long>(frame), tv, drc);
+    });
     const uint32_t result = windwaker::run_program(loaded);
     rt::log("the program returned %u", result);
 #endif

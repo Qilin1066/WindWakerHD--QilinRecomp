@@ -2,6 +2,14 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.14.0] - 2026-11-21
+
+The game's swaps reach the window.
+
+### Added
+- GX2 carries out the clears and the copies to the scan buffers at each swap, and the window shows both pictures as the game last cleared them (the rest of the drawing is recorded, not drawn yet). Without a window, the first swaps' colours go to the log.
+- A C test program starts GX2 as a game does (the scan buffers, two colour buffers, a clear inside a display list), swaps twice and checks the pictures' colours.
+
 ## [0.13.0] - 2026-11-21
 
 Sound: AX's voices, mixed and played.
