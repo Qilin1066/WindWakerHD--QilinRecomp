@@ -7,7 +7,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WindWakerHDQilinRecomp VERSION 0.13.0 LANGUAGES C CXX)
+project(WindWakerHDQilinRecomp VERSION 0.14.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -332,6 +332,12 @@ foreach(name threads heaps preinit vpad dynload procui ax)
         PASS_REGULAR_EXPRESSION "${name}: all passed" FAIL_REGULAR_EXPRESSION "FAIL|crashed|internal error")
 endforeach()
 set_tests_properties(qilin_cprog_procui PROPERTIES ENVIRONMENT "QILIN_EXIT_AFTER_MS=200")
+# GX2: the swaps' pictures as the log has them (red and blue, then grey and blue).
+qilin_add_program(qilin_cprog_gx2 ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/gx2.rpx 1)
+add_test(NAME qilin_cprog_gx2 COMMAND qilin_cprog_gx2 ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/gx2.rpx)
+set_tests_properties(qilin_cprog_gx2 PROPERTIES TIMEOUT 60
+    PASS_REGULAR_EXPRESSION "swap 1: television FF0000FF, GamePad 0000FFFF(.|\n)*swap 2: television 808080FF, GamePad 0000FFFF(.|\n)*gx2: all passed"
+    FAIL_REGULAR_EXPRESSION "FAIL|crashed|internal error")
 # The file system, over a test title's files as a dump's folder and as a .wua
 # (packed here, from windwaker/tests/fs-title and the program).
 add_executable(pack_wua windwaker/tests/pack_wua.cpp)

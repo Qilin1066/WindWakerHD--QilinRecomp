@@ -40,13 +40,14 @@ PROGRAMS = {
     "dynmissing": {"sources": ["dynmissing.c"], "exports": [], "stack": 0x20000},
     "procui": {"sources": ["procui.c"], "exports": [], "stack": 0x20000},
     "ax": {"sources": ["ax.c"], "exports": [], "stack": 0x20000},
+    "gx2": {"sources": ["gx2.c"], "exports": [], "stack": 0x20000},
 }
 
 # Imports that are variables rather than functions.
 DATA_IMPORTS = {"MEMAllocFromDefaultHeap", "MEMAllocFromDefaultHeapEx", "MEMFreeToDefaultHeap"}
 # The library an import comes from, by its name's prefix (coreinit otherwise).
 # link.ld has a section for each.
-LIBRARIES = [("VPAD", "vpad"), ("SAVE", "nn_save"), ("ProcUI", "proc_ui"), ("AX", "snd_core")]
+LIBRARIES = [("VPAD", "vpad"), ("SAVE", "nn_save"), ("ProcUI", "proc_ui"), ("AX", "snd_core"), ("GX2", "gx2")]
 
 
 def library_of(name):

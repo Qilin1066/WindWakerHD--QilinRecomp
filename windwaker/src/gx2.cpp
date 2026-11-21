@@ -5,8 +5,8 @@
 // translated at build time. This file has the first part: initialisation,
 // the television's and the GamePad's scan buffers, the swap and its pacing
 // (60 swaps a second at most, as the console's display), the GPU's clocks,
-// and the drawing calls recorded (with display lists), counted and logged,
-// but not yet drawn. A call that isn't in either part stops the program,
+// the drawing calls recorded (with display lists), counted and logged, and
+// of those, the clears carried out and shown (not yet the draws). A call that isn't in either part stops the program,
 // naming it, as every import nothing provides does.
 //
 // Names, enum values and structure layouts are from wut's headers (zlib licence).
@@ -19,6 +19,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "cafe.hpp"
@@ -519,8 +520,50 @@ void GX2InitSamplerLOD(rt::Cpu& c) {
                                (static_cast<uint32_t>(bias) & 0xFFF) << 20);
 }
 
-// The frame's end: counted, reported once a second, and cleared.
+// ---------------------------------------------------------------- carrying out the frame
+
+// What the renderer does with the frame's commands so far: the clears.
+// Each colour buffer's image (by its address in guest memory) holds the
+// colour it was last cleared to; GX2CopyColorBufferToScanBuffer copies that
+// to the television's or the GamePad's picture, and the swap shows both.
+// Drawing comes next (docs/graphics.md): a buffer anything is drawn into
+// still shows only its clear colour.
+std::map<uint32_t, uint32_t> g_cleared;  // image address -> 0xRRGGBBAA
+uint32_t g_tv_colour = 0x000000FF, g_drc_colour = 0x000000FF;
+void (*g_present)(uint32_t tv, uint32_t drc, uint64_t frame) = nullptr;
+
+uint32_t rgba(const double* f) {
+    auto c = [](double v) { return static_cast<uint32_t>(std::lround(std::clamp(v, 0.0, 1.0) * 255.0)); };
+    return c(f[0]) << 24 | c(f[1]) << 16 | c(f[2]) << 8 | c(f[3]);
+}
+constexpr uint32_t kSurfaceImage = 0x24;  // GX2Surface.image, at the start of a GX2ColorBuffer
+
+void carry_out(const std::vector<Command>& commands) {
+    for (const Command& k : commands) {
+        const std::string_view name = k.name;
+        if (name == "GX2ClearColor") {
+            g_cleared[rt::peek32(k.r[0] + kSurfaceImage)] = rgba(k.f);
+        } else if (name == "GX2ClearBuffersEx") {
+            if (k.r[0]) g_cleared[rt::peek32(k.r[0] + kSurfaceImage)] = rgba(k.f);
+        } else if (name == "GX2CopyColorBufferToScanBuffer") {
+            const auto it = g_cleared.find(rt::peek32(k.r[0] + kSurfaceImage));
+            const uint32_t colour = it != g_cleared.end() ? it->second : 0x000000FF;
+            if (k.r[1] & 1) g_tv_colour = colour;  // GX2_SCAN_TARGET_TV
+            if (k.r[1] & 4) g_drc_colour = colour; // GX2_SCAN_TARGET_DRC
+        }
+    }
+}
+
+// The frame's end: carried out, shown, counted, reported once a second, and cleared.
 void end_frame() {
+    uint32_t tv, drc;
+    uint64_t frame;
+    {
+        const std::lock_guard g(g_mutex);
+        carry_out(g_frame);
+        tv = g_tv_colour, drc = g_drc_colour, frame = g_frames + 1;
+    }
+    if (g_present) g_present(tv, drc, frame);
     const std::lock_guard g(g_mutex);
     ++g_frames;
     const auto now = kernel::Clock::now();
@@ -616,5 +659,7 @@ const rt::NativeEntry kGx2[] = {
 }  // namespace
 
 void provide_gx2() { rt::provide(kGx2); }
+
+void set_present_sink(void (*sink)(uint32_t tv, uint32_t drc, uint64_t frame)) { g_present = sink; }
 
 }  // namespace windwaker

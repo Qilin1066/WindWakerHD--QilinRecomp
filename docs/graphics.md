@@ -22,8 +22,8 @@ The game imports 108 of GX2's functions (`docs/rpx-analysis.md`): initialisation
 
 ## Where it stands
 
-- `windwaker/src/gx2.cpp`: initialisation (`GX2Init`'s attributes), the scan buffers' sizes and settings, the swap and its pacing, the swap status, and the GPU's clock (`GX2SampleTopGPUCycle` and the like, in the CPU's ticks). Nothing is drawn: the first call that draws or sets drawing state stops the program, naming it.
-- Next: surfaces (`GX2CalcSurfaceSizeAndAlignment` and the tile modes), then recording every call the game makes in a frame, then the survey of the shaders in `content/`, then drawing.
+- `windwaker/src/gx2.cpp`: initialisation (`GX2Init`'s attributes), the scan buffers' sizes and settings, the swap and its pacing, the swap status, and the GPU's clock (`GX2SampleTopGPUCycle` and the like, in the CPU's ticks). Every drawing call is recorded (display lists replayed into the frame, context states as commands), counted, and logged once a second. Of the recorded commands, the clears and the copies to the scan buffers are carried out at each swap, and the window shows the result: each picture in the colour it was cleared to (`qilin_cprog_gx2` checks the colours through a display list and two swaps). Fetch shaders hold the attribute streams; samplers are in the GPU's register encoding; surface sizes are conservative.
+- Next: the survey of the shaders and textures in `content/` (the exact surface sizes, against the game's own texture headers), then drawing on Vulkan 1.3, the colour buffers becoming the renderer's images.
 
 ## Open
 
