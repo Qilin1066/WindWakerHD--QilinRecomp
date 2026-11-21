@@ -166,6 +166,12 @@ bool next_sample(Voice& v, int16_t& out) {
             v.hist[0] = static_cast<int16_t>(s);
             out = static_cast<int16_t>(s);
             ++v.current;
+            // Past a frame's last nibble, on to the next frame's first: the
+            // offset a program reads is always a sample's, never a header's.
+            if (v.current % 16 == 0 && v.current <= v.end_offset) {
+                v.pred_scale = rt::peek8(v.data + v.current / 2);
+                v.current += 2;
+            }
             return true;
         }
         default: return false;
