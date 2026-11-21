@@ -6,17 +6,19 @@ A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, 
 
 ## Status
 
-**This is the start: the game does not run yet.** v0.1.0 has the tools that read the game, which is step 1 of the roadmap (analysis) begun. There is no runtime, no renderer and no settings menu yet.
+**The game does not run yet, and none of this has met the game's own files.** v0.2.0 has the tools that read the game, the recompiler core, and a runtime skeleton, all checked on test programs: a small Wii U program goes from its RPX to a native executable and runs. There is no graphics, sound, input or settings menu yet.
 
 | Piece | State |
 |---|---|
 | `.wua` reader (ZArchive: Zstandard blocks, the file tree) | ✅ extracts, byte for byte, an archive written by the format's reference tool |
-| RPX loader (sections inflated with our own zlib decoder, every CRC-32 checked; file information, imports by library, exports, symbols, relocations) | ✅ on a synthetic executable; 🔨 **not yet run on the real game** |
-| PowerPC decoder (the 750 family's 222 instructions with the paired singles; reserved bits and invalid forms rejected) | ✅ brought over from PunchOutWii-QilinRecomp; checked against GNU binutils over a sweep of the encoding space in CI |
+| RPX loader (sections inflated with our own zlib decoder, every CRC-32 checked; file information, imports by library, exports, symbols, relocations) | ✅ on a file made by an independent tool (wut's `elf2rpl`); 🔨 **not yet run on the real game** |
+| PowerPC decoder (the 750 family's 222 instructions with the paired singles; reserved bits and invalid forms rejected) | ✅ from PunchOutWii-QilinRecomp; checked against GNU binutils over a sweep of the encoding space in CI |
+| Function discovery and CFG, seeded by the RPX's symbols and relocations | ✅ on test programs; 🔨 this compiler's idioms still to be learnt from the game (`docs/recompiler-core.md`) |
+| Lifter → C++, differential test against a reference interpreter | ✅ 0 differences; `lwarx`/`stwcx.` atomic for the Wii U's three cores |
+| Runtime skeleton: the program loaded at its linked addresses, imports bound to native functions by name, anything missing named when called | ✅ a test program runs and prints through `OSReport` in CI on six configurations (`docs/runtime.md`) |
 | CI: Linux x64 (GCC 14, Clang 19), Linux ARM64, macOS ARM64 and x64, Windows x64, warnings as errors | ✅ |
 | First analysis of the game: its hash, compiler, the Cafe OS libraries and functions it imports, its symbols | next |
-| Function discovery and CFG, the lifter, the differential test | roadmap step 2 |
-| Runtime (Cafe OS replaced at the import table), GX2 on Vulkan, sound, the GamePad, the settings menu | roadmap steps 3 to 5 |
+| Cafe OS in full (`coreinit`'s threads, heaps and files), GX2 on Vulkan, sound, the GamePad, the settings menu | roadmap steps 3 to 5 |
 | Resolution, widescreen, high refresh rate | roadmap steps 6 to 8 |
 
 ## Versions and changes
@@ -34,7 +36,7 @@ The whole project is **C++23**. You need CMake ≥ 3.25 and one of:
 | Apple Clang | Xcode 16 | |
 | MSVC | Visual Studio 2022 17.10 | |
 
-CMake stops with a clear message if the compiler is older, or if the target is 32-bit. It fetches Zstandard's decoder at a pinned version and builds it in (a `.wua`'s blocks); nothing else is needed yet.
+CMake stops with a clear message if the compiler is older, or if the target is 32-bit. It fetches Zstandard's decoder at a pinned version and builds it in (a `.wua`'s blocks); nothing else is needed yet. Add `-DQILIN_GAME=<your copy>` to build `windwakerhd` from your own copy as well; today that executable starts the game's code and stops at the first Cafe OS function that isn't written, naming it.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -52,6 +54,9 @@ build/qilin imports <game>                      # every Cafe OS library and each
 build/qilin symbols <game> [-o symbols.txt]     # the symbol table
 build/qilin profile <game>                      # instruction profile of the code
 build/qilin insns   <game> [-o listing.txt]     # every word of the code, decoded
+build/qilin cfg     <game> [--json cfg.json]    # function discovery + control flow, summary
+build/qilin coverage <game> [--list]            # every word: code, padding, dead or unknown (exit 3 if any unknown)
+build/qilin lift    <game> -o generated         # every function as C++ (or a stub saying why not); keep out of git
 build/qilin disasm  words.bin [--base 0x02000000]   # a file of big-endian words, decoded
 build/qilin wua     file.wua                    # what a .wua archive holds
 build/qilin extract file.wua -o folder [--only prefix]   # its files, or those under a prefix

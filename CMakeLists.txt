@@ -7,7 +7,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WindWakerHDQilinRecomp VERSION 0.1.0 LANGUAGES C CXX)
+project(WindWakerHDQilinRecomp VERSION 0.2.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -91,6 +91,7 @@ add_library(qilin_game STATIC
     recomp/src/inflate.cpp
     recomp/src/rpx.cpp
     recomp/src/sha256.cpp
+    recomp/src/title.cpp
     recomp/src/wua.cpp
 )
 target_include_directories(qilin_game PUBLIC recomp/src)
@@ -115,7 +116,7 @@ qilin_tool(qilin)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 
 # ---- Runtime (what players run: no std::format) ----
-add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/report.cpp)
+add_library(qilin_rt STATIC runtime/src/memory.cpp runtime/src/report.cpp runtime/src/system.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PRIVATE qilin_warnings)
 
@@ -166,4 +167,80 @@ find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
     add_test(NAME qilin_fp_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/recomp/tests/fp/fp_check.py
              $<TARGET_FILE:qilin_fp_eval> --cases 40000)
+endif()
+
+# ---- The game's runtime: everything in windwakerhd but the code lifted from the RPX ----
+set(windwaker_runtime_sources windwaker/src/main.cpp windwaker/src/boot.cpp windwaker/src/coreinit.cpp
+    windwaker/src/guest_format.cpp)
+
+# An executable from a Wii U program: `qilin lift` turns its RPX into C++ at
+# build time (into the build tree, never the source tree), and the runtime is
+# built around that. `game` is the .rpx, a dump's folder or a .wua; `files` is
+# how many source files the lifted code is spread over.
+function(qilin_add_program target game files)
+    set(gen ${CMAKE_CURRENT_BINARY_DIR}/${target}-generated)
+    set(gen_sources ${gen}/table.cpp)
+    math(EXPR last "${files} - 1")
+    foreach(i RANGE ${last})
+        string(LENGTH "${i}" len)
+        if(len EQUAL 1)
+            set(i "00${i}")
+        elseif(len EQUAL 2)
+            set(i "0${i}")
+        endif()
+        list(APPEND gen_sources ${gen}/lifted_${i}.cpp)
+    endforeach()
+    add_custom_command(
+        OUTPUT ${gen}/functions.hpp ${gen_sources}
+        COMMAND qilin lift ${game} -o ${gen} --files ${files}
+        DEPENDS qilin ${game} ${ARGN}
+        COMMENT "Lifting ${target}'s executable to C++")
+    add_executable(${target} ${windwaker_runtime_sources} ${gen_sources})
+    target_include_directories(${target} PRIVATE windwaker/src ${gen})
+    target_link_libraries(${target} PRIVATE qilin_rt qilin_game)
+    target_compile_definitions(${target} PRIVATE QILIN_GAME_NAME="${target}")
+    # Our own sources get the warning set; the lifter's output doesn't (unused labels and locals).
+    set_source_files_properties(${windwaker_runtime_sources}
+        PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-;/utf-8;$<$<BOOL:${QILIN_WERROR}>:/WX>,-Wall;-Wextra;-Wpedantic;-Wshadow;$<$<BOOL:${QILIN_WERROR}>:-Werror>>")
+    if(MSVC)
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+        set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "/w;/bigobj")
+        # Lifted code calls nest as deeply as the guest's: a large host stack.
+        target_link_options(${target} PRIVATE /STACK:16777216)
+    else()
+        set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "-w")
+    endif()
+endfunction()
+
+# The runtime end to end, without the game: a small program written as an RPX
+# by the tests, lifted, built and run exactly as the game is.
+add_executable(qilin_make_test_rpx windwaker/tests/make_test_rpx.cpp)
+target_include_directories(qilin_make_test_rpx PRIVATE recomp/tests)
+target_link_libraries(qilin_make_test_rpx PRIVATE qilin_game qilin_warnings)
+foreach(kind hello missing)
+    set(rpx ${CMAKE_CURRENT_BINARY_DIR}/test_${kind}.rpx)
+    add_custom_command(OUTPUT ${rpx}
+        COMMAND qilin_make_test_rpx ${rpx} ${kind}
+        DEPENDS qilin_make_test_rpx
+        COMMENT "Writing the test program (${kind})")
+    qilin_add_program(qilin_program_${kind} ${rpx} 1)
+    add_test(NAME qilin_program_${kind} COMMAND qilin_program_${kind} ${rpx})
+endforeach()
+set_tests_properties(qilin_program_hello PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "answer 42, hello, 2\\.50(.|\n)*sum 55(.|\n)*the program returned 7")
+set_tests_properties(qilin_program_missing PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "no native code yet for OSNotThereYet \\(coreinit\\), called from 02000030")
+
+# The guest printf formatter.
+add_executable(windwaker_format_test windwaker/tests/format_test.cpp windwaker/src/guest_format.cpp)
+target_include_directories(windwaker_format_test PRIVATE windwaker/src)
+target_link_libraries(windwaker_format_test PRIVATE qilin_rt qilin_warnings)
+add_test(NAME windwaker_format_test COMMAND windwaker_format_test)
+
+# The game: built only from the player's own copy.
+# cmake -DQILIN_GAME=<the .wua, a dump's folder, or the .rpx>
+set(QILIN_GAME "" CACHE PATH "Your copy of The Wind Waker HD (Europe/Australia): builds the windwakerhd executable")
+set(QILIN_LIFT_FILES 64 CACHE STRING "How many source files the game's lifted code is spread over")
+if(QILIN_GAME)
+    qilin_add_program(windwakerhd "${QILIN_GAME}" ${QILIN_LIFT_FILES})
 endif()

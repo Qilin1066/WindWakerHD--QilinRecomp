@@ -2,6 +2,23 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.2.0] - 2026-11-21
+
+The recompiler core and a runtime skeleton: a Wii U program goes from its RPX to a native executable and runs. Still nothing from the game itself: every check is on test programs.
+
+### Added
+- The control-flow pass, the lifter, the guest CPU header, the differential test against a reference interpreter and the floating-point check, from PunchOutWii-QilinRecomp v0.20.0, reading an image built from the RPX (`docs/recompiler-core.md`). The RPX's function symbols seed function discovery, and its relocations say which words of data can hold a pointer.
+- `qilin cfg`, `coverage`, `suspects` and `lift`. Imported functions are lifted as thunks into the runtime's registry.
+- The runtime (`runtime/`, `docs/runtime.md`): guest memory backed on request, dispatch, and a registry of native Cafe OS functions by library and name; an import with no native code stops the program, naming it and its caller.
+- The game's executable (`windwaker/`), built with `-DQILIN_GAME=<your copy>`: loads the program at its linked addresses and starts it. First `coreinit` functions: `OSReport`, `OSVReport`, `OSPanic`, `OSFatal` and the clocks. A `printf` for guest format strings and arguments.
+- End-to-end tests in CI: a test program written as an RPX, lifted, built and run as the game is.
+
+### Changed
+- `lwarx`/`stwcx.` are a host compare-and-swap (guest threads will run in parallel), and guest loads and stores are plain memory accesses (a Wii U game sees no hardware registers).
+
+### Checked
+- The RPX loader against a file made by an independent tool (wut's `elf2rpl`, from a C program compiled by Clang): every section inflates and matches its CRC-32, and the file information, imports, symbols and relocations read as expected. This confirms the loader's reading of the format, which v0.1.0 had only tested on its own synthetic file.
+
 ## [0.1.0] - 2026-11-21
 
 The start of the project: the tools that read the game. Nothing runs yet.

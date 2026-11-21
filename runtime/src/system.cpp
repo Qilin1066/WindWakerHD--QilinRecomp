@@ -1,0 +1,274 @@
+// The guest machine: memory, dispatcher, the registry of native functions, fatal errors.
+// Runtime code: no std::format (macOS 10.15, see CMakeLists.txt).
+#include "qilin/rt/system.hpp"
+#include "qilin/rt/report.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "qilin/rt/memory.hpp"
+
+namespace qilin::rt {
+namespace {
+
+std::atomic<std::FILE*> g_log_file{nullptr};
+thread_local Cpu* tl_cpu = nullptr;
+std::string g_log_path;
+
+// One line (or more) to stderr and the log file.
+void vemit(const char* format, va_list args) {
+    char small[1024];
+    va_list again;
+    va_copy(again, args);
+    const int n = std::vsnprintf(small, sizeof small, format, args);
+    std::string big;
+    const char* text = small;
+    if (n >= static_cast<int>(sizeof small)) {
+        big.resize(static_cast<size_t>(n) + 1);
+        std::vsnprintf(big.data(), big.size(), format, again);
+        text = big.c_str();
+    }
+    va_end(again);
+    if (n < 0) text = format;
+    std::fputs(text, stderr);
+    if (std::FILE* f = g_log_file.load(std::memory_order_acquire)) std::fputs(text, f);
+}
+void emit(const char* format, ...) QILIN_PRINTF(1, 2);
+void emit(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    vemit(format, args);
+    va_end(args);
+}
+void flush_all() {
+    std::fflush(stderr);
+    if (std::FILE* f = g_log_file.load(std::memory_order_acquire)) std::fflush(f);
+}
+
+struct Range {
+    uint64_t lo, hi;  // [lo, hi), whole pages
+};
+
+struct State {
+    GuestMemory memory;
+    Program program;
+    std::vector<Native> natives;  // one per import; nullptr: not provided
+    std::vector<Range> ranges;    // what map() has backed, sorted, merged
+    std::mutex ranges_mutex;
+    bool trace = false;           // QILIN_TRACE=1: log every call into a native function
+};
+State* g = nullptr;
+std::string g_name = "qilin";
+
+void vreport(Cpu* c, const char* format, va_list args);
+
+const ImportEntry* import_at(uint32_t address) {
+    const auto& imp = g->program.imports;
+    const auto it = std::lower_bound(imp.begin(), imp.end(), address,
+                                     [](const ImportEntry& e, uint32_t a) { return e.address < a; });
+    return it != imp.end() && it->address == address ? &*it : nullptr;
+}
+
+void on_call(Cpu& c, uint32_t target) { call(c, target); }
+void on_trap(Cpu& c, uint32_t pc, const char* why) { fatal(&c, "guest trap at %08X: %s", pc, why); }
+// An import's thunk: run the native function, or stop and name what's missing.
+void on_replaced(Cpu& c, uint32_t f) {
+    const ImportEntry* e = import_at(f);
+    if (!e) fatal(&c, "%08X was called as an import, and isn't one (from %08X)", f, c.lr);
+    const Native fn = g->natives[static_cast<size_t>(e - g->program.imports.data())];
+    if (!fn) [[unlikely]]
+        fatal(&c, "no native code yet for %s (%s), called from %08X", e->name, e->library, c.lr);
+    if (g->trace) [[unlikely]]
+        emit("trace: %s (r3=%08X r4=%08X r5=%08X) from %08X\n", e->name, c.r[3], c.r[4], c.r[5], c.lr);
+    fn(c);
+}
+
+IdleHook g_idle = nullptr;
+void on_idle(Cpu& c) {
+    if (g_idle) g_idle(c);
+}
+
+const CpuHooks kHooks{on_call, on_trap, on_replaced, on_idle};
+
+// The guest's call stack from its back chain: each frame's first word points
+// to the caller's frame, whose second word holds the saved LR.
+void backtrace(const Cpu& c) {
+    emit("  r1=%08X lr=%08X (in %08X) r3=%08X r4=%08X r5=%08X\n", c.r[1], c.lr,
+                 function_containing(c.lr), c.r[3], c.r[4], c.r[5]);
+    uint32_t sp = c.r[1];
+    for (int depth = 0; depth < 48 && mapped(sp, 8); ++depth) {
+        const uint32_t back = peek32(sp);
+        if (back == 0xFFFFFFFFu || back == 0 || !mapped(back, 8) || back <= sp) break;
+        const uint32_t lr = peek32(back + 4);
+        emit("  #%-2d %08X (in %08X)\n", depth, lr, function_containing(lr));
+        sp = back;
+    }
+}
+
+void vreport(Cpu* c, const char* format, va_list args) {
+    std::string line = g_name + ": ";
+    line += format;
+    line += '\n';
+    vemit(line.c_str(), args);
+    if (c && g) backtrace(*c);
+    flush_all();
+}
+
+}  // namespace
+
+void set_program_name(const char* name) { g_name = name; }
+
+void init(const Program& program) {
+    if (g) fatal(nullptr, "init called twice");
+    g = new State;
+    g->program = program;
+    g->natives.assign(program.imports.size(), nullptr);
+    const char* t = std::getenv("QILIN_TRACE");
+    g->trace = t && *t && *t != '0';
+    if (!g->memory.reserve()) fatal(nullptr, "cannot reserve 4 GB of address space for the guest");
+    for (size_t i = 1; i < program.functions.size(); ++i)
+        if (program.functions[i - 1].address >= program.functions[i].address) fatal(nullptr, "function table isn't sorted");
+    for (size_t i = 1; i < program.imports.size(); ++i)
+        if (program.imports[i - 1].address >= program.imports[i].address) fatal(nullptr, "import table isn't sorted");
+}
+
+void map(uint32_t address, uint32_t size) {
+    if (size == 0) return;
+    constexpr uint64_t kPage = 0x10000;  // 64 KiB: a whole number of pages on every host we target
+    const uint64_t lo = address & ~(kPage - 1), hi = (uint64_t{address} + size + kPage - 1) & ~(kPage - 1);
+    if (hi > 0x100000000ull) fatal(nullptr, "map: %08X + %08X runs past the end of the address space", address, size);
+    const std::lock_guard lock(g->ranges_mutex);
+    // Back only what isn't backed yet: committing a range again would zero it on some hosts.
+    uint64_t at = lo;
+    std::vector<Range> add;
+    for (const Range& r : g->ranges) {  // sorted, disjoint
+        if (r.hi <= at) continue;
+        if (r.lo >= hi) break;
+        if (r.lo > at) add.push_back({at, r.lo});
+        at = r.hi;
+    }
+    if (at < hi) add.push_back({at, hi});
+    for (const Range& r : add) {
+        if (!g->memory.commit(static_cast<uint32_t>(r.lo), static_cast<uint32_t>(r.hi - r.lo)))
+            fatal(nullptr, "cannot back %llu bytes of guest memory at %08X", static_cast<unsigned long long>(r.hi - r.lo),
+                  static_cast<uint32_t>(r.lo));
+        g->ranges.push_back(r);
+    }
+    std::sort(g->ranges.begin(), g->ranges.end(), [](const Range& x, const Range& y) { return x.lo < y.lo; });
+}
+
+bool mapped(uint32_t address, uint32_t size) {
+    if (!g) return false;
+    const std::lock_guard lock(g->ranges_mutex);
+    uint64_t at = address;
+    const uint64_t end = uint64_t{address} + size;
+    for (const Range& r : g->ranges) {  // sorted: adjacent ranges cover a span between them
+        if (r.lo <= at && at < r.hi) at = r.hi;
+        if (at >= end) return true;
+    }
+    return at >= end;
+}
+
+void provide(std::span<const NativeEntry> natives) {
+    const auto& imp = g->program.imports;
+    for (const NativeEntry& n : natives) {
+        for (size_t i = 0; i < imp.size(); ++i) {
+            if (std::strcmp(imp[i].name, n.name) != 0 || std::strcmp(imp[i].library, n.library) != 0) continue;
+            if (imp[i].data) fatal(nullptr, "%s (%s) is imported as data, and was provided as a function", n.name, n.library);
+            if (g->natives[i]) fatal(nullptr, "%s (%s) is provided twice", n.name, n.library);
+            g->natives[i] = n.fn;
+        }
+    }
+}
+
+unsigned unprovided(void (*each)(const ImportEntry&)) {
+    unsigned count = 0;
+    for (size_t i = 0; i < g->program.imports.size(); ++i) {
+        if (g->program.imports[i].data || g->natives[i]) continue;
+        ++count;
+        if (each) each(g->program.imports[i]);
+    }
+    return count;
+}
+
+void set_idle(IdleHook hook) { g_idle = hook; }
+
+Cpu new_cpu() {
+    Cpu c;
+    c.mem = g->memory.base();
+    c.hooks = &kHooks;
+    return c;
+}
+
+uint8_t* guest_base() { return g->memory.base(); }
+
+// Indirect calls (virtual functions, callbacks) go through a direct-mapped
+// cache of recent targets in front of the binary search over every function:
+// one compare for a target called before. An entry is one 64-bit word (the
+// address, and the function's index in the table), read and written whole, so
+// it's never seen half-updated whichever thread calls.
+namespace {
+std::atomic<uint64_t> g_call_cache[4096];  // address << 32 | (index + 1); 0: empty
+}  // namespace
+
+void call(Cpu& c, uint32_t address) {
+    const auto& f = g->program.functions;
+    std::atomic<uint64_t>& slot = g_call_cache[(address >> 2) & 4095];
+    const uint64_t e = slot.load(std::memory_order_relaxed);
+    if (uint32_t(e >> 32) == address && uint32_t(e) != 0) [[likely]] return f[uint32_t(e) - 1].fn(c);
+    const auto it = std::lower_bound(f.begin(), f.end(), address, [](const FunctionEntry& x, uint32_t a) { return x.address < a; });
+    if (it == f.end() || it->address != address) [[unlikely]]
+        fatal(&c, "call to %08X, which isn't the start of a function (from %08X)", address, c.lr);
+    slot.store(uint64_t{address} << 32 | uint32_t(it - f.begin() + 1), std::memory_order_relaxed);
+    it->fn(c);
+}
+
+uint32_t function_containing(uint32_t address) {
+    if (!g) return 0;
+    const auto& f = g->program.functions;
+    const auto it = std::upper_bound(f.begin(), f.end(), address, [](uint32_t a, const FunctionEntry& e) { return a < e.address; });
+    return it == f.begin() ? 0 : std::prev(it)->address;
+}
+
+void set_log_file(std::FILE* file) { g_log_file.store(file, std::memory_order_release); }
+void set_thread_cpu(Cpu* c) { tl_cpu = c; }
+Cpu* thread_cpu() { return tl_cpu; }
+void set_log_path(const char* path) { g_log_path = path ? path : ""; }
+
+void report_crash(const char* what) {
+    emit("%s: crashed: %s\n", g_name.c_str(), what);
+    if (tl_cpu && g) {
+        emit("  the guest's thread here:\n");
+        backtrace(*tl_cpu);
+    } else {
+        emit("  (not on a guest thread)\n");
+    }
+    if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
+    flush_all();
+}
+
+void fatal(Cpu* c, const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    vreport(c, format, args);
+    va_end(args);
+    if (!g_log_path.empty()) emit("  this is in the log: %s\n", g_log_path.c_str());
+    std::fflush(nullptr);
+    std::_Exit(70);  // EX_SOFTWARE; other guest threads may be parked: no static destructors
+}
+
+void log(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    vreport(nullptr, format, args);
+    va_end(args);
+}
+
+}  // namespace qilin::rt
