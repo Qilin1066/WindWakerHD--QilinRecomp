@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "kernel.hpp"
+#include "keyboard.hpp"
 #include "qilin/rt/system.hpp"
 
 #ifndef WINDWAKERHD_VERSION
@@ -146,6 +147,24 @@ bool Menu::handle(const void* event) {
         return true;
     }
     const bool shown = open_ || opening_;
+    // The game's keyboard showing (and no menu over it): keys and text go to
+    // it; Esc cancels it; F1 still opens the menu.
+    if (keyboard_active_ && !shown) {
+        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && e.key.key == SDLK_ESCAPE) {
+            keyboard::submit(keyboard_text_, keyboard::Decision::Cancel);
+            return true;
+        }
+        if (!(e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_F1)) {
+            ImGui_ImplSDL3_ProcessEvent(&e);
+            switch (e.type) {
+                case SDL_EVENT_KEY_DOWN:
+                case SDL_EVENT_KEY_UP:
+                case SDL_EVENT_TEXT_INPUT:
+                case SDL_EVENT_TEXT_EDITING: return true;
+                default: return false;
+            }
+        }
+    }
     switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
             if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE)) {
@@ -281,6 +300,25 @@ void Menu::tick() {
         }
         return;
     }
+    // The game's keyboard: drawn over the running game while it's open.
+    const keyboard::Request kb = keyboard::current();
+    keyboard_active_ = kb.open;
+    if (kb.open) {
+        if (kb.serial != keyboard_serial_) {
+            keyboard_serial_ = kb.serial;
+            keyboard_text_ = kb.text;
+            keyboard_focus_ = true;
+            ImGui::GetIO().ClearInputKeys();
+        }
+        ImGui_ImplVulkan_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+        draw_keyboard();
+        if (s_.performance_overlay) draw_frame_times();
+        ImGui::Render();
+        drawn_ = true;
+        return;
+    }
     if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
     if (hint_ || s_.performance_overlay) {
         ImGui_ImplVulkan_NewFrame();
@@ -319,6 +357,61 @@ void Menu::draw_frame_times() {
     }
     for (const std::string& line : frame_details_) ImGui::TextUnformatted(line.c_str());
     ImGui::End();
+}
+
+// The game's software keyboard: what it asks for (its hint), the text as
+// typed on the player's keyboard (or a touch keyboard SDL brings up), and
+// OK and Cancel. The game's limit on length is kept to.
+void Menu::draw_keyboard() {
+    const keyboard::Request kb = keyboard::current();
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.75f), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.9f);
+    ImGui::Begin("##keyboard", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextUnformatted(kb.hint.empty() ? "The game asks for text" : kb.hint.c_str());
+    char buffer[2048];
+    std::snprintf(buffer, sizeof buffer, "%s", keyboard_text_.c_str());
+    // Focused when it opens, with the cursor after the game's text (focusing
+    // selects it all, which the first key would replace); text past the
+    // game's limit is cut as it's typed or pasted.
+    struct Edit {
+        uint32_t max;
+        bool place;
+    } edit{kb.max_length, false};
+    if (keyboard_focus_) {
+        ImGui::SetKeyboardFocusHere();
+        keyboard_focus_ = false;
+        keyboard_place_ = true;
+    }
+    edit.place = keyboard_place_;
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 24.0f);
+    const ImGuiInputTextFlags flags = ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackAlways |
+                                      ImGuiInputTextFlags_CallbackEdit | (kb.password ? ImGuiInputTextFlags_Password : 0);
+    const bool entered = ImGui::InputText("##text", buffer, sizeof buffer, flags, [](ImGuiInputTextCallbackData* d) {
+        const auto* e = static_cast<const Edit*>(d->UserData);
+        if (d->EventFlag == ImGuiInputTextFlags_CallbackEdit && e->max) {
+            int end = d->BufTextLen;
+            while (end > 0 && keyboard::utf16_length(std::string(d->Buf, static_cast<size_t>(end))) > e->max) {
+                --end;
+                while (end > 0 && (static_cast<unsigned char>(d->Buf[end]) & 0xC0) == 0x80) --end;  // a whole character
+            }
+            if (end < d->BufTextLen) d->DeleteChars(end, d->BufTextLen - end);
+        }
+        if (d->EventFlag == ImGuiInputTextFlags_CallbackAlways && e->place) {
+            d->CursorPos = d->SelectionStart = d->SelectionEnd = d->BufTextLen;
+        }
+        return 0;
+    }, &edit);
+    if (keyboard_place_ && ImGui::IsItemActive()) keyboard_place_ = false;
+    keyboard_text_ = buffer;
+    if (kb.max_length) ImGui::Text("%zu / %u", keyboard::utf16_length(keyboard_text_), kb.max_length);
+    const bool ok = ImGui::Button("OK (Enter)") || entered;
+    ImGui::SameLine();
+    const bool cancel = ImGui::Button("Cancel (Esc)");
+    ImGui::End();
+    keyboard::submit(keyboard_text_, ok ? keyboard::Decision::Ok : cancel ? keyboard::Decision::Cancel : keyboard::Decision::None);
 }
 
 void Menu::draw_hint() {

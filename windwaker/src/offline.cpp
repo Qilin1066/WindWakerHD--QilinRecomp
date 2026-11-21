@@ -17,6 +17,8 @@
 #include <string>
 
 #include "cafe.hpp"
+#include "kernel.hpp"
+#include "keyboard.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace windwaker {
@@ -159,11 +161,55 @@ void ErrEulaAppearHomeNixSign(rt::Cpu&) {
 // ---------------------------------------------------------------- swkbd: the software keyboard
 
 // The console's keyboard is a library drawn over the game (naming Link,
-// writing a Tingle Bottle). It starts and stays hidden here; showing it is
-// still to do (with the host's keyboard), so a program that asks for it
-// stops, saying so.
+// writing a Tingle Bottle). Here it's the player's own keyboard: the request
+// goes to the window (keyboard.cpp), whose settings menu shows the text as
+// it's typed; Enter is OK, Esc cancels. The game sees the input form
+// visible (no fades) until it makes it disappear.
+// AppearArg (wut's layout): the keyboard's settings (0xC0 bytes), then the
+// input form's: the initial text at 0xC8, the hint at 0xCC, the most
+// characters at 0xD0, password mode at 0xD4 (UTF-16 strings, or null).
+constexpr uint32_t kTextUnits = 512;  // the game's longest text, and some
+uint32_t g_swkbd_text = 0;            // the string GetInputFormString gives, in system memory
 void one(rt::Cpu& c) { c.r[3] = 1; }
-void SwkbdAppear(rt::Cpu& c) { rt::fatal(&c, "the game shows the software keyboard, which isn't here yet"); }
+void SwkbdAppearInputForm(rt::Cpu& c) {
+    const uint32_t arg = c.r[3];
+    const uint32_t max = rt::peek32(arg + 0xD0);
+    keyboard::open(keyboard::from_guest_utf16(rt::peek32(arg + 0xC8)), keyboard::from_guest_utf16(rt::peek32(arg + 0xCC)),
+                   max > kTextUnits ? kTextUnits : max, rt::peek32(arg + 0xD4) != 0);
+    rt::log("swkbd: the game asks for text (up to %u characters): on the keyboard, Enter to finish", max);
+    c.r[3] = 1;
+}
+void SwkbdAppearKeyboard(rt::Cpu& c) {
+    keyboard::open("", "", kTextUnits, false);
+    c.r[3] = 1;
+}
+void SwkbdDisappear(rt::Cpu& c) {
+    keyboard::close();
+    c.r[3] = 1;
+}
+// State: 0 hidden, 2 visible.
+void SwkbdGetState(rt::Cpu& c) { c.r[3] = keyboard::current().open ? 2 : 0; }
+// const char16_t* GetInputFormString(void): the text so far.
+void SwkbdGetInputFormString(rt::Cpu& c) {
+    if (!keyboard::current().open) {
+        c.r[3] = 0;
+        return;
+    }
+    if (!g_swkbd_text) g_swkbd_text = kernel::system_alloc(2 * (kTextUnits + 1), 4);
+    keyboard::to_guest_utf16(keyboard::text(), g_swkbd_text, kTextUnits);
+    c.r[3] = g_swkbd_text;
+}
+// void SetInputFormString(const char16_t*)
+void SwkbdSetInputFormString(rt::Cpu& c) { keyboard::set_text(keyboard::from_guest_utf16(c.r[3])); }
+// bool IsDecideOkButton(bool*), IsDecideCancelButton(bool*): decided, until it disappears.
+void SwkbdIsDecideOk(rt::Cpu& c) {
+    if (c.r[3]) rt::poke8(c.r[3], 0);
+    c.r[3] = keyboard::current().open && keyboard::decision() == keyboard::Decision::Ok ? 1 : 0;
+}
+void SwkbdIsDecideCancel(rt::Cpu& c) {
+    if (c.r[3]) rt::poke8(c.r[3], 0);
+    c.r[3] = keyboard::current().open && keyboard::decision() == keyboard::Decision::Cancel ? 1 : 0;
+}
 
 const rt::NativeEntry kOffline[] = {
     {"nn_act", "Initialize__Q2_2nn3actFv", ok},
@@ -292,18 +338,18 @@ const rt::NativeEntry kOffline[] = {
     {"swkbd", "SwkbdIsNeedCalcSubThreadPredict__3RplFv", zero},
     {"swkbd", "SwkbdDrawTV__3RplFv", nothing},
     {"swkbd", "SwkbdDrawDRC__3RplFv", nothing},
-    {"swkbd", "SwkbdAppearInputForm__3RplFRCQ3_2nn5swkbd9AppearArg", SwkbdAppear},
-    {"swkbd", "SwkbdAppearKeyboard__3RplFRCQ3_2nn5swkbd11KeyboardArg", SwkbdAppear},
-    {"swkbd", "SwkbdDisappearInputForm__3RplFv", zero},
-    {"swkbd", "SwkbdDisappearKeyboard__3RplFv", zero},
-    {"swkbd", "SwkbdGetStateInputForm__3RplFv", zero},
-    {"swkbd", "SwkbdGetStateKeyboard__3RplFv", zero},
-    {"swkbd", "SwkbdGetInputFormString__3RplFv", zero},
-    {"swkbd", "SwkbdSetInputFormString__3RplFPCw", nothing},
+    {"swkbd", "SwkbdAppearInputForm__3RplFRCQ3_2nn5swkbd9AppearArg", SwkbdAppearInputForm},
+    {"swkbd", "SwkbdAppearKeyboard__3RplFRCQ3_2nn5swkbd11KeyboardArg", SwkbdAppearKeyboard},
+    {"swkbd", "SwkbdDisappearInputForm__3RplFv", SwkbdDisappear},
+    {"swkbd", "SwkbdDisappearKeyboard__3RplFv", SwkbdDisappear},
+    {"swkbd", "SwkbdGetStateInputForm__3RplFv", SwkbdGetState},
+    {"swkbd", "SwkbdGetStateKeyboard__3RplFv", SwkbdGetState},
+    {"swkbd", "SwkbdGetInputFormString__3RplFv", SwkbdGetInputFormString},
+    {"swkbd", "SwkbdSetInputFormString__3RplFPCw", SwkbdSetInputFormString},
     {"swkbd", "SwkbdGetDrawStringInfo__3RplFPQ3_2nn5swkbd14DrawStringInfo", nothing},
     {"swkbd", "SwkbdGetKeyboardCondition__3RplFPQ3_2nn5swkbd17KeyboardCondition", nothing},
-    {"swkbd", "SwkbdIsDecideOkButton__3RplFPb", zero},
-    {"swkbd", "SwkbdIsDecideCancelButton__3RplFPb", zero},
+    {"swkbd", "SwkbdIsDecideOkButton__3RplFPb", SwkbdIsDecideOk},
+    {"swkbd", "SwkbdIsDecideCancelButton__3RplFPb", SwkbdIsDecideCancel},
     {"swkbd", "SwkbdIsSelectCursorActive__3RplFv", zero},
     {"swkbd", "SwkbdInactivateSelectCursor__3RplFv", nothing},
     {"swkbd", "SwkbdIsCoveredWithSubWindow__3RplFv", zero},
