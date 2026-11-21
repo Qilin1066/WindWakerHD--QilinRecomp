@@ -6,7 +6,7 @@ A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, 
 
 ## Status
 
-**The game does not run yet, and none of this has met the game's own files.** v0.3.0 has the tools that read the game, the recompiler core, and the runtime's first part of Cafe OS (threads on three cores, synchronisation, alarms, heaps), all checked on test programs: C programs compiled for the Wii U's CPU go from their RPX to native executables and run. There is no file system, graphics, sound, input or settings menu yet.
+**The game does not run yet, and none of this has met the game's own files.** v0.4.0 has the tools that read the game, the recompiler core, the runtime's first part of Cafe OS (threads on three cores, synchronisation, alarms, heaps), and the window with the same settings menu as the other recomps, all checked on test programs: C programs compiled for the Wii U's CPU go from their RPX to native executables and run. There is no file system, graphics, sound or input yet, so the window stays black.
 
 | Piece | State |
 |---|---|
@@ -19,7 +19,8 @@ A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, 
 | `coreinit`: threads on three cores with Cafe OS's priority rules, mutexes, conditions, events, semaphores, message queues, alarms; the memory map and the heaps; a report instead of a hang | ✅ on C test programs compiled for the 750, in CI |
 | CI: Linux x64 (GCC 14, Clang 19), Linux ARM64, macOS ARM64 and x64, Windows x64, warnings as errors | ✅ |
 | First analysis of the game: its hash, compiler, the Cafe OS libraries and functions it imports, its symbols | next |
-| The rest of Cafe OS (files, dynamic loading, GX2 on Vulkan, sound, the GamePad), the settings menu | roadmap steps 3 to 5 |
+| The window (SDL3, Vulkan) and the settings menu: Controls (the GamePad's buttons and sticks), Display (picture, refresh, enhancements, the GamePad's screen), Game (language, TV sound); F1 or Esc; the game paused while open | ✅ checked by hand on a virtual display with software Vulkan; built on all six CI configurations |
+| The rest of Cafe OS (files, dynamic loading, GX2 on Vulkan, sound, the GamePad's input) | roadmap steps 3 to 5 |
 | Resolution, widescreen, high refresh rate | roadmap steps 6 to 8 |
 
 ## Versions and changes
@@ -37,7 +38,7 @@ The whole project is **C++23**. You need CMake ≥ 3.25 and one of:
 | Apple Clang | Xcode 16 | |
 | MSVC | Visual Studio 2022 17.10 | |
 
-CMake stops with a clear message if the compiler is older, or if the target is 32-bit. It fetches Zstandard's decoder at a pinned version and builds it in (a `.wua`'s blocks); nothing else is needed yet. Add `-DQILIN_GAME=<your copy>` to build `windwakerhd` from your own copy as well; today that executable starts the game's code and stops at the first Cafe OS function that isn't written, naming it.
+CMake stops with a clear message if the compiler is older, or if the target is 32-bit. It fetches what it needs at pinned versions and builds them in: Zstandard's decoder (a `.wua`'s blocks), SDL3, the Vulkan headers, volk and Dear ImGui (the window and the menu); no Vulkan SDK is needed. On Linux, SDL3 needs the X11 and Wayland development packages (the list is in `.github/workflows/ci.yml`); `-DQILIN_HOST=OFF` builds the tools and tests without the window. Add `-DQILIN_GAME=<your copy>` to build `windwakerhd` from your own copy as well; today that executable opens the window, starts the game's code and stops at the first Cafe OS function that isn't written, naming it.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -67,9 +68,11 @@ build/qilin extract file.wua -o folder [--only prefix]   # its files, or those u
 
 [`docs/rpx-analysis.md`](docs/rpx-analysis.md) describes the executable's format and what is read from it.
 
-## The plan for playing
+## Playing (when it plays)
 
-As the other Qilin recomps: `Play Wind Waker HD.bat` and `Update Wind Waker HD.bat` on Windows, one script on Linux, the Raspberry Pi and macOS, each building the game from your own copy; a GamePad's buttons and sticks on any controller or the keyboard, bindable in the menu; the same settings menu (F1 or Esc; Controls, Display and Game pages; F3 frame times; presets), with one addition this console needs: how the GamePad's own screen is shown. None of it exists yet; the roadmap has the order.
+On Windows, **double-click `Play Wind Waker HD.bat`**: the first time it builds the game from your copy (it asks for it with a file picker), then starts it; `Update Wind Waker HD.bat` gets the latest code first. Elsewhere, `tools/build-windwakerhd.ps1` under PowerShell, or the CMake commands above.
+
+In the game, **F1 or Esc** (a controller: Back and Start together) opens the settings, as in the other Qilin recomps: the Controls page binds each of the GamePad's buttons (and keys for its sticks) by pressing them, the Display page has the picture, the refresh rate, the enhancement presets and how the GamePad's own screen is shown, and the Game page the Wii U's language and TV sound. F3 shows frame times, F11 or Alt+Enter full screen. Everything is kept in `windwakerhd.ini` in the data folder (`qilin/windwakerhd` in your per-user application data), with the log.
 
 ## Licence
 

@@ -33,6 +33,7 @@ PROGRAMS = {
     "heaps": {"sources": ["heaps.c"], "exports": [], "stack": 0x20000},
     "preinit": {"sources": ["preinit.c"], "exports": ["__preinit_user"], "stack": 0x20000},
     "hang": {"sources": ["hang.c"], "exports": [], "stack": 0x20000},
+    "idle": {"sources": ["idle.c"], "exports": [], "stack": 0x20000},
 }
 
 # Imports that are variables of coreinit's rather than functions.

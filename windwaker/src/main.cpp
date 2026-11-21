@@ -5,8 +5,14 @@
 // The code this executable runs was lifted from one particular RPX when it
 // was built; it starts only that one (by its SHA-256), reading the program's
 // data from the player's copy.
+//
+// Built with the window (QILIN_WINDOW, the game's build), this thread keeps
+// the window, the settings menu and the picture, and the program runs on a
+// thread of its own as the guest's main thread. Without (the runtime's test
+// programs), the program runs on this thread and there is no window.
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 
 #include "boot.hpp"
@@ -15,6 +21,22 @@
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/system.hpp"
 #include "title.hpp"
+
+#ifndef QILIN_WINDOW
+#define QILIN_WINDOW 0
+#endif
+#if QILIN_WINDOW
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <vector>
+
+#include "kernel.hpp"
+#include "menu.hpp"
+#include "qilin/host/display.hpp"
+#include "qilin/host/paths.hpp"
+#include "settings.hpp"
+#endif
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -27,6 +49,63 @@
 #define QILIN_GAME_NAME "windwakerhd"
 #endif
 
+#if QILIN_WINDOW
+namespace {
+
+struct Running {
+    const windwaker::Loaded* loaded;
+    std::atomic<bool> done{false};
+    std::atomic<uint32_t> result{0};
+};
+
+void program_thread(void* arg) {
+    auto* r = static_cast<Running*>(arg);
+    r->result = windwaker::run_program(*r->loaded);
+    r->done = true;
+}
+
+// The log in the data folder, as the other recomps keep it: windwakerhd.log,
+// and the run before's as windwakerhd.old.log.
+void open_log(const std::filesystem::path& folder) {
+    const std::filesystem::path log = folder / "windwakerhd.log", old = folder / "windwakerhd.old.log";
+    std::error_code ec;
+    std::filesystem::rename(log, old, ec);
+    if (std::FILE* f = std::fopen(log.string().c_str(), "w")) {
+        qilin::rt::set_log_file(f);
+        qilin::rt::set_log_path(log.string().c_str());
+    }
+}
+
+// The window until the program ends or the player closes it or quits.
+uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::path& folder, windwaker::Settings& settings) {
+    namespace host = qilin::host;
+    host::Display::Options o;
+    o.title = "The Wind Waker HD";
+    o.fullscreen = settings.fullscreen;
+    o.monitor = settings.monitor;
+    o.picture = windwaker::picture_of(settings);
+    o.stick_as_dpad = false;  // the GamePad's left stick is a stick of its own
+    host::Display display(o);
+    qilin::rt::log("graphics device: %s", display.device_name().c_str());
+    windwaker::Menu menu(display, settings, folder);
+    // Black until the game draws (GX2 is the next part: docs/roadmap-and-design-targets.md).
+    const std::vector<uint8_t> black(1920 * 1080 * 4, 0);
+    display.present(1920, 1080, black.data(), 16.0f / 9.0f, 1080);
+    Running running{&loaded};
+    windwaker::kernel::start_host(program_thread, &running);
+    while (!running.done && display.poll()) {
+        menu.tick();
+        if (menu.quit_requested()) break;
+        display.present_again();
+        if (!settings.vsync) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    if (running.done) qilin::rt::log("the program returned %u", running.result.load());
+    return running.done ? running.result.load() : 0;
+}
+
+}  // namespace
+#endif
+
 int main(int argc, char** argv) {
     using namespace qilin;
     rt::set_program_name(QILIN_GAME_NAME);
@@ -36,6 +115,10 @@ int main(int argc, char** argv) {
     timeBeginPeriod(1);
 #endif
     rt::install_crash_handler();
+#if QILIN_WINDOW
+    const std::filesystem::path folder = qilin::host::user_folder();
+    open_log(folder);
+#endif
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s <game>\n  <game>: your copy: the .wua, a dump's folder, or the .rpx\n", QILIN_GAME_NAME);
         return 2;
@@ -58,8 +141,13 @@ int main(int argc, char** argv) {
     // at: every value must be there before the program starts.
     if (const unsigned n = rt::unprovided_data([](const rt::ImportEntry& e) { rt::log("  no value yet for data %s (%s)", e.name, e.library); }))
         rt::fatal(nullptr, "the program imports %u variables the runtime has no value for (above)", n);
+#if QILIN_WINDOW
+    windwaker::Settings settings = windwaker::load_settings(folder);
+    const uint32_t result = run_windowed(loaded, folder, settings);
+#else
     const uint32_t result = windwaker::run_program(loaded);
     rt::log("the program returned %u", result);
+#endif
     std::fflush(nullptr);
     std::_Exit(static_cast<int>(result & 0xFF));  // other guest threads may still run: no static destructors
 }

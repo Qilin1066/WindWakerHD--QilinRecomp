@@ -7,7 +7,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WindWakerHDQilinRecomp VERSION 0.3.0 LANGUAGES C CXX)
+project(WindWakerHDQilinRecomp VERSION 0.4.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -84,6 +84,78 @@ endif()
 add_library(qilin_zstd STATIC ${qilin_zstd_sources})
 target_include_directories(qilin_zstd SYSTEM PUBLIC ${zstd_SOURCE_DIR}/lib)
 target_compile_definitions(qilin_zstd PRIVATE ZSTD_DISABLE_ASM ZSTD_LEGACY_SUPPORT=0)
+
+# ---- The host platform: window, input and audio (SDL3), Vulkan ----
+# Fetched at configure time, pinned, built statically: SDL3, the Vulkan headers
+# and volk (which loads Vulkan at run time, so no SDK is needed to build or run).
+option(QILIN_HOST "Build the host platform layer (window, Vulkan, input, audio)" ON)
+if(QILIN_HOST)
+    include(FetchContent)
+    set(FETCHCONTENT_QUIET ON)
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+    set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)  # synthetic input: not needed
+    FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL GIT_TAG release-3.4.20 GIT_SHALLOW ON)
+    FetchContent_Declare(VulkanHeaders GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers
+                         GIT_TAG vulkan-sdk-1.4.363.0 GIT_SHALLOW ON)
+    # volk is one C file: fetched without its own CMake project (SOURCE_SUBDIR points nowhere).
+    FetchContent_Declare(volk GIT_REPOSITORY https://github.com/zeux/volk GIT_TAG vulkan-sdk-1.4.363.0 GIT_SHALLOW ON
+                         SOURCE_SUBDIR no-cmake)
+    FetchContent_MakeAvailable(SDL3 VulkanHeaders volk)
+    add_library(qilin_volk STATIC ${volk_SOURCE_DIR}/volk.c)
+    target_include_directories(qilin_volk PUBLIC ${volk_SOURCE_DIR})
+    target_link_libraries(qilin_volk PUBLIC Vulkan::Headers ${CMAKE_DL_LIBS})
+    target_compile_definitions(qilin_volk PUBLIC VK_NO_PROTOTYPES)
+
+    # Dear ImGui (MIT) for the settings menu, as the other Qilin recomps draw
+    # theirs: the same commit (v1.93.0), its core and its SDL3 and Vulkan
+    # backends, fetched and pinned. Its Vulkan backend loads its functions
+    # through volk (no prototypes).
+    FetchContent_Declare(imgui
+        URL https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
+        URL_HASH SHA256=b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
+    FetchContent_MakeAvailable(imgui)
+    add_library(qilin_imgui STATIC
+        ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
+    target_include_directories(qilin_imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+    target_compile_definitions(qilin_imgui PUBLIC IMGUI_IMPL_VULKAN_NO_PROTOTYPES VK_NO_PROTOTYPES IMGUI_DISABLE_OBSOLETE_FUNCTIONS)
+    target_link_libraries(qilin_imgui PUBLIC SDL3::SDL3-static Vulkan::Headers)
+    if(MSVC)
+        target_compile_options(qilin_imgui PRIVATE /W0)  # third-party code: its warnings aren't ours
+    else()
+        target_compile_options(qilin_imgui PRIVATE -w)
+    endif()
+
+    add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/audio.cpp host/src/paths.cpp)
+    target_include_directories(qilin_host PUBLIC host/include)
+    target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
+    # Vulkan structures are written {sType} with the rest zeroed: that's the idiom, not a mistake.
+    # (On the sources, so it comes after -Wextra on the command line.)
+    if(NOT MSVC)
+        set_source_files_properties(host/src/vulkan.cpp host/src/display.cpp host/src/audio.cpp host/src/paths.cpp host/tests/vktest.cpp
+                                    PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    endif()
+
+    # The Vulkan layer's own test: a device, an offscreen frame, read back. Skips
+    # (exit 77) where there's no Vulkan 1.3 device, as on CI runners.
+    add_executable(qilin_vktest host/tests/vktest.cpp)
+    target_link_libraries(qilin_vktest PRIVATE qilin_host qilin_warnings)
+    add_test(NAME qilin_vktest COMMAND qilin_vktest)
+    set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
+
+    # A controller reaches the game (SDL's virtual gamepad). Needs a window:
+    # skips where there's no display, as on CI runners.
+    add_executable(qilin_padtest host/tests/padtest.cpp)
+    target_link_libraries(qilin_padtest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
+    add_test(NAME qilin_padtest COMMAND qilin_padtest)
+    set_tests_properties(qilin_padtest PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # ---- The game's files: runtime code too (no std::format) ----
 # The .wua reader, the RPX loader and what they stand on.
@@ -174,11 +246,15 @@ set(windwaker_runtime_sources windwaker/src/main.cpp windwaker/src/boot.cpp wind
     windwaker/src/guest_format.cpp windwaker/src/kernel.cpp windwaker/src/sync.cpp windwaker/src/alarm.cpp
     windwaker/src/memory.cpp)
 
+# With the window: the settings file and menu (and the host layer, SDL3, Dear ImGui).
+set(windwaker_window_sources windwaker/src/settings.cpp windwaker/src/menu.cpp)
+
 # An executable from a Wii U program: `qilin lift` turns its RPX into C++ at
 # build time (into the build tree, never the source tree), and the runtime is
 # built around that. `game` is the .rpx, a dump's folder or a .wua; `files` is
 # how many source files the lifted code is spread over.
 function(qilin_add_program target game files)
+    cmake_parse_arguments(PARSE_ARGV 3 arg "WINDOW" "" "")
     set(gen ${CMAKE_CURRENT_BINARY_DIR}/${target}-generated)
     set(gen_sources ${gen}/table.cpp)
     math(EXPR last "${files} - 1")
@@ -194,12 +270,25 @@ function(qilin_add_program target game files)
     add_custom_command(
         OUTPUT ${gen}/functions.hpp ${gen_sources}
         COMMAND qilin lift ${game} -o ${gen} --files ${files}
-        DEPENDS qilin ${game} ${ARGN}
+        DEPENDS qilin ${game} ${arg_UNPARSED_ARGUMENTS}
         COMMENT "Lifting ${target}'s executable to C++")
-    add_executable(${target} ${windwaker_runtime_sources} ${gen_sources})
+    set(sources ${windwaker_runtime_sources})
+    if(arg_WINDOW)
+        list(APPEND sources ${windwaker_window_sources})
+    endif()
+    add_executable(${target} ${sources} ${gen_sources})
     target_include_directories(${target} PRIVATE windwaker/src ${gen})
     target_link_libraries(${target} PRIVATE qilin_rt qilin_game)
-    target_compile_definitions(${target} PRIVATE QILIN_GAME_NAME="${target}")
+    target_compile_definitions(${target} PRIVATE QILIN_GAME_NAME="${target}" WINDWAKERHD_VERSION="${PROJECT_VERSION}")
+    if(arg_WINDOW)
+        target_link_libraries(${target} PRIVATE qilin_host qilin_imgui SDL3::SDL3-static)
+        target_compile_definitions(${target} PRIVATE QILIN_WINDOW=1)
+        # Vulkan structures written {sType} with the rest zeroed, as in the host layer.
+        if(NOT MSVC)
+            set_source_files_properties(windwaker/src/menu.cpp TARGET_DIRECTORY ${target}
+                PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic;-Wshadow;-Wno-missing-field-initializers;$<$<BOOL:${QILIN_WERROR}>:-Werror>")
+        endif()
+    endif()
     # Our own sources get the warning set; the lifter's output doesn't (unused labels and locals).
     set_source_files_properties(${windwaker_runtime_sources}
         PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-;/utf-8;$<$<BOOL:${QILIN_WERROR}>:/WX>,-Wall;-Wextra;-Wpedantic;-Wshadow;$<$<BOOL:${QILIN_WERROR}>:-Werror>>")
@@ -250,6 +339,22 @@ add_test(NAME qilin_cprog_hang COMMAND qilin_cprog_hang ${CMAKE_CURRENT_SOURCE_D
 set_tests_properties(qilin_cprog_hang PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "every guest thread is waiting(.|\n)*for OSLockMutex(.|\n)*for OSWaitEvent")
 
+# The settings file: the defaults written, read back the same, and bad lines refused by number.
+add_executable(windwaker_settings_test windwaker/tests/settings_test.cpp windwaker/src/settings.cpp)
+target_include_directories(windwaker_settings_test PRIVATE windwaker/src host/include)
+target_link_libraries(windwaker_settings_test PRIVATE qilin_rt qilin_warnings)
+add_test(NAME windwaker_settings_test COMMAND windwaker_settings_test)
+
+# The game's runtime with its window, from the hand-assembled test program:
+# built (not run: CI has no display), so the window's code is compiled on
+# every platform.
+if(QILIN_HOST)
+    qilin_add_program(qilin_program_windowed ${CMAKE_CURRENT_BINARY_DIR}/test_hello.rpx 1 WINDOW)
+    # A program that runs until it's closed, for trying the window and the menu by hand:
+    # qilin_program_idle windwaker/tests/programs/idle.rpx
+    qilin_add_program(qilin_program_idle ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/idle.rpx 1 WINDOW)
+endif()
+
 # The guest printf formatter.
 add_executable(windwaker_format_test windwaker/tests/format_test.cpp windwaker/src/guest_format.cpp)
 target_include_directories(windwaker_format_test PRIVATE windwaker/src)
@@ -261,5 +366,15 @@ add_test(NAME windwaker_format_test COMMAND windwaker_format_test)
 set(QILIN_GAME "" CACHE PATH "Your copy of The Wind Waker HD (Europe/Australia): builds the windwakerhd executable")
 set(QILIN_LIFT_FILES 64 CACHE STRING "How many source files the game's lifted code is spread over")
 if(QILIN_GAME)
-    qilin_add_program(windwakerhd "${QILIN_GAME}" ${QILIN_LIFT_FILES})
+    if(NOT QILIN_HOST)
+        message(FATAL_ERROR "the game needs the host platform layer: configure with QILIN_HOST=ON")
+    endif()
+    qilin_add_program(windwakerhd "${QILIN_GAME}" ${QILIN_LIFT_FILES} WINDOW)
 endif()
+
+# The frame-time statistics (host/include/qilin/host/frame_times.hpp): no window needed.
+add_executable(qilin_frame_times_test host/tests/frame_times_test.cpp)
+target_include_directories(qilin_frame_times_test PRIVATE host/include)
+target_link_libraries(qilin_frame_times_test PRIVATE qilin_warnings)
+qilin_tool(qilin_frame_times_test)
+add_test(NAME qilin_frame_times_test COMMAND qilin_frame_times_test)
