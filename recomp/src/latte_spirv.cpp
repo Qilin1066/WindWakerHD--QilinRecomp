@@ -886,19 +886,15 @@ ShaderInfo shader_info(Stage stage, const uint8_t* h, size_t size, bool little_e
         return little_endian ? uint32_t(h[at]) | uint32_t(h[at + 1]) << 8 | uint32_t(h[at + 2]) << 16 | uint32_t(h[at + 3]) << 24
                              : uint32_t(h[at]) << 24 | uint32_t(h[at + 1]) << 16 | uint32_t(h[at + 2]) << 8 | uint32_t(h[at + 3]);
     };
+    return shader_info(abi::interface_of(stage == Stage::Pixel, word));
+}
+
+ShaderInfo shader_info(const abi::Interface& f) {
     ShaderInfo info;
-    info.stage = stage;
-    if (stage == Stage::Vertex) {
-        // spi_vs_out_id[10] at 0x10, four semantics a register; num_sq_vtx_semantic
-        // at 0x40 and sq_vtx_semantic[32] at 0x44 (wut's GX2VertexShader layout).
-        for (uint32_t i = 0; i < 32; ++i) info.param_semantics[i] = static_cast<uint8_t>(word(0x10 + 4 * (i / 4)) >> (8 * (i % 4)));
-        const uint32_t n = std::min<uint32_t>(word(0x40), 32);
-        for (uint32_t i = 0; i < n; ++i) info.vertex_semantics.push_back(static_cast<uint8_t>(word(0x44 + 4 * i)));
-    } else {
-        // num_spi_ps_input_cntl at 0x10, spi_ps_input_cntls[32] at 0x14.
-        const uint32_t n = std::min<uint32_t>(word(0x10), 32);
-        for (uint32_t i = 0; i < n; ++i) info.pixel_semantics.push_back(static_cast<uint8_t>(word(0x14 + 4 * i)));
-    }
+    info.stage = f.pixel ? Stage::Pixel : Stage::Vertex;
+    info.param_semantics = f.params;
+    std::vector<uint8_t>& sem = f.pixel ? info.pixel_semantics : info.vertex_semantics;
+    sem.assign(f.semantics.begin(), f.semantics.begin() + f.inputs);
     return info;
 }
 

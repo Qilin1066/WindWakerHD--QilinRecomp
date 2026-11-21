@@ -71,10 +71,10 @@ function(qilin_tool target)
     endif()
 endfunction()
 
-# ---- Zstandard (BSD), decompression only: a .wua's blocks ----
+# ---- Zstandard (BSD): a .wua's blocks, and the shaders' blob ----
 # Fetched at configure time and pinned, never committed, as the other Qilin
-# recomps fetch what they depend on. Only the decoder's C files are built (no
-# compressor, no assembly, no old formats), without zstd's own CMake project
+# recomps fetch what they depend on. The game gets only the decoder's C files
+# (no assembly, no old formats), built without zstd's own CMake project
 # (SOURCE_SUBDIR points nowhere).
 include(FetchContent)
 set(FETCHCONTENT_QUIET ON)
@@ -88,6 +88,12 @@ endif()
 add_library(qilin_zstd STATIC ${qilin_zstd_sources})
 target_include_directories(qilin_zstd SYSTEM PUBLIC ${zstd_SOURCE_DIR}/lib)
 target_compile_definitions(qilin_zstd PRIVATE ZSTD_DISABLE_ASM ZSTD_LEGACY_SUPPORT=0)
+# The compressor too, for the tools only: the build compresses the translated
+# shaders (qilin shaders); the game itself only decompresses.
+file(GLOB qilin_zstd_compress_sources ${zstd_SOURCE_DIR}/lib/compress/*.c)
+add_library(qilin_zstd_compress STATIC ${qilin_zstd_compress_sources})
+target_link_libraries(qilin_zstd_compress PUBLIC qilin_zstd)
+target_compile_definitions(qilin_zstd_compress PRIVATE ZSTD_DISABLE_ASM ZSTD_MULTITHREAD=0)
 
 # ---- The host platform: window, input and audio (SDL3), Vulkan ----
 # Fetched at configure time, pinned, built statically: SDL3, the Vulkan headers
@@ -169,6 +175,7 @@ add_library(qilin_game STATIC
     recomp/src/sha256.cpp
     recomp/src/title.cpp
     recomp/src/wua.cpp
+    recomp/src/shader_blob.cpp
 )
 target_include_directories(qilin_game PUBLIC recomp/src)
 target_link_libraries(qilin_game PRIVATE qilin_warnings qilin_zstd)
@@ -191,7 +198,7 @@ target_link_libraries(qilin_core PUBLIC qilin_game PRIVATE qilin_warnings)
 qilin_tool(qilin_core)
 
 add_executable(qilin recomp/src/main.cpp)
-target_link_libraries(qilin PRIVATE qilin_core qilin_warnings)
+target_link_libraries(qilin PRIVATE qilin_core qilin_zstd_compress qilin_warnings)
 qilin_tool(qilin)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 
@@ -454,7 +461,8 @@ target_link_libraries(windwaker_format_test PRIVATE qilin_rt qilin_warnings)
 add_test(NAME windwaker_format_test COMMAND windwaker_format_test)
 
 # The game: built only from the player's own copy.
-# cmake -DQILIN_GAME=<the .wua, a dump's folder, or the .rpx>
+# cmake -DQILIN_GAME=<the .wua or a dump's folder> (an .rpx alone lifts, but the
+# shaders are in the content, so the build stops there without it)
 set(QILIN_GAME "" CACHE PATH "Your copy of The Wind Waker HD (Europe/Australia): builds the windwakerhd executable")
 set(QILIN_LIFT_FILES 64 CACHE STRING "How many source files the game's lifted code is spread over")
 if(QILIN_GAME)
@@ -462,6 +470,17 @@ if(QILIN_GAME)
         message(FATAL_ERROR "the game needs the host platform layer: configure with QILIN_HOST=ON")
     endif()
     qilin_add_program(windwakerhd "${QILIN_GAME}" ${QILIN_LIFT_FILES} WINDOW)
+    # The game's shaders, translated from its content (docs/graphics.md) and
+    # put beside the executable, where the renderer reads them.
+    set(qilin_shaders ${CMAKE_CURRENT_BINARY_DIR}/windwakerhd.shaders)
+    add_custom_command(OUTPUT ${qilin_shaders}
+        COMMAND qilin shaders ${QILIN_GAME} -o ${qilin_shaders}
+        DEPENDS qilin ${QILIN_GAME}
+        COMMENT "Translating the game's shaders to SPIR-V")
+    add_custom_target(windwakerhd_shaders DEPENDS ${qilin_shaders})
+    add_dependencies(windwakerhd windwakerhd_shaders)
+    add_custom_command(TARGET windwakerhd POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${qilin_shaders} $<TARGET_FILE_DIR:windwakerhd>)
 endif()
 
 # The frame-time statistics (host/include/qilin/host/frame_times.hpp): no window needed.

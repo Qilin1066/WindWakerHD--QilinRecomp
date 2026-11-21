@@ -24,6 +24,7 @@
 // Listings are one line per word: address, word, text ("0200310c 4e800020 bclr 20,lt,0").
 // Exit status is non-zero on any error; nothing fails silently.
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <charconv>
 #include <cstdio>
@@ -35,10 +36,14 @@
 #include <map>
 #include <optional>
 #include <print>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+
+#include <zstd.h>
 
 #include "assets.hpp"
 #include "bytes.hpp"
@@ -49,6 +54,8 @@
 #include "latte_spirv.hpp"
 #include "lift.hpp"
 #include "rpx.hpp"
+#include "shader_abi.hpp"
+#include "shader_blob.hpp"
 #include "title.hpp"
 #include "wua.hpp"
 
@@ -82,6 +89,7 @@ int usage() {
                "  qilin wua     <file.wua>\n"
                "  qilin extract <file.wua> -o <folder> [--only prefix]\n"
                "  qilin assets  <content folder> [--list] [--check <QILIN_SHADER_DUMP folder>] [--decode] [--show <hash>] [--spirv <folder>]\n"
+               "  qilin shaders <game> -o <file>   (every shader translated, for the game's build)\n"
                "  qilin --version\n"
                "options: --title <folder in the .wua>\n");
     return 2;
@@ -685,6 +693,159 @@ int cmd_assets(const Args& a) {
     return errors.empty() ? 0 : 1;
 }
 
+// The game's shaders, every one found in its files (alone or in archives,
+// as deep as they're packed), each with the file it came from.
+void for_each_shader(const std::string& where, std::span<const uint8_t> data, int depth,
+                     const std::function<void(const assets::Shader&)>& found, std::vector<std::string>& errors) {
+    const std::string m = assets::magic(data);
+    if (depth > 8) return errors.push_back(std::format("{}: nested too deeply", where));
+    if (m == "Yaz0") {
+        auto out = assets::yaz0_decode(data);
+        if (!out) return errors.push_back(std::format("{}: {}", where, out.error()));
+        for_each_shader(where, *out, depth + 1, found, errors);
+    } else if (m == "SARC") {
+        auto files = assets::sarc_files(data);
+        if (!files) return errors.push_back(std::format("{}: {}", where, files.error()));
+        for (const auto& f : *files) for_each_shader(where + "/" + f.name, f.data, depth + 1, found, errors);
+    } else if (m == "Gfx2") {
+        auto list = assets::gfx2_shaders(data);
+        if (!list) return errors.push_back(std::format("{}: {}", where, list.error()));
+        for (const auto& sh : *list) found(sh);
+    } else if (m == "BAHS") {
+        auto list = assets::bahs_shaders(data);
+        if (!list) return errors.push_back(std::format("{}: {}", where, list.error()));
+        for (const auto& sh : *list) found(sh);
+    } else {
+        const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+        for (size_t at = text.find("Gfx2", 4); at != std::string_view::npos; at = text.find("Gfx2", at + 4))
+            if (auto list = assets::gfx2_shaders(data.subspan(at)))
+                for (const auto& sh : *list) found(sh);
+    }
+}
+
+// qilin shaders <game> -o <file>: every vertex and pixel program in the
+// game's content translated to SPIR-V, keyed as the runtime looks them up
+// (shader_abi::key), and stored compressed (shader_blob.hpp). <game>: a
+// dump's folder (its content/), a content folder, or the .wua. Programs
+// that can't be translated yet are listed; the game stops if it uses one.
+int cmd_shaders(const Args& a) {
+    namespace fs = std::filesystem;
+    if (!a.out) throw Failure{"shaders needs -o <file>"};
+    std::vector<std::string> errors;
+    std::set<uint64_t> seen;
+    std::vector<std::pair<uint64_t, std::vector<uint32_t>>> modules;  // in the order found
+    std::map<std::string, size_t> not_translated;
+    size_t programs = 0;
+    auto add = [&](const assets::Shader& sh) {
+        if (sh.kind == assets::ShaderKind::Geometry) return;
+        const bool pixel = sh.kind == assets::ShaderKind::Pixel;
+        const uint8_t* h = sh.header.data();
+        const size_t size = sh.header.size();
+        auto word = [&](size_t at) -> uint32_t {
+            if (at + 4 > size) return 0;
+            return sh.little_endian ? uint32_t(h[at]) | uint32_t(h[at + 1]) << 8 | uint32_t(h[at + 2]) << 16 | uint32_t(h[at + 3]) << 24
+                                    : uint32_t(h[at]) << 24 | uint32_t(h[at + 1]) << 16 | uint32_t(h[at + 2]) << 8 | uint32_t(h[at + 3]);
+        };
+        const shader_abi::Interface f = shader_abi::interface_of(pixel, word);
+        const uint64_t key = shader_abi::key(sh.program.data(), sh.program.size(), f);
+        if (!seen.insert(key).second) return;
+        ++programs;
+        auto p = latte::decode(sh.program);
+        if (!p) return void(++not_translated[p.error()]);
+        auto words = latte::to_spirv(*p, latte::shader_info(f));
+        if (!words) return void(++not_translated[words.error()]);
+        modules.emplace_back(key, std::move(*words));
+    };
+    auto visit_file = [&](const std::string& where, std::span<const uint8_t> data) { for_each_shader(where, data, 0, add, errors); };
+
+    const fs::path in = a.input;
+    if (fs::is_directory(in)) {
+        const fs::path content = fs::is_directory(in / "content") ? in / "content" : in;
+        std::vector<fs::path> paths;
+        for (const auto& e : fs::recursive_directory_iterator(content))
+            if (e.is_regular_file()) paths.push_back(e.path());
+        std::ranges::sort(paths);
+        for (const auto& path : paths) {
+            std::ifstream f(path, std::ios::binary);
+            const std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), {});
+            visit_file(fs::relative(path, content).generic_string(), data);
+        }
+    } else if (lower(in.extension().string()) == ".wua") {
+        Wua wua = open_wua(a.input);
+        std::vector<uint8_t> data;
+        for (const Wua::Entry& e : wua.entries()) {
+            if (!e.file || lower(e.path).find("/content/") == std::string::npos) continue;
+            data.resize(static_cast<size_t>(e.size));
+            if (auto ok = wua.read(e, 0, data); !ok) throw Failure{std::format("{}: {}", a.input, ok.error())};
+            visit_file(e.path, data);
+        }
+    } else {
+        throw Failure{std::format("{}: the shaders are in the game's content: give a dump's folder or the .wua", a.input)};
+    }
+    if (modules.empty()) throw Failure{std::format("{}: no shaders found", a.input)};
+
+    // Chunks of up to 16 MB, in the order found; each compressed on its own thread.
+    std::vector<shader_blob::Entry> entries;
+    std::vector<std::vector<uint8_t>> raw(1);
+    for (const auto& [key, words] : modules) {
+        const size_t bytes = words.size() * 4;
+        if (bytes > shader_blob::kChunkBytes) throw Failure{std::format("a module of {} bytes: more than a chunk", bytes)};
+        if (raw.back().size() + bytes > shader_blob::kChunkBytes) raw.emplace_back();
+        auto& c = raw.back();
+        entries.push_back({key, static_cast<uint32_t>(raw.size() - 1), static_cast<uint32_t>(c.size()), static_cast<uint32_t>(bytes)});
+        const auto* p = reinterpret_cast<const uint8_t*>(words.data());
+        c.insert(c.end(), p, p + bytes);
+    }
+    std::vector<std::vector<uint8_t>> packed(raw.size());
+    std::vector<std::string> pack_errors(raw.size());
+    {
+        std::atomic<size_t> next{0};
+        std::vector<std::jthread> workers;
+        const unsigned n = std::max(1u, std::thread::hardware_concurrency());
+        for (unsigned t = 0; t < n; ++t)
+            workers.emplace_back([&] {
+                ZSTD_CCtx* cx = ZSTD_createCCtx();
+                for (size_t i; (i = next++) < raw.size();) {
+                    ZSTD_CCtx_reset(cx, ZSTD_reset_session_and_parameters);
+                    ZSTD_CCtx_setParameter(cx, ZSTD_c_compressionLevel, 19);
+                    ZSTD_CCtx_setParameter(cx, ZSTD_c_windowLog, 24);
+                    packed[i].resize(ZSTD_compressBound(raw[i].size()));
+                    const size_t got = ZSTD_compress2(cx, packed[i].data(), packed[i].size(), raw[i].data(), raw[i].size());
+                    if (ZSTD_isError(got)) pack_errors[i] = ZSTD_getErrorName(got);
+                    else packed[i].resize(got);
+                }
+                ZSTD_freeCCtx(cx);
+            });
+    }
+    for (const auto& e : pack_errors)
+        if (!e.empty()) throw Failure{std::format("compressing the shaders: {}", e)};
+
+    std::ranges::sort(entries, {}, &shader_blob::Entry::key);
+    std::vector<uint8_t> out;
+    auto put32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i))); };
+    auto put64 = [&](uint64_t v) { put32(static_cast<uint32_t>(v)), put32(static_cast<uint32_t>(v >> 32)); };
+    put32(shader_blob::kMagic), put32(shader_blob::kVersion), put32(static_cast<uint32_t>(entries.size())), put32(static_cast<uint32_t>(raw.size()));
+    for (const auto& e : entries) put64(e.key), put32(e.chunk), put32(e.offset), put32(e.bytes);
+    uint64_t at = out.size() + raw.size() * 16;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        put64(at), put32(static_cast<uint32_t>(packed[i].size())), put32(static_cast<uint32_t>(raw[i].size()));
+        at += packed[i].size();
+    }
+    for (const auto& p : packed) out.insert(out.end(), p.begin(), p.end());
+    {
+        std::ofstream f(*a.out, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+        if (!f) throw Failure{std::format("cannot write {}", *a.out)};
+    }
+    uint64_t total = 0;
+    for (const auto& r : raw) total += r.size();
+    std::println("{} of {} programs translated ({} MB) into {} chunks: {} ({:.1f} MB)", modules.size(), programs, total >> 20, raw.size(),
+                 *a.out, double(out.size()) / 1048576.0);
+    for (const auto& [why, n] : not_translated) std::println("  not translated yet: {:>5}  {}", n, why);
+    for (const auto& e : errors) std::println(stderr, "qilin: {}", e);
+    return errors.empty() ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -708,6 +869,7 @@ int main(int argc, char** argv) {
         if (a.command == "wua") return cmd_wua(a);
         if (a.command == "extract") return cmd_extract(a);
         if (a.command == "assets") return cmd_assets(a);
+        if (a.command == "shaders") return cmd_shaders(a);
         return usage();
     } catch (const Failure& f) {
         std::println(stderr, "qilin: {}", f.message);

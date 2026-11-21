@@ -1,0 +1,83 @@
+#include "shader_blob.hpp"
+
+#include <zstd.h>
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+
+namespace qilin::shader_blob {
+
+namespace {
+uint32_t u32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
+uint64_t u64(const uint8_t* p) { return uint64_t(u32(p)) | uint64_t(u32(p + 4)) << 32; }
+constexpr size_t kKept = 3;  // chunks kept unpacked
+}  // namespace
+
+std::optional<Reader> Reader::open(const std::string& path, std::string& error) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        error = "can't open " + path;
+        return std::nullopt;
+    }
+    Reader r;
+    r.file_.assign(std::istreambuf_iterator<char>(in), {});
+    const auto& f = r.file_;
+    if (f.size() < 16 || u32(f.data()) != kMagic || u32(f.data() + 4) != kVersion) {
+        error = path + " isn't a shader file of this version (rebuild the game)";
+        return std::nullopt;
+    }
+    const uint32_t n = u32(f.data() + 8), c = u32(f.data() + 12);
+    const size_t table = 16 + size_t(n) * 20, end = table + size_t(c) * 16;
+    if (end > f.size()) {
+        error = path + " is cut short";
+        return std::nullopt;
+    }
+    r.entries_.resize(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint8_t* p = f.data() + 16 + size_t(i) * 20;
+        r.entries_[i] = {u64(p), u32(p + 8), u32(p + 12), u32(p + 16)};
+    }
+    r.chunks_.resize(c);
+    for (uint32_t i = 0; i < c; ++i) {
+        const uint8_t* p = f.data() + table + size_t(i) * 16;
+        r.chunks_[i] = {u64(p), u32(p + 8), u32(p + 12)};
+        if (r.chunks_[i].at + r.chunks_[i].packed > f.size() || r.chunks_[i].unpacked > kChunkBytes) {
+            error = path + ": a chunk outside the file";
+            return std::nullopt;
+        }
+    }
+    for (const Entry& e : r.entries_)
+        if (e.chunk >= c || uint64_t(e.offset) + e.bytes > r.chunks_[e.chunk].unpacked || e.bytes % 4) {
+            error = path + ": a module outside its chunk";
+            return std::nullopt;
+        }
+    return r;
+}
+
+std::optional<std::vector<uint32_t>> Reader::find(uint64_t key, std::string& error) {
+    const auto it = std::lower_bound(entries_.begin(), entries_.end(), key, [](const Entry& e, uint64_t k) { return e.key < k; });
+    if (it == entries_.end() || it->key != key) return std::nullopt;
+    auto kept = unpacked_.find(it->chunk);
+    if (kept == unpacked_.end()) {
+        const Chunk& c = chunks_[it->chunk];
+        std::vector<uint8_t> out(c.unpacked);
+        const size_t got = ZSTD_decompress(out.data(), out.size(), file_.data() + c.at, c.packed);
+        if (ZSTD_isError(got) || got != c.unpacked) {
+            error = std::string("a shader chunk doesn't unpack: ") + (ZSTD_isError(got) ? ZSTD_getErrorName(got) : "wrong size");
+            return std::nullopt;
+        }
+        if (unpacked_.size() >= kKept) {
+            unpacked_.erase(recent_.front());
+            recent_.erase(recent_.begin());
+        }
+        kept = unpacked_.emplace(it->chunk, std::move(out)).first;
+    }
+    recent_.erase(std::remove(recent_.begin(), recent_.end(), it->chunk), recent_.end());
+    recent_.push_back(it->chunk);
+    std::vector<uint32_t> words(it->bytes / 4);
+    std::memcpy(words.data(), kept->second.data() + it->offset, it->bytes);
+    return words;
+}
+
+}  // namespace qilin::shader_blob
