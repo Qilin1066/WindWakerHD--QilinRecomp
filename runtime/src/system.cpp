@@ -425,6 +425,10 @@ void new_nan() {
     static std::atomic<uint64_t> made{0};
     made.fetch_add(1, std::memory_order_relaxed);
 }
+void new_inf() {
+    static std::atomic<uint64_t> made{0};
+    made.fetch_add(1, std::memory_order_relaxed);
+}
 }  // namespace fp
 
 }  // namespace qilin::rt

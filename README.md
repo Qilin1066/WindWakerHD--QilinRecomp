@@ -39,7 +39,7 @@ The whole project is **C++23**. You need CMake ≥ 3.25 and one of:
 | Apple Clang | Xcode 16 | |
 | MSVC | Visual Studio 2022 17.10 | |
 
-CMake stops with a clear message if the compiler is older, or if the target is 32-bit. It fetches what it needs at pinned versions and builds them in: Zstandard's decoder (a `.wua`'s blocks), SDL3, the Vulkan headers, volk and Dear ImGui (the window and the menu); no Vulkan SDK is needed. On Linux, SDL3 needs the X11 and Wayland development packages (the list is in `.github/workflows/ci.yml`); `-DQILIN_HOST=OFF` builds the tools and tests without the window. Add `-DQILIN_GAME=<your copy>` to build `windwakerhd` from your own copy as well; today that executable opens the window, starts the game's code and stops at the first Cafe OS function that isn't written, naming it.
+CMake stops with a clear message if the compiler is older, or if the target is 32-bit. It fetches what it needs at pinned versions and builds them in: Zstandard's decoder (a `.wua`'s blocks), SDL3, the Vulkan headers, volk and Dear ImGui (the window and the menu), and the Noto Sans font (standing in for the console's system font); no Vulkan SDK is needed. On Linux, SDL3 needs the X11 and Wayland development packages (the list is in `.github/workflows/ci.yml`); `-DQILIN_HOST=OFF` builds the tools and tests without the window. Add `-DQILIN_GAME=<your copy>` to build `windwakerhd` from your own copy as well; today that executable opens the window, starts the game's code and stops at the first Cafe OS function that isn't written, naming it.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release

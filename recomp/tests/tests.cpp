@@ -1,6 +1,7 @@
 // Unit tests: no game files needed. Run by ctest.
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -17,6 +18,7 @@
 #include "idle.hpp"
 #include "image.hpp"
 #include "latte.hpp"
+#include "latte_spirv.hpp"
 #include "inflate.hpp"
 #include "lift.hpp"
 #include "qilin/rt/cpu.hpp"
@@ -1278,6 +1280,16 @@ void test_latte() {
     const auto& tex = p->clauses[1].tex;
     CHECK(tex.size() == 1 && tex[0].inst == 16 && tex[0].dst_gpr == 2 && tex[0].src_gpr == 1 && tex[0].src_sel[3] == 3);
     CHECK(latte::disassemble(*p).contains("SAMPLE R2.xyzw, R1, t0 s0"));
+
+    // As a pixel shader with one input: a module (validated in full by
+    // spirv-val over the game's programs; here, that it is made).
+    latte::ShaderInfo info;
+    info.stage = latte::Stage::Pixel;
+    info.pixel_semantics = {0};
+    auto spv = latte::to_spirv(*p, info);
+    CHECK(spv && spv->size() > 50 && (*spv)[0] == 0x07230203u);
+    if (const char* out = std::getenv("QILIN_SPIRV_TEST_OUT"); out && spv)
+        std::ofstream(out, std::ios::binary).write(reinterpret_cast<const char*>(spv->data()), static_cast<std::streamsize>(spv->size() * 4));
 
     // A reserved ALU instruction, a clause past the end, no end at all: errors.
     auto bad = code;
