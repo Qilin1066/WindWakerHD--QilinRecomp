@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 
+#include "shader_abi.hpp"
 #include "spirv.hpp"
 
 namespace qilin::latte {
@@ -15,9 +16,9 @@ namespace {
 
 using namespace spirv;
 
-// Descriptor bindings (set 0): the kcache banks (uniform blocks) 0-15, the
-// constant file 16, textures 32 + resource.
-constexpr uint32_t kBindingConstFile = 16, kBindingTexture = 32;
+namespace abi = shader_abi;
+
+Id legacy_mul(Module& m, Id f, Id a, Id b);
 
 struct Failure {
     std::string what;
@@ -32,10 +33,11 @@ private:
     const Program& p_;
     const ShaderInfo& info_;
     Module m_;
-    Id u_ = 0, i_ = 0, f_ = 0, b_ = 0, uv4_ = 0, fv4_ = 0, fv2_ = 0, fv3_ = 0, iv2_ = 0, iv3_ = 0;
+    Id u_ = 0, i_ = 0, f_ = 0, b_ = 0, uv4_ = 0, fv4_ = 0, fv2_ = 0, fv3_ = 0, iv2_ = 0, iv3_ = 0, uv2_ = 0;
+    Id push_ = 0, rec_ = 0;              // the push constants, and this stage's record's address (main's)
+    Id vertex_index_ = 0, instance_index_ = 0, fetch_fn_ = 0;
     Id regs_ = 0, ar_ = 0, pred_ = 0, active_ = 0, stack_ = 0, sp_ = 0;
     std::vector<Id> interface_;
-    std::map<uint32_t, Id> buffers_;    // by binding
     std::map<std::pair<uint32_t, bool>, Id> textures_;  // by (resource, depth)
     std::map<uint32_t, Id> inputs_, outputs_;  // by location
     Id position_ = 0, frag_depth_ = 0;
@@ -49,7 +51,27 @@ private:
     Id as_i(Id u) { return m_.op(OpBitcast, i_, {u}); }
     Id load(Id type, Id ptr) { return m_.op(OpLoad, type, {ptr}); }
 
+    // Registers: one variable each (GPR and channel) in a program that never
+    // indexes them; otherwise the whole file as an array.
+    bool indexed_regs_ = false;
+    std::map<uint32_t, Id> reg_vars_;
+    // What the program reads: the constant file, and which uniform banks.
+    bool uses_const_file_ = false;
+    uint32_t banks_used_ = 0;
+    Id rec_ptr_ = 0, const_ptr_ = 0;
+    std::array<Id, 16> bank_ptr_{}, bank_last_{};
+    Id psb_words_ = 0, psb_vec4s_ = 0;  // pointer types: to a run of uints, of uvec4s
+    void scan();
+
     Id reg_ptr(uint32_t gpr, uint32_t chan, bool rel) {
+        if (!indexed_regs_) {
+            if (rel) throw fail("an indexed register in a program scanned as not indexing them");
+            const uint32_t key = gpr * 4 + chan;
+            if (auto it = reg_vars_.find(key); it != reg_vars_.end()) return it->second;
+            const Id var = m_.local(m_.t_ptr(Function, u_));
+            reg_vars_[key] = var;
+            return var;
+        }
         Id index = cu(gpr);
         if (rel) index = m_.op(OpIAdd, u_, {index, as_u(load(i_, ar_))});
         return m_.op(OpAccessChain, m_.t_ptr(Function, u_), {regs_, index, cu(chan)});
@@ -57,34 +79,104 @@ private:
     Id read_reg(uint32_t gpr, uint32_t chan, bool rel = false) { return load(u_, reg_ptr(gpr, chan, rel)); }
     void write_reg(uint32_t gpr, uint32_t chan, bool rel, Id v) { m_.op_void(OpStore, {reg_ptr(gpr, chan, rel), v}); }
 
-    // A storage buffer of uvec4s at a binding, made the first time it's used.
-    Id buffer(uint32_t binding) {
-        if (auto it = buffers_.find(binding); it != buffers_.end()) return it->second;
-        const Id arr = m_.t_runtime_array(uv4_);
-        m_.decorate(arr, ArrayStride, {16});
-        const Id st = m_.t_struct({arr});
-        m_.decorate(st, Block);
-        m_.member_decorate(st, 0, Offset, {0});
-        const Id var = m_.global(m_.t_ptr(StorageBuffer, st), StorageBuffer);
-        m_.decorate(var, NonWritable);
-        m_.decorate(var, DescriptorSet, {0});
-        m_.decorate(var, Binding, {binding});
-        interface_.push_back(var);
-        buffers_[binding] = var;
-        return var;
+    // GPU memory by address (shader_abi.hpp): a uvec2, low word first.
+    Id addr_add(Id base, Id bytes) {
+        const Id lo = m_.op(OpCompositeExtract, u_, {base, 0}), hi = m_.op(OpCompositeExtract, u_, {base, 1});
+        const Id nlo = m_.op(OpIAdd, u_, {lo, bytes});
+        const Id carry = m_.op(OpSelect, u_, {m_.op(OpULessThan, b_, {nlo, lo}), cu(1), cu(0)});
+        return m_.op(OpCompositeConstruct, uv2_, {nlo, m_.op(OpIAdd, u_, {hi, carry})});
     }
-    Id buffer_read(uint32_t binding, Id index, uint32_t chan) {
-        const Id ptr = m_.op(OpAccessChain, m_.t_ptr(StorageBuffer, u_), {buffer(binding), cu(0), index, cu(chan)});
-        return load(u_, ptr);
+    Id load_at(Id addr) {
+        const Id ptr = m_.op(OpBitcast, m_.t_ptr(PhysicalStorageBuffer, u_), {addr});
+        return m_.op(OpLoad, u_, {ptr, MemAligned, 4});
     }
+    // Typed pointers to GPU memory: a run of uints (a record), or of uvec4s
+    // (constants), from an address.
+    void pointer_types() {
+        auto run_of = [&](Id element, uint32_t stride) {
+            const Id arr = m_.t_runtime_array(element);
+            m_.decorate(arr, ArrayStride, {stride});
+            const Id st = m_.t_struct({arr});
+            m_.decorate(st, Block);
+            m_.member_decorate(st, 0, Offset, {0});
+            return m_.t_ptr(PhysicalStorageBuffer, st);
+        };
+        psb_words_ = run_of(u_, 4);
+        psb_vec4s_ = run_of(uv4_, 16);
+    }
+    Id words_at(Id addr) { return m_.op(OpBitcast, psb_words_, {addr}); }
+    Id vec4s_at(Id addr) { return m_.op(OpBitcast, psb_vec4s_, {addr}); }
+    Id word(Id words, Id index) {
+        return m_.op(OpLoad, u_, {m_.op(OpAccessChain, m_.t_ptr(PhysicalStorageBuffer, u_), {words, cu(0), index}), MemAligned, 4});
+    }
+    Id rec_word_at(Id rec, Id w) { return word(words_at(rec), w); }
+    Id rec_word(Id rec, uint32_t w) { return word(rec == rec_ ? rec_ptr_ : words_at(rec), cu(w)); }
+    Id rec_addr(Id rec, uint32_t w) {
+        return m_.op(OpCompositeConstruct, uv2_, {rec_word(rec, w), rec_word(rec, w + 1)});
+    }
+    Id vec4_chan(Id vec4s, Id index, uint32_t chan) {
+        return m_.op(OpLoad, u_, {m_.op(OpAccessChain, m_.t_ptr(PhysicalStorageBuffer, u_), {vec4s, cu(0), index, cu(chan)}), MemAligned, 4});
+    }
+    // This stage's record's address, from the push constants.
+    Id record() {
+        if (!push_) {
+            const Id st = m_.t_struct({uv2_, uv2_});
+            m_.decorate(st, Block);
+            m_.member_decorate(st, 0, Offset, {0});
+            m_.member_decorate(st, 1, Offset, {8});
+            push_ = m_.global(m_.t_ptr(PushConstant, st), PushConstant);
+            interface_.push_back(push_);
+        }
+        const Id ptr = m_.op(OpAccessChain, m_.t_ptr(PushConstant, uv2_), {push_, cu(info_.stage == Stage::Pixel ? 1 : 0)});
+        return load(uv2_, ptr);
+    }
+    // A constant: from the constant file (GX2Set*UniformReg's; 256 vec4s),
+    // or a uniform block's bank, clamped to its size.
+    Id const_read(Id index, uint32_t chan) {
+        if (!const_ptr_) throw fail("a constant file read the scan didn't find");
+        return vec4_chan(const_ptr_, m_.op(OpBitwiseAnd, u_, {index, cu(255)}), chan);
+    }
+    Id bank_read(uint32_t bank, Id index, uint32_t chan) {
+        if (bank >= 16 || !bank_ptr_[bank]) throw fail(std::format("a read of uniform bank {} the scan didn't find", bank));
+        return vec4_chan(bank_ptr_[bank], m_.ext(u_, GlslUMin, {index, bank_last_[bank]}), chan);
+    }
+    // At the start of main: the pointers to what the program reads.
+    void constant_pointers() {
+        rec_ptr_ = words_at(rec_);
+        if (uses_const_file_) const_ptr_ = vec4s_at(rec_addr(rec_, abi::kConstFile));
+        for (uint32_t b = 0; b < 16; ++b) {
+            if (!(banks_used_ & (1u << b))) continue;
+            bank_ptr_[b] = vec4s_at(rec_addr(rec_, abi::kBanks + 2 * b));
+            bank_last_[b] = m_.op(OpISub, u_, {rec_word(rec_, abi::kBankSizes + b), cu(1)});
+        }
+    }
+    void make_fetch();
+    // The legacy multiply as functions (float, and on registers' bits), made
+    // before main: one call at each use instead of six instructions.
+    Id lmul_f_ = 0, lmul_u_ = 0;
+    void make_helpers() {
+        lmul_f_ = m_.id();
+        {
+            const std::vector<Id> p = m_.begin_function(lmul_f_, f_, m_.t_func(f_, {f_, f_}), {f_, f_});
+            m_.op_void(OpReturnValue, {legacy_mul(m_, f_, p[0], p[1])});
+            m_.end_function();
+        }
+        lmul_u_ = m_.id();
+        {
+            const std::vector<Id> p = m_.begin_function(lmul_u_, u_, m_.t_func(u_, {u_, u_}), {u_, u_});
+            m_.op_void(OpReturnValue, {as_u(m_.op(OpFunctionCall, f_, {lmul_f_, as_f(p[0]), as_f(p[1])}))});
+            m_.end_function();
+        }
+    }
+    Id lmul(Id a, Id b) { return m_.op(OpFunctionCall, f_, {lmul_f_, a, b}); }
 
     Id texture(uint32_t resource, bool depth) {
         const auto key = std::pair{resource, depth};
         if (auto it = textures_.find(key); it != textures_.end()) return it->second;
         const Id img = m_.t_image(f_, Dim2D, depth, false);
         const Id var = m_.global(m_.t_ptr(UniformConstant, m_.t_sampled_image(img)), UniformConstant);
-        m_.decorate(var, DescriptorSet, {0});
-        m_.decorate(var, Binding, {kBindingTexture + resource + (depth ? 64 : 0)});
+        m_.decorate(var, DescriptorSet, {info_.stage == Stage::Pixel ? 1u : 0u});
+        m_.decorate(var, Binding, {(depth ? abi::kBindingDepthTexture : abi::kBindingTexture) + resource});
         interface_.push_back(var);
         textures_[key] = var;
         return var;
@@ -142,6 +234,27 @@ private:
     void tex_clause(const Clause& c);
     void vtx_clause(const Clause& c);
     void export_(const Cf& cf);
+    // Latte's fixed-function alpha test, on the first colour's alpha.
+    void alpha_test(Id alpha) {
+        const Id flags = rec_word(rec_, abi::kFlags);
+        const Id on = m_.op(OpINotEqual, b_, {m_.op(OpBitwiseAnd, u_, {flags, cu(abi::kFlagAlphaTest)}), cu(0)});
+        const Id func = m_.op(OpBitwiseAnd, u_, {flags, cu(7)});
+        const Id ref = as_f(rec_word(rec_, abi::kAlphaRef));
+        // NEVER, LESS, EQUAL, LEQUAL, GREATER, NOTEQUAL, GEQUAL, ALWAYS
+        const Id tests[8] = {m_.c_bool(false), m_.op(OpFOrdLessThan, b_, {alpha, ref}), m_.op(OpFOrdEqual, b_, {alpha, ref}),
+                             m_.op(OpLogicalNot, b_, {m_.op(OpFOrdGreaterThan, b_, {alpha, ref})}),
+                             m_.op(OpFOrdGreaterThan, b_, {alpha, ref}), m_.op(OpFUnordNotEqual, b_, {alpha, ref}),
+                             m_.op(OpFOrdGreaterThanEqual, b_, {alpha, ref}), m_.c_bool(true)};
+        Id pass = tests[7];
+        for (uint32_t i = 0; i < 7; ++i) pass = m_.op(OpSelect, b_, {m_.op(OpIEqual, b_, {func, cu(i)}), tests[i], pass});
+        const Id kill = m_.op(OpLogicalAnd, b_, {on, m_.op(OpLogicalNot, b_, {pass})});
+        const Id then = m_.id(), merge = m_.id();
+        m_.op_void(OpSelectionMerge, {merge, 0});
+        m_.op_void(OpBranchConditional, {kill, then, merge});
+        m_.op_void(OpLabel, {then});
+        m_.op_void(OpTerminateInvocation, {});
+        m_.op_void(OpLabel, {merge});
+    }
     void call_fs();
 };
 
@@ -155,11 +268,11 @@ Id Translator::src(const AluSrc& s, const AluGroup& g, const std::array<Id, 4>& 
         if (k.mode == 0) throw fail("a kcache read with the bank unlocked");
         Id index = cu(k.addr * 16u + i);
         if (s.rel) index = m_.op(OpIAdd, u_, {index, as_u(load(i_, ar_))});
-        v = buffer_read(k.bank, index, s.chan);
+        v = bank_read(k.bank, index, s.chan);
     } else if (s.sel >= 256) {
         Id index = cu(s.sel - kSrcConstFile);
         if (s.rel) index = m_.op(OpIAdd, u_, {index, as_u(load(i_, ar_))});
-        v = buffer_read(kBindingConstFile, index, s.chan);
+        v = const_read(index, s.chan);
     } else {
         switch (s.sel) {
         case kSrc0: v = cu(0); break;
@@ -204,7 +317,7 @@ Id Translator::alu_result(const Alu& a, const std::vector<Id>& s, const AluGroup
     };
     if (a.op3) {
         if (name == "MULADD" || name == "MULADD_M2" || name == "MULADD_M4" || name == "MULADD_D2") {
-            Id r = m_.op(OpFAdd, f_, {legacy_mul(m_, f_, F(0), F(1)), F(2)});
+            Id r = m_.op(OpFAdd, f_, {lmul(F(0), F(1)), F(2)});
             if (name == "MULADD_M2") r = m_.op(OpFMul, f_, {r, cf(2)});
             if (name == "MULADD_M4") r = m_.op(OpFMul, f_, {r, cf(4)});
             if (name == "MULADD_D2") r = m_.op(OpFMul, f_, {r, cf(0.5f)});
@@ -222,7 +335,7 @@ Id Translator::alu_result(const Alu& a, const std::vector<Id>& s, const AluGroup
         throw fail(std::format("ALU {}", name));
     }
     if (name == "ADD") return fres(m_.op(OpFAdd, f_, {F(0), F(1)}));
-    if (name == "MUL") return fres(legacy_mul(m_, f_, F(0), F(1)));
+    if (name == "MUL") return m_.op(OpFunctionCall, u_, {lmul_u_, s[0], s[1]});
     if (name == "MUL_IEEE") return fres(m_.op(OpFMul, f_, {F(0), F(1)}));
     if (name == "MAX" || name == "MAX_DX10") return fres(glsl(GlslNMax, {F(0), F(1)}));
     if (name == "MIN" || name == "MIN_DX10") return fres(glsl(GlslNMin, {F(0), F(1)}));
@@ -311,7 +424,7 @@ Id Translator::alu_result(const Alu& a, const std::vector<Id>& s, const AluGroup
         for (size_t k = 0; k < g.insts.size(); ++k) {
             if (std::string_view(alu_name(g.insts[k])) != name || g.insts[k].unit > 3) continue;
             const Id x = as_f(all[k][0]), y = as_f(all[k][1]);
-            const Id prod = name == "DOT4" ? legacy_mul(m_, f_, x, y) : m_.op(OpFMul, f_, {x, y});
+            const Id prod = name == "DOT4" ? lmul(x, y) : m_.op(OpFMul, f_, {x, y});
             sum = sum ? m_.op(OpFAdd, f_, {sum, prod}) : prod;
         }
         (void)index;
@@ -419,8 +532,9 @@ void Translator::tex_clause(const Clause& c) {
             // (128 up are the uniform blocks); the index is the source's x.
             if (t.resource < 128 || t.resource > 143) throw fail(std::format("VTX_FETCH from buffer {}", t.resource));
             const Id index = read_reg(t.src_gpr, t.src_sel[0] & 3, t.src_rel);
-            const Id ptr = m_.op(OpAccessChain, m_.t_ptr(StorageBuffer, uv4_), {buffer(t.resource - 128u), cu(0), index});
-            result = load(uv4_, ptr);
+            const uint32_t bank = t.resource - 128u;
+            result = m_.op(OpCompositeConstruct, uv4_,
+                           {bank_read(bank, index, 0), bank_read(bank, index, 1), bank_read(bank, index, 2), bank_read(bank, index, 3)});
             bits = true;
         } else if (name == "SET_CUBEMAP_INDEX") {
             continue;  // the array slice of a cube array: not with 2D textures yet
@@ -486,7 +600,11 @@ void Translator::export_(const Cf& x) {
         if (info_.stage == Stage::Vertex) {
             if (x.type == 1 && base == 60) {
                 if (!position_) position_ = builtin(Output, fv4_, Position);
-                m_.op_void(OpStore, {position_, v});
+                // Clip-space z from -w..w to Vulkan's 0..w, unless the game set half-z.
+                const Id half = m_.op(OpINotEqual, b_, {m_.op(OpBitwiseAnd, u_, {rec_word(rec_, abi::kFlags), cu(abi::kFlagHalfZ)}), cu(0)});
+                const Id z = m_.op(OpFMul, f_, {m_.op(OpFAdd, f_, {comps[2], comps[3]}), cf(0.5f)});
+                const Id pos = m_.op(OpCompositeConstruct, fv4_, {comps[0], comps[1], m_.op(OpSelect, f_, {half, comps[2], z}), comps[3]});
+                m_.op_void(OpStore, {position_, pos});
             } else if (x.type == 1) {
                 continue;  // point size, edge flags, clip distances: not yet
             } else if (x.type == 2) {
@@ -501,6 +619,7 @@ void Translator::export_(const Cf& x) {
                 if (!frag_depth_) frag_depth_ = builtin(Output, f_, FragDepth);
                 m_.op_void(OpStore, {frag_depth_, comps[0]});
             } else if (base < 8) {
+                if (base == 0) alpha_test(comps[3]);
                 m_.op_void(OpStore, {io(outputs_, Output, base), v});
             } else {
                 throw fail(std::format("a pixel export to {}", base));
@@ -510,23 +629,186 @@ void Translator::export_(const Cf& x) {
 }
 
 void Translator::call_fs() {
-    // The fetch shader fills R1 up with the vertex's attributes, by semantic.
+    // The fetch shader fills R1 up with the vertex's attributes, by
+    // semantic: here each is decoded from the game's data, as the record's
+    // attribute for that register describes it (the renderer matches the
+    // fetch shader's streams to the semantics).
     for (size_t i = 0; i < info_.vertex_semantics.size(); ++i) {
-        const uint8_t sem = info_.vertex_semantics[i];
-        if (sem == 0xFF) continue;
-        const Id v = m_.op(OpBitcast, uv4_, {load(fv4_, io(inputs_, Input, sem & 31u))});
+        if (info_.vertex_semantics[i] == 0xFF) continue;
+        const Id v = m_.op(OpFunctionCall, uv4_, {fetch_fn_, cu(abi::kAttribs + abi::kAttribWords * static_cast<uint32_t>(i))});
         for (uint32_t c = 0; c < 4; ++c) write_reg(static_cast<uint32_t>(i + 1), c, false, m_.op(OpCompositeExtract, u_, {v, c}));
     }
 }
 
+// uvec4 fetch(uint entry): one vertex attribute, from the game's data in
+// its own format and byte order (shader_abi.hpp's attribute), as Latte's
+// vertex fetch gives it: converted by the format's flags, filled to four
+// components (0, 0, 0, 1) and put through the destination select.
+void Translator::make_fetch() {
+    // By GX2AttribType (0-19; 20: not one): components, the default swap
+    // unit (0 none, 1 16-bit, 2 32-bit), the kind (0 integer, 1 float32,
+    // 2 float16, 3 an unsigned small float), and each component's width
+    // and bit offset in the (swapped) bytes.
+    static constexpr uint32_t kTypes = 21;
+    static constexpr uint32_t count[kTypes] = {1, 2, 1, 1, 2, 1, 1, 2, 2, 3, 4, 4, 2, 2, 4, 4, 3, 3, 4, 4, 0};
+    static constexpr uint32_t unit[kTypes] = {0, 0, 1, 1, 0, 2, 2, 1, 1, 2, 0, 2, 2, 2, 1, 1, 2, 2, 2, 2, 0};
+    static constexpr uint32_t kind[kTypes] = {0, 0, 0, 2, 0, 0, 1, 0, 2, 3, 0, 0, 0, 1, 0, 2, 0, 1, 0, 1, 0};
+    static constexpr uint32_t width[kTypes][4] = {
+        {8}, {4, 4}, {16}, {16}, {8, 8}, {32}, {32}, {16, 16}, {16, 16}, {11, 11, 10}, {8, 8, 8, 8}, {10, 10, 10, 2},
+        {32, 32}, {32, 32}, {16, 16, 16, 16}, {16, 16, 16, 16}, {32, 32, 32}, {32, 32, 32}, {32, 32, 32, 32}, {32, 32, 32, 32}, {}};
+    std::vector<uint32_t> widths, offsets;
+    for (uint32_t t = 0; t < kTypes; ++t) {
+        uint32_t at = 0;
+        for (uint32_t c = 0; c < 4; ++c) {
+            widths.push_back(width[t][c]);
+            offsets.push_back(at);
+            at += width[t][c];
+        }
+    }
+    const Id t_count = m_.c_array(u_, std::vector<uint32_t>(std::begin(count), std::end(count)));
+    const Id t_unit = m_.c_array(u_, std::vector<uint32_t>(std::begin(unit), std::end(unit)));
+    const Id t_kind = m_.c_array(u_, std::vector<uint32_t>(std::begin(kind), std::end(kind)));
+    const Id t_width = m_.c_array(u_, widths);
+    const Id t_offset = m_.c_array(u_, offsets);
+    auto private_table = [&](Id constant, uint32_t n) {
+        return m_.global(m_.t_ptr(Private, m_.t_array(u_, n)), Private, constant);
+    };
+    const Id v_count = private_table(t_count, kTypes), v_unit = private_table(t_unit, kTypes), v_kind = private_table(t_kind, kTypes);
+    const Id v_width = private_table(t_width, kTypes * 4), v_offset = private_table(t_offset, kTypes * 4);
+    for (const Id v : {v_count, v_unit, v_kind, v_width, v_offset}) interface_.push_back(v);
+    auto at = [&](Id table_var, Id index) { return load(u_, m_.op(OpAccessChain, m_.t_ptr(Private, u_), {table_var, index})); };
+
+    fetch_fn_ = m_.id();
+    const std::vector<Id> params = m_.begin_function(fetch_fn_, uv4_, m_.t_func(uv4_, {u_}), {u_});
+    const Id e = params[0];
+    const Id rec = record();
+    auto word = [&](uint32_t k) { return rec_word_at(rec, m_.op(OpIAdd, u_, {e, cu(k)})); };
+    const Id base = m_.op(OpCompositeConstruct, uv2_, {word(0), word(1)});
+    const Id size = word(2), stride = word(3), offset = word(4), fmt = word(5), mask = word(6), endian = word(7), divisor = word(8);
+    const Id vi = as_u(load(i_, vertex_index_)), ii = as_u(load(i_, instance_index_));
+    const Id by_vertex = m_.op(OpIEqual, b_, {divisor, cu(0)});
+    const Id index = m_.op(OpSelect, u_, {by_vertex, vi, m_.op(OpUDiv, u_, {ii, m_.ext(u_, GlslUMax, {divisor, cu(1)})})});
+    Id byte = m_.op(OpIAdd, u_, {offset, m_.op(OpIMul, u_, {index, stride})});
+    byte = m_.ext(u_, GlslUMin, {byte, size});
+    const Id aligned = addr_add(base, m_.op(OpBitwiseAnd, u_, {byte, cu(~3u)}));
+    const Id sh = m_.op(OpIMul, u_, {m_.op(OpBitwiseAnd, u_, {byte, cu(3)}), cu(8)});
+    Id w[5];
+    for (uint32_t k = 0; k < 5; ++k) w[k] = load_at(addr_add(aligned, cu(4 * k)));
+    const Id unaligned = m_.op(OpINotEqual, b_, {sh, cu(0)});
+    const Id back = m_.op(OpISub, u_, {cu(32), sh});
+    const Id type = m_.ext(u_, GlslUMin, {m_.op(OpBitwiseAnd, u_, {fmt, cu(63)}), cu(kTypes - 1)});
+    const Id swap = m_.op(OpSelect, u_, {m_.op(OpIEqual, b_, {endian, cu(3)}), at(v_unit, type), endian});
+    Id x[4];
+    for (uint32_t k = 0; k < 4; ++k) {
+        // The 16 bytes from the attribute's first, in memory order.
+        const Id joined = m_.op(OpBitwiseOr, u_, {m_.op(OpShiftRightLogical, u_, {w[k], sh}), m_.op(OpShiftLeftLogical, u_, {w[k + 1], back})});
+        Id v = m_.op(OpSelect, u_, {unaligned, joined, w[k]});
+        // Swapped by 16-bit or 32-bit units.
+        const Id s16 = m_.op(OpBitwiseOr, u_, {m_.op(OpBitwiseAnd, u_, {m_.op(OpShiftRightLogical, u_, {v, cu(8)}), cu(0x00FF00FF)}),
+                                               m_.op(OpBitwiseAnd, u_, {m_.op(OpShiftLeftLogical, u_, {v, cu(8)}), cu(0xFF00FF00)})});
+        const Id s32 = m_.op(OpBitwiseOr, u_, {m_.op(OpShiftRightLogical, u_, {s16, cu(16)}), m_.op(OpShiftLeftLogical, u_, {s16, cu(16)})});
+        v = m_.op(OpSelect, u_, {m_.op(OpIEqual, b_, {swap, cu(1)}), s16, m_.op(OpSelect, u_, {m_.op(OpIEqual, b_, {swap, cu(2)}), s32, v})});
+        x[k] = v;
+    }
+    const Id n = at(v_count, type), k_ = at(v_kind, type);
+    const Id integer = m_.op(OpINotEqual, b_, {m_.op(OpBitwiseAnd, u_, {fmt, cu(0x100)}), cu(0)});
+    const Id is_signed = m_.op(OpINotEqual, b_, {m_.op(OpBitwiseAnd, u_, {fmt, cu(0x200)}), cu(0)});
+    const Id scaled = m_.op(OpINotEqual, b_, {m_.op(OpBitwiseAnd, u_, {fmt, cu(0x800)}), cu(0)});
+    const Id one = m_.op(OpSelect, u_, {integer, cu(1), cu(0x3F800000)});
+    Id comp[4];
+    for (uint32_t c = 0; c < 4; ++c) {
+        const Id slot = m_.op(OpIAdd, u_, {m_.op(OpIMul, u_, {type, cu(4)}), cu(c)});
+        const Id wd = at(v_width, slot), off = at(v_offset, slot);
+        const Id wi = m_.op(OpShiftRightLogical, u_, {off, cu(5)});
+        Id src = x[3];
+        for (uint32_t k = 3; k-- > 0;) src = m_.op(OpSelect, u_, {m_.op(OpIEqual, b_, {wi, cu(k)}), x[k], src});
+        const Id bit = m_.op(OpBitwiseAnd, u_, {off, cu(31)});
+        const Id raw = m_.op(OpBitFieldUExtract, u_, {src, bit, wd});
+        const Id sraw = as_u(m_.op(OpBitFieldSExtract, i_, {as_i(src), bit, wd}));
+        // float16
+        const Id half = as_u(m_.op(OpCompositeExtract, f_, {m_.ext(fv2_, GlslUnpackHalf2x16, {raw}), 0}));
+        // an unsigned 11- or 10-bit float (5-bit exponent)
+        const Id mbits = m_.op(OpISub, u_, {wd, cu(5)});
+        const Id ex = m_.op(OpShiftRightLogical, u_, {raw, mbits});
+        const Id man = m_.op(OpBitFieldUExtract, u_, {raw, cu(0), mbits});
+        const Id normal = m_.op(OpBitwiseOr, u_, {m_.op(OpShiftLeftLogical, u_, {m_.op(OpIAdd, u_, {ex, cu(112)}), cu(23)}),
+                                                  m_.op(OpShiftLeftLogical, u_, {man, m_.op(OpISub, u_, {cu(23), mbits})})});
+        const Id inf = m_.op(OpBitwiseOr, u_, {cu(0x7F800000), m_.op(OpShiftLeftLogical, u_, {man, m_.op(OpISub, u_, {cu(23), mbits})})});
+        const Id denorm_scale = m_.op(OpSelect, f_, {m_.op(OpIEqual, b_, {wd, cu(11)}), cf(1.0f / 1048576.0f), cf(1.0f / 524288.0f)});
+        const Id denorm = as_u(m_.op(OpFMul, f_, {m_.op(OpConvertUToF, f_, {man}), denorm_scale}));
+        const Id small = m_.op(OpSelect, u_, {m_.op(OpIEqual, b_, {ex, cu(0)}), denorm,
+                                              m_.op(OpSelect, u_, {m_.op(OpIEqual, b_, {ex, cu(31)}), inf, normal})});
+        // integers: as they are, scaled to float, or normalised
+        const Id maxu = m_.op(OpShiftRightLogical, u_, {cu(0xFFFFFFFFu), m_.op(OpISub, u_, {cu(32), m_.ext(u_, GlslUMax, {wd, cu(1)})})});
+        const Id as_int = m_.op(OpSelect, u_, {is_signed, sraw, raw});
+        const Id as_scaled = m_.op(OpSelect, u_, {is_signed, as_u(m_.op(OpConvertSToF, f_, {as_i(sraw)})), as_u(m_.op(OpConvertUToF, f_, {raw}))});
+        const Id unorm = as_u(m_.op(OpFDiv, f_, {m_.op(OpConvertUToF, f_, {raw}), m_.op(OpConvertUToF, f_, {maxu})}));
+        const Id snorm = as_u(m_.ext(f_, GlslFMax, {m_.op(OpFDiv, f_, {m_.op(OpConvertSToF, f_, {as_i(sraw)}),
+                                                                       m_.op(OpConvertUToF, f_, {m_.op(OpShiftRightLogical, u_, {maxu, cu(1)})})}),
+                                                    cf(-1.0f)}));
+        const Id integral = m_.op(OpSelect, u_, {integer, as_int, m_.op(OpSelect, u_, {scaled, as_scaled, m_.op(OpSelect, u_, {is_signed, snorm, unorm})})});
+        Id v = m_.op(OpSelect, u_, {m_.op(OpIEqual, b_, {k_, cu(1)}), raw,
+                                    m_.op(OpSelect, u_, {m_.op(OpIEqual, b_, {k_, cu(2)}), half,
+                                                         m_.op(OpSelect, u_, {m_.op(OpIEqual, b_, {k_, cu(3)}), small, integral})})});
+        const Id missing = c == 3 ? one : cu(0);
+        comp[c] = m_.op(OpSelect, u_, {m_.op(OpULessThan, b_, {cu(c), n}), v, missing});
+    }
+    Id out[4];
+    for (uint32_t d = 0; d < 4; ++d) {
+        const Id sel = m_.op(OpBitFieldUExtract, u_, {mask, cu(24 - 8 * d), cu(8)});
+        Id v = m_.op(OpSelect, u_, {m_.op(OpIEqual, b_, {sel, cu(5)}), one, cu(0)});
+        for (uint32_t k = 4; k-- > 0;) v = m_.op(OpSelect, u_, {m_.op(OpIEqual, b_, {sel, cu(k)}), comp[k], v});
+        out[d] = v;
+    }
+    m_.op_void(OpReturnValue, {m_.op(OpCompositeConstruct, uv4_, {out[0], out[1], out[2], out[3]})});
+    m_.end_function();
+}
+
+void Translator::scan() {
+    for (const Cf& cf : p_.cf)
+        if (cf.format == CfFormat::Export && cf.rw_rel) indexed_regs_ = true;
+    for (const Clause& c : p_.clauses) {
+        const Cf& cf = p_.cf[c.cf];
+        for (const AluGroup& g : c.alu)
+            for (const Alu& a : g.insts) {
+                if (a.dst_rel) indexed_regs_ = true;
+                const uint32_t n = a.op3 ? 3 : 2;
+                for (uint32_t i = 0; i < n; ++i) {
+                    const AluSrc& src = a.src[i];
+                    if (src.sel < 128 && src.rel) indexed_regs_ = true;
+                    if (src.sel >= 256) uses_const_file_ = true;
+                    if (src.sel >= 128 && src.sel < 192) {
+                        const KCache& k = cf.kcache[src.sel < 160 ? 0 : 1];
+                        if (k.mode != 0) banks_used_ |= 1u << (k.bank & 15);
+                    }
+                }
+            }
+        for (const Tex& t : c.tex) {
+            if (t.src_rel || t.dst_rel) indexed_regs_ = true;
+            if (t.resource >= 128 && t.resource < 144) banks_used_ |= 1u << (t.resource - 128);
+        }
+    }
+}
+
 std::vector<uint32_t> Translator::run() {
+    scan();
     u_ = m_.t_uint(), i_ = m_.t_int(), f_ = m_.t_float(), b_ = m_.t_bool();
     uv4_ = m_.t_vec(u_, 4), fv4_ = m_.t_vec(f_, 4), fv2_ = m_.t_vec(f_, 2), fv3_ = m_.t_vec(f_, 3);
-    iv2_ = m_.t_vec(i_, 2), iv3_ = m_.t_vec(i_, 3);
+    iv2_ = m_.t_vec(i_, 2), iv3_ = m_.t_vec(i_, 3), uv2_ = m_.t_vec(u_, 2);
     m_.capability(50);  // ImageQuery (GET_TEXTURE_RESINFO)
+    m_.physical_addresses();
+    pointer_types();
+    make_helpers();
+    if (info_.stage == Stage::Vertex) {
+        vertex_index_ = builtin(Input, i_, VertexIndex);
+        instance_index_ = builtin(Input, i_, InstanceIndex);
+        make_fetch();
+    }
     const Id fn = m_.id(), void_ = m_.t_void();
     m_.begin_function(fn, void_, m_.t_func(void_));
-    regs_ = m_.local(m_.t_ptr(Function, m_.t_array(uv4_, 128)));
+    rec_ = record();
+    constant_pointers();
+    if (indexed_regs_) regs_ = m_.local(m_.t_ptr(Function, m_.t_array(uv4_, 128)));
     ar_ = m_.local(m_.t_ptr(Function, i_));
     pred_ = m_.local(m_.t_ptr(Function, b_));
     active_ = m_.local(m_.t_ptr(Function, b_));
@@ -538,7 +820,7 @@ std::vector<uint32_t> Translator::run() {
     m_.op_void(OpStore, {sp_, cu(0)});
     if (info_.stage == Stage::Vertex) {
         // R0: the vertex's index in x, the instance's in w.
-        const Id vi = builtin(Input, i_, VertexIndex), ii = builtin(Input, i_, InstanceIndex);
+        const Id vi = vertex_index_, ii = instance_index_;
         write_reg(0, 0, false, as_u(load(i_, vi)));
         write_reg(0, 1, false, cu(0));
         write_reg(0, 2, false, cu(0));
