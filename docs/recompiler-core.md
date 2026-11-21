@@ -1,6 +1,6 @@
 # Recompiler core
 
-The decoder, the function discovery and control-flow pass, the lifter and their checks. All of it came from PunchOutWii-QilinRecomp (v0.20.0), whose `docs/recompiler-core.md` describes the design at length; this page records what is the same, what the Wii U changes, and what has been checked here. **None of it has met the game's own code yet.**
+The decoder, the function discovery and control-flow pass, the lifter and their checks. All of it came from PunchOutWii--QilinRecomp (v0.20.0), whose `docs/recompiler-core.md` describes the design at length; this page records what is the same, what the Wii U changes, and what has been checked here. **None of it has met the game's own code yet.**
 
 ## What carries over unchanged
 

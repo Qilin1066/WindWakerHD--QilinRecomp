@@ -7,6 +7,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Added
 - `Extract content.bat` (and `-Content` for `tools/analyse-game.ps1`): the analysis, plus the game's `content/` folder written out and listed with its files' sizes (`analysis-out/content-list.txt`), so a session can ask for the files it needs.
 
+### Changed
+- **The repository is now Qilin1066/WindWakerHD--QilinRecomp** (renamed by the owner, as were the sister projects: PunchOutWii--QilinRecomp, GBTGhoulies--QilinRecomp, ApbArcade--QilinRecomp, and Beat the Beat's, now RhythmHeavenFever--QilinRecomp; GitHub redirects the old names). Links and docs follow; the settings folder is unchanged.
+
+### Fixed
+- **Every controller works the F1 menu**, not only the first one SDL lists (which can be a virtual pad or a wheel's base): Dear ImGui's SDL3 backend is set to read them all, as in the other QilinRecomp projects.
+
 ## [0.11.0] - 2026-11-21
 
 The game runs its start-up, up to its first graphics call (`GX2Init`).

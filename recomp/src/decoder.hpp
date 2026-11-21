@@ -4,7 +4,7 @@
 // instruction set Broadway (the Wii's 750CL) implements, with Nintendo's
 // paired-single extension (Gekko's `ps_*`, `psq_*` and `dcbz_l`). Every
 // instruction is one big-endian word. The decoder is the one the Wii recomps
-// use (PunchOutWii-QilinRecomp, BeatTheBeat-QilinRecomp), so the names in
+// use (PunchOutWii--QilinRecomp, RhythmHeavenFever--QilinRecomp), so the names in
 // it say Broadway; whether Espresso differs anywhere a game can see is an
 // open question for the analysis (docs/roadmap-and-design-targets.md).
 //

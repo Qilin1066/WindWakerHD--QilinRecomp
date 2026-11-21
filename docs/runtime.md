@@ -20,7 +20,7 @@ Built by `cmake -DQILIN_GAME=<your copy>`: `qilin lift` writes the game's code a
 
 ### The window
 
-With the window (the game's build: `QILIN_WINDOW`), the host's main thread keeps the window, the settings menu and the picture, and the program runs on a thread of its own as the guest's main thread. Without (the test programs), the program runs on the main thread and there is no window. The window is the host layer from PunchOutWii-QilinRecomp (`host/`: SDL3, Vulkan through volk), given this game's names and data folder, and the left stick reported on its own. Until GX2 is in, the picture is black.
+With the window (the game's build: `QILIN_WINDOW`), the host's main thread keeps the window, the settings menu and the picture, and the program runs on a thread of its own as the guest's main thread. Without (the test programs), the program runs on the main thread and there is no window. The window is the host layer from PunchOutWii--QilinRecomp (`host/`: SDL3, Vulkan through volk), given this game's names and data folder, and the left stick reported on its own. Until GX2 is in, the picture is black.
 
 The settings menu is the other recomps' (`menu.*`, `settings.*`; `docs/roadmap-and-design-targets.md` lists its pages). Opening it pauses the game: every guest thread stops at its next switch point (`kernel::request_pause`), and the menu opens once no guest code runs, or after a second if a thread doesn't reach one (logged). Closing it saves `windwakerhd.ini` and lets the threads go on.
 

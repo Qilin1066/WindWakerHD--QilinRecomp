@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Static recompilation of **The Legend of Zelda: The Wind Waker HD** (Wii U, Europe/Australia) to native code, played with the **Wii U GamePad only**. Same requirements and scope as the sister projects (Qilin1066/GBTGhoulies-QilinRecomp, ApbArcade-QilinRecomp, BeatTheBeat-QilinRecomp, PunchOutWii-QilinRecomp), down to the same settings menu. This repository is Qilin1066/WindWakerHD--QilinRecomp (renamed from WindWakerHD-QilinRecomp on 2026-11-21, with a double hyphen). The claude.ai Project "WindWakerHD Recomp" holds a short status note (`claude/status.md`); this file and `docs/` are the full record.
+Static recompilation of **The Legend of Zelda: The Wind Waker HD** (Wii U, Europe/Australia) to native code, played with the **Wii U GamePad only**. Same requirements and scope as the sister projects (Qilin1066/GBTGhoulies--QilinRecomp, ApbArcade--QilinRecomp, RhythmHeavenFever--QilinRecomp, PunchOutWii--QilinRecomp), down to the same settings menu. This repository is Qilin1066/WindWakerHD--QilinRecomp (renamed from WindWakerHD--QilinRecomp on 2026-11-21, with a double hyphen). The claude.ai Project "WindWakerHD Recomp" holds a short status note (`claude/status.md`); this file and `docs/` are the full record.
 
 ## Requirements (non-negotiable)
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile host/shaders/ (the window's picture) to SPIR-V and write
 host/src/shaders.inc. (The game's own shaders will be translated from its
-files at build time, not kept here.) The same script as PunchOutWii-QilinRecomp's.
+files at build time, not kept here.) The same script as PunchOutWii--QilinRecomp's.
 
 The generated file is committed, so building the game needs no shader
 compiler; run this (it needs glslangValidator) after changing a shader.
