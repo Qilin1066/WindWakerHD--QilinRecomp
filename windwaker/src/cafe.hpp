@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include "qilin/rt/system.hpp"
 
@@ -24,6 +25,13 @@ void provide_vpad();
 void provide_fs();
 void provide_dynload();
 void provide_procui();
+void provide_crt();
+void provide_offline();
+
+// The console's own language, as the settings choose it (english, french,
+// german, spanish, italian): what UCReadSysConfig gives.
+const std::string& console_language();
+void set_console_language(const std::string& language);
 
 // The clocks, in timer ticks: since start-up, and since 2000-01-01 (OSGetTime's).
 uint64_t system_ticks();

@@ -380,6 +380,8 @@ std::expected<Rpx, std::string> Rpx::parse(std::span<const uint8_t> file) {
         imp.signature = read_be32(sec.data.data() + 4);
         if (!c_string(sec.data, 8, imp.library) || imp.library.empty())
             return bad(sec.name + " does not name its library");
+        // "nn_olv.rpl" and "nn_olv" are one library: the name without it.
+        if (imp.library.size() > 4 && imp.library.ends_with(".rpl")) imp.library.resize(imp.library.size() - 4);
         imp.data = sec.name.starts_with(".dimport");
         if (auto it = by_section.find(sec.index); it != by_section.end()) imp.names = std::move(it->second);
         std::ranges::sort(imp.names);

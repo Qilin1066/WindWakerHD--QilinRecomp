@@ -69,6 +69,14 @@ The allocators a program sets (`OSDynLoad_SetAllocator`, `SetTLSAllocator`) are 
 
 `procui.cpp` provides ProcUI. A program is always in the foreground (nothing here takes it away, as the HOME Menu does on the console) until the player closes the window: the next `ProcUIProcessMessages` then runs the program's exit callbacks (higher priorities first) and returns `PROCUI_STATUS_EXITING`, and the window waits up to five seconds for the program to finish (half a second if it never asks ProcUI). Whether the console releases the foreground (the save callback, the release callbacks) before the exit is not checked yet. `QILIN_EXIT_AFTER_MS=n` closes it after n ms without a window, for tests and scripts.
 
+### The C library's support, and coreinit's small calls
+
+`crt.cpp` gives a program built with Green Hills what its C library asks of coreinit: the variables (`_iob`, the `FILE` table, with room of its own: 20 `FILE`s of 16 bytes, the size taken from the game's own references and the count the runtime's; `environ`, empty; `__gh_FOPEN_MAX`; the cleanup and C++ exception hooks, null until the program sets them), its locks (`__ghsLock`, `__ghs_mtx_*`, and one recursive lock for every `FILE`), `__gh_set_errno`, and `exit`. And the small calls: the system information (bus and core clocks), the calendar from ticks, rendezvous and thread queues, the user settings (`UCReadSysConfig`: the language from the settings file, the European country; any other name stops the program, naming it), the debugger's absence, the HOME Menu and screen dimming (neither exists here), and `OSGetSharedData`, which answers that the system's fonts aren't there (they're the console's, not the game's; logged).
+
+### What isn't here: the network, accounts, Miiverse, Wii Remotes
+
+`offline.cpp` answers as a console with no network, no Nintendo Network ID, no Wii Remote and nothing in the GamePad's headphone socket would: the connection fails (`nn::ac::Connect`), SpotPass tasks can't register, Miiverse doesn't start (so the Tingle Bottles can't be sent or found), `WPADProbe` finds no remote on any channel, and the system's own applications don't open. Each failure is an `nn::Result` the game already handles, and the ones a player would notice are logged.
+
 ### Memory
 
 | Range | What |

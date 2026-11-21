@@ -93,6 +93,12 @@ const rt::NativeEntry kCoreinit[] = {
 
 void set_report_sink(ReportSink sink) { g_sink = sink; }
 
+namespace {
+std::string g_language = "english";
+}
+const std::string& console_language() { return g_language; }
+void set_console_language(const std::string& language) { g_language = language; }
+
 void provide_cafe() {
     rt::provide(kCoreinit);
     kernel::provide_threads();
@@ -103,6 +109,8 @@ void provide_cafe() {
     provide_fs();
     provide_dynload();
     provide_procui();
+    provide_crt();
+    provide_offline();
 }
 
 }  // namespace windwaker

@@ -1,4 +1,4 @@
-# WindWakerHD-QilinRecomp
+# WindWakerHD--QilinRecomp
 
 A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, Wii U, 2013) into portable C++23 with a Vulkan 1.3 renderer, aimed at 64-bit Windows, Linux and macOS, on x86-64 or ARM64, played as on the console **with the Wii U GamePad alone**. Efficiency is the first priority, then accuracy, and anything unknown stops loudly instead of being papered over. The requirements and scope are the same as the other Qilin recomps' ([GBTGhoulies](https://github.com/Qilin1066/GBTGhoulies-QilinRecomp), [ApbArcade](https://github.com/Qilin1066/ApbArcade-QilinRecomp), [BeatTheBeat](https://github.com/Qilin1066/BeatTheBeat-QilinRecomp), [PunchOutWii](https://github.com/Qilin1066/PunchOutWii-QilinRecomp)), down to the same settings menu; [`docs/roadmap-and-design-targets.md`](docs/roadmap-and-design-targets.md) says how each applies to the Wii U.
 

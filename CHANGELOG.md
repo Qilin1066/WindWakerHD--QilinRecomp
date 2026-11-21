@@ -2,6 +2,19 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.11.0] - 2026-11-21
+
+The game runs its start-up, up to its first graphics call (`GX2Init`).
+
+### Added
+- What coreinit gives a Green Hills program (`windwaker/src/crt.cpp`): the C library's variables (`_iob` with room of its own, `environ`, `__gh_FOPEN_MAX`, the cleanup and exception hooks), its locks, `errno`, `exit`; and coreinit's small calls: the system information, the calendar, rendezvous, thread queues, the user settings (the language from the settings file), the debugger, the HOME Menu and dimming (neither exists here), the system fonts (not available: logged).
+- The libraries for what this port doesn't have (`windwaker/src/offline.cpp`), answering as a console with no network, no Nintendo Network ID, no Wii Remote would: `nn_ac`, `nsysnet`, `nlibcurl`, `nn_act`, `nn_boss` (SpotPass), `nn_olv` (Miiverse: the Tingle Bottles), `padscore`, `sysapp`, `vpadbase`.
+- On the game: its start-up runs (the C library, the heaps, the file system, the saves, about 5,000 calls into the runtime) and stops at `GX2Init`, the first of the 108 graphics functions.
+
+### Changed
+- An import library's name loses a trailing `.rpl` (the game names Miiverse's `nn_olv.rpl`).
+- The repository is `Qilin1066/WindWakerHD--QilinRecomp` (renamed by the owner).
+
 ## [0.10.0] - 2026-11-21
 
 The game's own executable: read, analysed, and lifted whole.
