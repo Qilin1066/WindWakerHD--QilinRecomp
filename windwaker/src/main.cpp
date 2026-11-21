@@ -254,6 +254,7 @@ int main(int argc, char** argv) {
         rt::fatal(nullptr, "the program imports %u variables the runtime has no value for (above)", n);
 #if QILIN_WINDOW
     windwaker::Settings settings = windwaker::load_settings(folder);
+    windwaker::set_console_language(settings.language);
     const uint32_t result = run_windowed(loaded, folder, settings);
 #else
     // QILIN_EXIT_AFTER_MS=n: as if the player closed the game after n ms (for
