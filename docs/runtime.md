@@ -86,6 +86,8 @@ The system's two dialogs, which the game loads by name: the error viewer (`erreu
 
 Not yet, each logged once when the game first asks: the aux buses and their callbacks (the game's reverb and echo), the voices' filters (low-pass, biquad), the GamePad's own mix and virtual surround, and the Wii Remote's speaker (there is none). With no sound device the window's build stops at start, as the other recomps do (`SDL_AUDIODRIVER=dummy` runs it silent).
 
+`QILIN_TIME_SCALE=<s>` runs the guest's clock at s times real time, for seeing how the game behaves when its frames take longer or shorter (a debugging aid).
+
 ### Memory
 
 | Range | What |

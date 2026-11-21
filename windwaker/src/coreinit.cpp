@@ -2,6 +2,7 @@
 // (OSReport and its relatives, the ways a program reports that it is giving
 // up) and the clocks.
 #include <chrono>
+#include <cstdlib>
 #include <string>
 
 #include "cafe.hpp"
@@ -53,7 +54,15 @@ const std::chrono::steady_clock::time_point g_boot = std::chrono::steady_clock::
 
 // Timer ticks since the program started.
 uint64_t system_ticks() {
-    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_boot).count();
+    // QILIN_TIME_SCALE=<s> runs the guest's clock at s times real time (a
+    // debugging aid: how the game behaves when frames take longer or
+    // shorter than they do).
+    static const double scale = [] {
+        const char* e = std::getenv("QILIN_TIME_SCALE");
+        return e ? std::atof(e) : 1.0;
+    }();
+    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_boot).count();
+    if (scale != 1.0) ns = static_cast<decltype(ns)>(static_cast<double>(ns) * scale);
     const uint64_t n = static_cast<uint64_t>(ns);
     // ticks = ns * kTimerHz / 1e9, without overflowing 64 bits.
     return n / 1'000'000'000 * kTimerHz + n % 1'000'000'000 * kTimerHz / 1'000'000'000;
