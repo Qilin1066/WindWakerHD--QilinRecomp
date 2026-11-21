@@ -105,6 +105,22 @@ Id Module::c_composite(Id type, std::initializer_list<Id> parts) {
     return r;
 }
 
+Id Module::c_array(Id element, const std::vector<uint32_t>& values) {
+    const Id type = t_array(element, static_cast<uint32_t>(values.size()));
+    std::vector<Id> parts;
+    for (const uint32_t v : values) parts.push_back(c_uint(v));
+    std::vector<uint32_t> key{OpConstantComposite, type};
+    key.insert(key.end(), parts.begin(), parts.end());
+    if (auto it = cache_.find(key); it != cache_.end()) return it->second;
+    const Id r = id();
+    types_.push_back((static_cast<uint32_t>(parts.size() + 3) << 16) | OpConstantComposite);
+    types_.push_back(type);
+    types_.push_back(r);
+    types_.insert(types_.end(), parts.begin(), parts.end());
+    cache_.emplace(std::move(key), r);
+    return r;
+}
+
 void Module::name(Id target, std::string_view n) {
     const size_t at = debug_.size();
     debug_.push_back(OpName);
@@ -129,6 +145,16 @@ Id Module::global(Id ptr_type, StorageClass sc) {
     const Id r = id();
     emit(globals_, OpVariable, {ptr_type, r, sc});
     return r;
+}
+Id Module::global(Id ptr_type, StorageClass sc, Id initialiser) {
+    const Id r = id();
+    emit(globals_, OpVariable, {ptr_type, r, sc, initialiser});
+    return r;
+}
+void Module::physical_addresses() {
+    if (physical_) return;
+    physical_ = true;
+    capability(5347);  // PhysicalStorageBufferAddresses
 }
 void Module::entry_point(ExecutionModel m, Id fn, std::string_view n, std::span<const Id> interface) {
     const size_t at = entries_.size();
@@ -176,6 +202,20 @@ void Module::begin_function(Id fn, Id ret, Id fn_type) {
     fn_first_block_ = code_.size();
     fn_vars_.clear();
 }
+std::vector<Id> Module::begin_function(Id fn, Id ret, Id fn_type, std::initializer_list<Id> param_types) {
+    fn_start_ = code_.size();
+    emit(code_, OpFunction, {ret, fn, 0, fn_type});
+    std::vector<Id> params;
+    for (const Id t : param_types) {
+        const Id p = id();
+        emit(code_, OpFunctionParameter, {t, p});
+        params.push_back(p);
+    }
+    label();
+    fn_first_block_ = code_.size();
+    fn_vars_.clear();
+    return params;
+}
 void Module::end_function() {
     emit(code_, OpFunctionEnd, {});
     code_.insert(code_.begin() + static_cast<std::ptrdiff_t>(fn_first_block_), fn_vars_.begin(), fn_vars_.end());
@@ -187,7 +227,7 @@ std::vector<uint32_t> Module::words() {
     for (const auto* part : {&caps_, &exts_, &imports_})
         w.insert(w.end(), part->begin(), part->end());
     w.push_back((3u << 16) | OpMemoryModel);
-    w.push_back(0);  // Logical
+    w.push_back(physical_ ? 5348u : 0u);  // PhysicalStorageBuffer64, or Logical
     w.push_back(1);  // GLSL450
     for (const auto* part : {&entries_, &modes_, &debug_, &annotations_, &types_, &globals_, &code_})
         w.insert(w.end(), part->begin(), part->end());
