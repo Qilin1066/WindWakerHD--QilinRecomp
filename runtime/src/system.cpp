@@ -60,6 +60,7 @@ struct State {
     GuestMemory memory;
     Program program;
     std::vector<Native> natives;  // one per import; nullptr: not provided
+    std::vector<bool> data_provided;  // one per import
     std::vector<Range> ranges;    // what map() has backed, sorted, merged
     std::mutex ranges_mutex;
     bool trace = false;           // QILIN_TRACE=1: log every call into a native function
@@ -79,6 +80,27 @@ const ImportEntry* import_at(uint32_t address) {
 void on_call(Cpu& c, uint32_t target) { call(c, target); }
 void on_trap(Cpu& c, uint32_t pc, const char* why) { fatal(&c, "guest trap at %08X: %s", pc, why); }
 // An import's thunk: run the native function, or stop and name what's missing.
+NativeHook g_before = nullptr, g_after = nullptr;
+
+struct NativeSlot {
+    std::atomic<Native> fn{nullptr};
+    const char* name = nullptr;
+};
+NativeSlot g_native_slots[(kNativeEnd - kNativeBase) / 8];
+std::atomic<uint32_t> g_native_count{0};
+std::mutex g_native_mutex;
+
+void call_native_address(Cpu& c, uint32_t address) {
+    const uint32_t i = (address - kNativeBase) / 8;
+    const Native fn = (address & 7) == 0 && i < g_native_count.load(std::memory_order_acquire)
+                          ? g_native_slots[i].fn.load(std::memory_order_acquire)
+                          : nullptr;
+    if (!fn) fatal(&c, "call to %08X, in the runtime's native range but not one of its functions (from %08X)", address, c.lr);
+    if (g_before) g_before(c);
+    fn(c);
+    if (g_after) g_after(c);
+}
+
 void on_replaced(Cpu& c, uint32_t f) {
     const ImportEntry* e = import_at(f);
     if (!e) fatal(&c, "%08X was called as an import, and isn't one (from %08X)", f, c.lr);
@@ -87,7 +109,9 @@ void on_replaced(Cpu& c, uint32_t f) {
         fatal(&c, "no native code yet for %s (%s), called from %08X", e->name, e->library, c.lr);
     if (g->trace) [[unlikely]]
         emit("trace: %s (r3=%08X r4=%08X r5=%08X) from %08X\n", e->name, c.r[3], c.r[4], c.r[5], c.lr);
+    if (g_before) g_before(c);
     fn(c);
+    if (g_after) g_after(c);
 }
 
 IdleHook g_idle = nullptr;
@@ -130,6 +154,7 @@ void init(const Program& program) {
     g = new State;
     g->program = program;
     g->natives.assign(program.imports.size(), nullptr);
+    g->data_provided.assign(program.imports.size(), false);
     const char* t = std::getenv("QILIN_TRACE");
     g->trace = t && *t && *t != '0';
     if (!g->memory.reserve()) fatal(nullptr, "cannot reserve 4 GB of address space for the guest");
@@ -200,6 +225,55 @@ unsigned unprovided(void (*each)(const ImportEntry&)) {
 
 void set_idle(IdleHook hook) { g_idle = hook; }
 
+void set_native_hooks(NativeHook before, NativeHook after) {
+    g_before = before;
+    g_after = after;
+}
+
+bool provide_data(const char* library, const char* name, std::span<const uint8_t> value) {
+    if (value.size() > 8) fatal(nullptr, "data import %s (%s): %zu bytes, more than an import's slot holds", name, library, value.size());
+    const auto& imp = g->program.imports;
+    for (size_t i = 0; i < imp.size(); ++i) {
+        if (std::strcmp(imp[i].name, name) != 0 || std::strcmp(imp[i].library, library) != 0) continue;
+        if (!imp[i].data) fatal(nullptr, "%s (%s) is imported as a function, and was provided as data", name, library);
+        if (g->data_provided[i]) fatal(nullptr, "data import %s (%s) is provided twice", name, library);
+        if (!mapped(imp[i].address, static_cast<uint32_t>(value.size())))
+            fatal(nullptr, "data import %s (%s) at %08X: its slot isn't mapped", name, library, imp[i].address);
+        std::memcpy(guest_ptr(imp[i].address), value.data(), value.size());
+        g->data_provided[i] = true;
+        return true;
+    }
+    return false;
+}
+
+bool provide_data_u32(const char* library, const char* name, uint32_t value) {
+    const uint8_t be[4] = {static_cast<uint8_t>(value >> 24), static_cast<uint8_t>(value >> 16),
+                           static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value)};
+    return provide_data(library, name, be);
+}
+
+unsigned unprovided_data(void (*each)(const ImportEntry&)) {
+    unsigned count = 0;
+    for (size_t i = 0; i < g->program.imports.size(); ++i) {
+        if (!g->program.imports[i].data || g->data_provided[i]) continue;
+        ++count;
+        if (each) each(g->program.imports[i]);
+    }
+    return count;
+}
+
+uint32_t native_address(Native fn, const char* name) {
+    const std::lock_guard lock(g_native_mutex);
+    const uint32_t n = g_native_count.load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < n; ++i)
+        if (g_native_slots[i].fn.load(std::memory_order_relaxed) == fn) return kNativeBase + 8 * i;
+    if (n == std::size(g_native_slots)) fatal(nullptr, "more than %zu native function addresses", std::size(g_native_slots));
+    g_native_slots[n].name = name;
+    g_native_slots[n].fn.store(fn, std::memory_order_release);
+    g_native_count.store(n + 1, std::memory_order_release);
+    return kNativeBase + 8 * n;
+}
+
 Cpu new_cpu() {
     Cpu c;
     c.mem = g->memory.base();
@@ -219,6 +293,8 @@ std::atomic<uint64_t> g_call_cache[4096];  // address << 32 | (index + 1); 0: em
 }  // namespace
 
 void call(Cpu& c, uint32_t address) {
+    if (address - kNativeBase < kNativeEnd - kNativeBase) [[unlikely]]
+        return call_native_address(c, address);
     const auto& f = g->program.functions;
     std::atomic<uint64_t>& slot = g_call_cache[(address >> 2) & 4095];
     const uint64_t e = slot.load(std::memory_order_relaxed);
@@ -232,6 +308,7 @@ void call(Cpu& c, uint32_t address) {
 
 uint32_t function_containing(uint32_t address) {
     if (!g) return 0;
+    if (address - kNativeBase < kNativeEnd - kNativeBase) return address & ~7u;
     const auto& f = g->program.functions;
     const auto it = std::upper_bound(f.begin(), f.end(), address, [](uint32_t a, const FunctionEntry& e) { return a < e.address; });
     return it == f.begin() ? 0 : std::prev(it)->address;

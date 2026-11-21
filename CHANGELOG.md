@@ -2,6 +2,21 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.3.0] - 2026-11-21
+
+Threads, synchronisation, alarms and heaps: the parts of `coreinit` a program's start-up needs first. Still nothing from the game itself.
+
+### Added
+- The scheduler (`windwaker/src/kernel.*`): guest threads on host threads, three guest cores, Cafe OS's priority rules where a program can see them (`docs/runtime.md`), and a report instead of a hang when every thread waits for something nothing will do.
+- The thread functions, mutexes, fast mutexes, condition variables, events, semaphores, message queues, spin locks, interrupts, and alarms.
+- The address map (MEM2 with the program's data, MEM1, the foreground bucket, the runtime's own memory) and native heaps: expanded, frame and unit heaps, base heaps, the default heap's allocator variables, `__preinit_user`, the system allocator, the cache operations.
+- Variables a program imports are given their values where it reads them, and one with none stops it before it starts. Native functions can be given guest addresses (`rt::native_address`).
+- C test programs for the 750 (`tools/testprog`), built to RPX files by our own converter and committed; CI rebuilds them and checks they're the same. They test the scheduler, the synchronisation objects, the alarms and the heaps; `qilin_cprog_hang` the hang report.
+
+### Changed
+- Calls and tail calls to imported functions are known targets to the CFG pass (an RPX may put its imports where a call reaches them directly).
+- The main thread's stack is the runtime's, no longer after the program's data (which the default heap now surrounds).
+
 ## [0.2.0] - 2026-11-21
 
 The recompiler core and a runtime skeleton: a Wii U program goes from its RPX to a native executable and runs. Still nothing from the game itself: every check is on test programs.

@@ -1,0 +1,861 @@
+// The scheduler and coreinit's thread functions (kernel.hpp says how they work).
+#include "kernel.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <memory>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
+#include "cafe.hpp"
+#include "qilin/rt/report.hpp"
+#include "qilin/rt/system.hpp"
+
+namespace windwaker::kernel {
+
+using namespace qilin;
+
+enum class State : uint8_t { Created, Ready, Running, Waiting, Sleeping, Exited, Dead };
+
+// Cafe OS's own numbers for OSThread::state.
+uint8_t guest_state(State s) {
+    switch (s) {
+    case State::Created: return 0;
+    case State::Ready: return 1;
+    case State::Running: return 2;
+    case State::Waiting:
+    case State::Sleeping: return 4;
+    case State::Exited:
+    case State::Dead: return 8;
+    }
+    return 0;
+}
+
+const char* state_name(State s) {
+    switch (s) {
+    case State::Created: return "created";
+    case State::Ready: return "ready";
+    case State::Running: return "running";
+    case State::Waiting: return "waiting";
+    case State::Sleeping: return "sleeping";
+    case State::Exited: return "exited";
+    case State::Dead: return "dead";
+    }
+    return "?";
+}
+
+struct Thread {
+    uint32_t guest = 0;
+    uint32_t id = 0;
+    std::string label;  // a system thread's name
+    uint32_t entry = 0, argc = 0, argv = 0, stack_top = 0, stack_bottom = 0;
+    int priority = 16;
+    uint32_t affinity = kAffinityAny;
+    bool detached = false;
+    bool system = false;
+    void (*body)(rt::Cpu&, void*) = nullptr;
+    void* body_arg = nullptr;
+
+    State state = State::Created;
+    int core = -1, last_core = kMainCore;
+    int suspend = 1;
+    uint32_t exit_value = 0;
+    bool granted = false, woken = false;
+    uint64_t seq = 0;
+    WaitQueue* queue = nullptr;
+    const char* what = "";
+    uint32_t object = 0;
+    WaitQueue joiners, resumers;
+    uint32_t specific[16] = {};
+    uint32_t name = 0, cleanup = 0, deallocator = 0;
+    bool interrupts = true;
+    bool cancel_disabled = false;
+    std::condition_variable cv;
+};
+
+namespace {
+
+std::mutex g_lock;
+Thread* g_owner[kCores] = {};
+std::vector<Thread*> g_ready;
+std::atomic<size_t> g_ready_count{0};
+std::vector<std::unique_ptr<Thread>> g_all;       // never freed: a thread outlives its OSThread
+std::unordered_map<uint32_t, Thread*> g_by_guest;  // the latest thread created at each OSThread
+uint64_t g_seq = 0;
+uint32_t g_next_id = 1;
+int g_timed = 0, g_sleepers = 0, g_external = 0;
+uint32_t g_sda2 = 0, g_sda = 0;
+thread_local Thread* tl_thread = nullptr;
+
+constexpr uint32_t kSystemBase = 0x01000000u;
+uint32_t g_system_next = kSystemBase;
+std::mutex g_system_mutex;
+
+void put_field32(const Thread* t, uint32_t field, uint32_t v) {
+    if (t->guest) rt::poke32(t->guest + field, v);
+}
+void put_state(const Thread* t) {
+    if (t->guest) rt::poke8(t->guest + thread_field::state, guest_state(t->state));
+}
+
+bool may_run_on(const Thread* t, int core) { return (t->affinity >> core) & 1; }
+
+// Gives every free core to the best ready thread that may use it.
+void dispatch() {
+    for (int core = 0; core < kCores; ++core) {
+        if (g_owner[core]) continue;
+        auto best = g_ready.end();
+        for (auto it = g_ready.begin(); it != g_ready.end(); ++it) {
+            Thread* r = *it;
+            if (!may_run_on(r, core)) continue;
+            if (best == g_ready.end() || r->priority < (*best)->priority ||
+                (r->priority == (*best)->priority && r->seq < (*best)->seq))
+                best = it;
+        }
+        if (best == g_ready.end()) continue;
+        Thread* t = *best;
+        g_ready.erase(best);
+        g_owner[core] = t;
+        t->core = core;
+        t->granted = true;
+        t->cv.notify_one();
+    }
+    g_ready_count.store(g_ready.size(), std::memory_order_relaxed);
+}
+
+void make_ready(Thread* t) {
+    t->state = State::Ready;
+    t->seq = ++g_seq;
+    put_state(t);
+    g_ready.push_back(t);
+    dispatch();
+}
+
+void release(Thread* t) {
+    if (t->core < 0) rt::fatal(nullptr, "the scheduler released a core a thread doesn't hold");
+    g_owner[t->core] = nullptr;
+    t->last_core = t->core;
+    t->core = -1;
+    dispatch();
+}
+
+void wait_granted(std::unique_lock<std::mutex>& lk, Thread* t) {
+    while (!t->granted) t->cv.wait(lk);
+    t->granted = false;
+    t->state = State::Running;
+    put_state(t);
+}
+
+std::string describe_locked();
+
+// Every thread waits, and nothing outside the guest will wake one: on the
+// console the program would hang here. Say so, with what each waits for.
+void check_hang() {
+    for (const Thread* o : g_owner)
+        if (o) return;
+    if (!g_ready.empty() || g_timed || g_sleepers || g_external) return;
+    rt::fatal(nullptr, "every guest thread is waiting and nothing will wake one (the program would hang):\n%s",
+              describe_locked().c_str());
+}
+
+std::string describe_locked() {
+    std::string s;
+    for (const auto& t : g_all) {
+        if (t->state == State::Dead) continue;
+        char line[256];
+        std::string name = t->label;
+        if (name.empty() && t->name && rt::mapped(t->name, 1)) {
+            for (uint32_t a = t->name; name.size() < 48 && rt::mapped(a, 1) && rt::peek8(a); ++a)
+                name += static_cast<char>(rt::peek8(a));
+        }
+        std::snprintf(line, sizeof line, "  thread %u %08X \"%s\": priority %d, affinity %u, %s", t->id, t->guest,
+                      name.c_str(), t->priority, t->affinity, state_name(t->state));
+        s += line;
+        if (t->core >= 0) s += " on core " + std::to_string(t->core);
+        if (t->state == State::Waiting) {
+            std::snprintf(line, sizeof line, " for %s %08X", t->what, t->object);
+            s += line;
+        }
+        s += '\n';
+    }
+    return s;
+}
+
+// Host threads with a stack of their own size: lifted code nests as deeply as
+// the guest's own, so the host default (as little as 512 KiB) is not enough.
+constexpr size_t kHostStack = 16u << 20;
+
+void start_host_thread(void (*fn)(Thread*), Thread* t) {
+#if defined(_WIN32)
+    struct Start {
+        void (*fn)(Thread*);
+        Thread* t;
+    };
+    auto* start = new Start{fn, t};
+    HANDLE h = CreateThread(
+        nullptr, kHostStack,
+        [](LPVOID p) -> DWORD {
+            std::unique_ptr<Start> s(static_cast<Start*>(p));
+            s->fn(s->t);
+            return 0;
+        },
+        start, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!h) rt::fatal(nullptr, "cannot start a host thread");
+    CloseHandle(h);
+#else
+    struct Start {
+        void (*fn)(Thread*);
+        Thread* t;
+    };
+    auto* start = new Start{fn, t};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, kHostStack);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t id;
+    const int err = pthread_create(
+        &id, &attr,
+        [](void* p) -> void* {
+            std::unique_ptr<Start> s(static_cast<Start*>(p));
+            s->fn(s->t);
+            return nullptr;
+        },
+        start);
+    pthread_attr_destroy(&attr);
+    if (err) rt::fatal(nullptr, "cannot start a host thread (error %d)", err);
+#endif
+}
+
+// Stacks for running a deallocator: it may free the thread's own stack, so it
+// can't run on it. Reused, 16 KiB each.
+std::vector<uint32_t> g_exit_stacks;
+constexpr uint32_t kExitStack = 16 * 1024;
+
+uint32_t take_exit_stack() {
+    if (!g_exit_stacks.empty()) {
+        const uint32_t s = g_exit_stacks.back();
+        g_exit_stacks.pop_back();
+        return s;
+    }
+    return system_alloc(kExitStack, 16);
+}
+
+// Calls guest code from the scheduler (a callback): fn(r3, r4) on `c`, with
+// the stack pointer at `sp` when it's not 0.
+void call_guest(rt::Cpu& c, uint32_t fn, uint32_t r3, uint32_t r4, uint32_t sp = 0) {
+    const uint32_t saved_sp = c.r[1];
+    if (sp) {
+        c.r[1] = sp;
+        rt::poke32(sp, 0);
+    }
+    c.r[3] = r3;
+    c.r[4] = r4;
+    c.lr = 0;
+    try {
+        rt::call(c, fn);
+    } catch (const ThreadExit&) {
+        // OSExitThread from inside a cleanup or deallocator: it ends there.
+    }
+    c.r[1] = saved_sp;
+}
+
+void thread_main(Thread* t) {
+    rt::Cpu c = rt::new_cpu();
+    rt::set_thread_cpu(&c);
+    tl_thread = t;
+    {
+        auto lk = lock();
+        wait_granted(lk, t);
+    }
+    uint32_t result = 0;
+    try {
+        if (t->system) {
+            c.r[1] = (t->stack_top & ~15u) - 16;
+            rt::poke32(c.r[1], 0);
+            t->body(c, t->body_arg);
+        } else {
+            c.r[1] = (t->stack_top & ~15u) - 16;
+            rt::poke32(c.r[1], 0);
+            rt::poke32(c.r[1] + 4, 0);
+            c.r[2] = g_sda2;
+            c.r[13] = g_sda;
+            c.r[3] = t->argc;
+            c.r[4] = t->argv;
+            c.lr = 0;
+            rt::call(c, t->entry);
+            result = c.r[3];
+        }
+    } catch (const ThreadExit& e) {
+        result = e.value;
+    }
+    // Ending: the cleanup callback on the thread's own stack; the thread is
+    // terminated; the deallocator runs on a stack of the runtime's (it may
+    // free the thread's); then whoever waits in OSJoinThread is woken, so a
+    // join returns after the deallocator, whichever core each is on.
+    if (t->cleanup) call_guest(c, t->cleanup, t->guest, t->stack_bottom);
+    uint32_t exit_stack = 0;
+    uint32_t deallocator = 0;
+    {
+        auto lk = lock();
+        t->exit_value = result;
+        t->state = t->detached ? State::Dead : State::Exited;
+        put_field32(t, thread_field::exit_value, result);
+        put_state(t);
+        deallocator = t->deallocator;
+        if (deallocator) exit_stack = take_exit_stack();
+    }
+    if (deallocator) call_guest(c, deallocator, t->guest, t->stack_bottom, exit_stack + kExitStack - 16);
+    auto lk = lock();
+    if (exit_stack) g_exit_stacks.push_back(exit_stack);
+    wake_all(t->joiners);
+    release(t);
+    tl_thread = nullptr;
+    rt::set_thread_cpu(nullptr);
+}
+
+Thread* new_thread() {
+    g_all.push_back(std::make_unique<Thread>());
+    Thread* t = g_all.back().get();
+    t->id = g_next_id++;
+    return t;
+}
+
+// ---------------------------------------------------------------- the API
+
+Thread* thread_arg(rt::Cpu& c, uint32_t guest, const char* function) {
+    Thread* t = find(guest);
+    if (!t) rt::fatal(&c, "%s on %08X, which isn't a thread", function, guest);
+    return t;
+}
+
+// BOOL OSCreateThread(OSThread*, entry, argc, argv, stack top, stack size, priority, attributes)
+void create_thread(rt::Cpu& c, uint32_t guest, uint32_t entry, uint32_t argc, uint32_t argv, uint32_t stack,
+                   uint32_t stack_size, int32_t priority, uint32_t attr) {
+    auto lk = lock();
+    if (priority < 0 || priority > 31) {
+        c.r[3] = 0;
+        return;
+    }
+    if (Thread* old = find(guest); old && old->state != State::Exited && old->state != State::Dead && old->state != State::Created)
+        rt::fatal(&c, "OSCreateThread over thread %08X, which is still %s", guest, state_name(old->state));
+    if (!rt::mapped(guest, kThreadSize)) rt::fatal(&c, "OSCreateThread: %08X isn't memory", guest);
+    Thread* t = new_thread();
+    t->guest = guest;
+    t->entry = entry;
+    t->argc = argc;
+    t->argv = argv;
+    t->stack_top = stack;
+    t->stack_bottom = stack - stack_size;
+    t->priority = priority;
+    t->affinity = attr & kAffinityAny;
+    if (t->affinity == 0) t->affinity = 1u << current()->core;  // none given: the creator's core
+    t->detached = (attr & kDetached) != 0;
+    g_by_guest[guest] = t;
+    std::memset(rt::guest_ptr(guest), 0, kThreadSize);
+    rt::poke32(guest + thread_field::context_tag, 0x4F53436F);  // "OSContxt"
+    rt::poke32(guest + thread_field::context_tag + 4, 0x6E747874);
+    rt::poke32(guest + thread_field::tag, kThreadTag);
+    rt::poke8(guest + thread_field::attr, static_cast<uint8_t>(attr));
+    rt::poke16(guest + thread_field::id, static_cast<uint16_t>(t->id));
+    rt::poke32(guest + thread_field::suspend, 1);
+    rt::poke32(guest + thread_field::priority, static_cast<uint32_t>(priority));
+    rt::poke32(guest + thread_field::base_priority, static_cast<uint32_t>(priority));
+    rt::poke32(guest + thread_field::stack_start, stack);
+    rt::poke32(guest + thread_field::stack_end, t->stack_bottom);
+    rt::poke32(guest + thread_field::entry, entry);
+    put_state(t);
+    c.r[3] = 1;
+}
+
+void OSCreateThread(rt::Cpu& c) {
+    create_thread(c, c.r[3], c.r[4], c.r[5], c.r[6], c.r[7], c.r[8], static_cast<int32_t>(c.r[9]), c.r[10]);
+}
+// OSCreateThreadType: the same, and a thread type (on the stack) that changes nothing here.
+void OSCreateThreadType(rt::Cpu& c) { OSCreateThread(c); }
+
+// int32_t OSResumeThread(OSThread*): the suspend count before.
+void OSResumeThread(rt::Cpu& c) {
+    auto lk = lock();
+    Thread* t = thread_arg(c, c.r[3], "OSResumeThread");
+    const int before = t->suspend;
+    if (t->suspend > 0 && --t->suspend == 0) {
+        put_field32(t, thread_field::suspend, 0);
+        if (t->state == State::Created) {
+            make_ready(t);
+            start_host_thread(thread_main, t);
+        } else {
+            wake_all(t->resumers);
+        }
+    } else {
+        put_field32(t, thread_field::suspend, static_cast<uint32_t>(t->suspend));
+    }
+    c.r[3] = static_cast<uint32_t>(before);
+}
+
+// int32_t OSSuspendThread(OSThread*): the suspend count before.
+void OSSuspendThread(rt::Cpu& c) {
+    auto lk = lock();
+    Thread* t = thread_arg(c, c.r[3], "OSSuspendThread");
+    Thread* self = current();
+    const int before = t->suspend;
+    if (t == self) {
+        ++t->suspend;
+        put_field32(t, thread_field::suspend, static_cast<uint32_t>(t->suspend));
+        while (t->suspend > 0) wait(lk, t->resumers, "OSResumeThread on itself", t->guest);
+    } else if (t->state == State::Created) {
+        ++t->suspend;
+        put_field32(t, thread_field::suspend, static_cast<uint32_t>(t->suspend));
+    } else {
+        rt::fatal(&c, "OSSuspendThread on another thread that has started (%08X): not supported yet", t->guest);
+    }
+    c.r[3] = static_cast<uint32_t>(before);
+}
+
+// BOOL OSJoinThread(OSThread*, int* result)
+void OSJoinThread(rt::Cpu& c) {
+    auto lk = lock();
+    Thread* t = thread_arg(c, c.r[3], "OSJoinThread");
+    const uint32_t out = c.r[4];
+    if (t->detached || t->state == State::Dead) {
+        c.r[3] = 0;
+        return;
+    }
+    while (t->state != State::Exited && t->state != State::Dead) wait(lk, t->joiners, "OSJoinThread on", t->guest);
+    if (t->state == State::Dead) {  // detached while we waited
+        c.r[3] = 0;
+        return;
+    }
+    if (out) rt::poke32(out, t->exit_value);
+    t->state = State::Dead;
+    put_state(t);
+    c.r[3] = 1;
+}
+
+void OSDetachThread(rt::Cpu& c) {
+    auto lk = lock();
+    Thread* t = thread_arg(c, c.r[3], "OSDetachThread");
+    t->detached = true;
+    rt::poke8(t->guest + thread_field::attr, static_cast<uint8_t>(rt::peek8(t->guest + thread_field::attr) | kDetached));
+    if (t->state == State::Exited) t->state = State::Dead;
+    wake_all(t->joiners);
+}
+
+[[noreturn]] void OSExitThread(rt::Cpu& c) { throw ThreadExit{c.r[3]}; }
+
+void OSGetCurrentThread(rt::Cpu& c) {
+    auto lk = lock();
+    c.r[3] = current()->guest;
+}
+
+void OSIsThreadTerminated(rt::Cpu& c) {
+    auto lk = lock();
+    const Thread* t = thread_arg(c, c.r[3], "OSIsThreadTerminated");
+    c.r[3] = t->state == State::Exited || t->state == State::Dead;
+}
+
+void OSIsThreadSuspended(rt::Cpu& c) {
+    auto lk = lock();
+    c.r[3] = thread_arg(c, c.r[3], "OSIsThreadSuspended")->suspend > 0;
+}
+
+// BOOL OSSetThreadPriority(OSThread*, int32_t)
+void OSSetThreadPriority(rt::Cpu& c) {
+    auto lk = lock();
+    Thread* t = thread_arg(c, c.r[3], "OSSetThreadPriority");
+    const int32_t p = static_cast<int32_t>(c.r[4]);
+    if (p < 0 || p > 31) {
+        c.r[3] = 0;
+        return;
+    }
+    t->priority = p;
+    put_field32(t, thread_field::priority, static_cast<uint32_t>(p));
+    put_field32(t, thread_field::base_priority, static_cast<uint32_t>(p));
+    dispatch();
+    c.r[3] = 1;
+}
+
+void OSGetThreadPriority(rt::Cpu& c) {
+    auto lk = lock();
+    c.r[3] = static_cast<uint32_t>(thread_arg(c, c.r[3], "OSGetThreadPriority")->priority);
+}
+
+// BOOL OSSetThreadAffinity(OSThread*, uint32_t)
+void OSSetThreadAffinity(rt::Cpu& c) {
+    auto lk = lock();
+    Thread* t = thread_arg(c, c.r[3], "OSSetThreadAffinity");
+    const uint32_t a = c.r[4] & kAffinityAny;
+    if (a == 0) {
+        c.r[3] = 0;
+        return;
+    }
+    t->affinity = a;
+    rt::poke8(t->guest + thread_field::attr,
+              static_cast<uint8_t>((rt::peek8(t->guest + thread_field::attr) & ~kAffinityAny) | a));
+    dispatch();
+    c.r[3] = 1;
+}
+
+void OSGetThreadAffinity(rt::Cpu& c) {
+    auto lk = lock();
+    c.r[3] = thread_arg(c, c.r[3], "OSGetThreadAffinity")->affinity;
+}
+
+void OSSetThreadSpecific(rt::Cpu& c) {
+    auto lk = lock();
+    if (c.r[3] >= 16) rt::fatal(&c, "OSSetThreadSpecific(%u): there are 16", c.r[3]);
+    Thread* t = current();
+    t->specific[c.r[3]] = c.r[4];
+    put_field32(t, thread_field::specific + 4 * c.r[3], c.r[4]);
+}
+
+void OSGetThreadSpecific(rt::Cpu& c) {
+    auto lk = lock();
+    if (c.r[3] >= 16) rt::fatal(&c, "OSGetThreadSpecific(%u): there are 16", c.r[3]);
+    c.r[3] = current()->specific[c.r[3]];
+}
+
+void OSSetThreadName(rt::Cpu& c) {
+    auto lk = lock();
+    Thread* t = thread_arg(c, c.r[3], "OSSetThreadName");
+    t->name = c.r[4];
+    put_field32(t, thread_field::name, c.r[4]);
+}
+
+void OSGetThreadName(rt::Cpu& c) {
+    auto lk = lock();
+    c.r[3] = thread_arg(c, c.r[3], "OSGetThreadName")->name;
+}
+
+// The previous callback.
+void OSSetThreadCleanupCallback(rt::Cpu& c) {
+    auto lk = lock();
+    Thread* t = thread_arg(c, c.r[3], "OSSetThreadCleanupCallback");
+    const uint32_t old = t->cleanup;
+    t->cleanup = c.r[4];
+    put_field32(t, thread_field::cleanup, c.r[4]);
+    c.r[3] = old;
+}
+
+void OSSetThreadDeallocator(rt::Cpu& c) {
+    auto lk = lock();
+    Thread* t = thread_arg(c, c.r[3], "OSSetThreadDeallocator");
+    const uint32_t old = t->deallocator;
+    t->deallocator = c.r[4];
+    put_field32(t, thread_field::deallocator, c.r[4]);
+    c.r[3] = old;
+}
+
+// BOOL OSSetThreadCancelState(BOOL): the previous state. Threads are never
+// cancelled here (OSCancelThread isn't provided), so this only records it.
+void OSSetThreadCancelState(rt::Cpu& c) {
+    auto lk = lock();
+    Thread* t = current();
+    const bool before = !t->cancel_disabled;
+    t->cancel_disabled = c.r[3] == 0;
+    c.r[3] = before;
+}
+
+void OSYieldThread(rt::Cpu&) { yield(); }
+
+// void OSSleepTicks(OSTime ticks)
+void OSSleepTicks(rt::Cpu& c) {
+    const int64_t ticks = static_cast<int64_t>(uint64_t{c.r[3]} << 32 | c.r[4]);
+    if (ticks <= 0) return yield();
+    const auto ns = std::chrono::nanoseconds(static_cast<int64_t>(static_cast<double>(ticks) * 1e9 / kTimerHz));
+    sleep_until(Clock::now() + ns);
+}
+
+void OSGetCoreId(rt::Cpu& c) {
+    auto lk = lock();
+    c.r[3] = static_cast<uint32_t>(current()->core);
+}
+void OSGetCoreCount(rt::Cpu& c) { c.r[3] = kCores; }
+void OSGetMainCoreId(rt::Cpu& c) { c.r[3] = kMainCore; }
+void OSIsMainCore(rt::Cpu& c) {
+    auto lk = lock();
+    c.r[3] = current()->core == kMainCore;
+}
+
+// The number of threads that exist and haven't been joined or ended detached.
+void OSCheckActiveThreads(rt::Cpu& c) {
+    auto lk = lock();
+    uint32_t n = 0;
+    for (const auto& t : g_all)
+        if (!t->system && t->state != State::Dead) ++n;
+    c.r[3] = n;
+}
+
+// Interrupts.
+void OSDisableInterrupts(rt::Cpu& c) { c.r[3] = disable_interrupts(); }
+void OSEnableInterrupts(rt::Cpu& c) {
+    const bool before = interrupts_enabled();
+    restore_interrupts(true);
+    c.r[3] = before;
+}
+void OSRestoreInterrupts(rt::Cpu& c) {
+    const bool before = interrupts_enabled();
+    restore_interrupts(c.r[3] != 0);
+    c.r[3] = before;
+}
+void OSIsInterruptEnabled(rt::Cpu& c) { c.r[3] = interrupts_enabled(); }
+
+const rt::NativeEntry kThreads[] = {
+    {"coreinit", "OSCreateThread", OSCreateThread},
+    {"coreinit", "OSCreateThreadType", OSCreateThreadType},
+    {"coreinit", "OSResumeThread", OSResumeThread},
+    {"coreinit", "OSSuspendThread", OSSuspendThread},
+    {"coreinit", "OSJoinThread", OSJoinThread},
+    {"coreinit", "OSDetachThread", OSDetachThread},
+    {"coreinit", "OSExitThread", OSExitThread},
+    {"coreinit", "OSGetCurrentThread", OSGetCurrentThread},
+    {"coreinit", "OSIsThreadTerminated", OSIsThreadTerminated},
+    {"coreinit", "OSIsThreadSuspended", OSIsThreadSuspended},
+    {"coreinit", "OSSetThreadPriority", OSSetThreadPriority},
+    {"coreinit", "OSGetThreadPriority", OSGetThreadPriority},
+    {"coreinit", "OSSetThreadAffinity", OSSetThreadAffinity},
+    {"coreinit", "OSGetThreadAffinity", OSGetThreadAffinity},
+    {"coreinit", "OSSetThreadSpecific", OSSetThreadSpecific},
+    {"coreinit", "OSGetThreadSpecific", OSGetThreadSpecific},
+    {"coreinit", "OSSetThreadName", OSSetThreadName},
+    {"coreinit", "OSGetThreadName", OSGetThreadName},
+    {"coreinit", "OSSetThreadCleanupCallback", OSSetThreadCleanupCallback},
+    {"coreinit", "OSSetThreadDeallocator", OSSetThreadDeallocator},
+    {"coreinit", "OSSetThreadCancelState", OSSetThreadCancelState},
+    {"coreinit", "OSYieldThread", OSYieldThread},
+    {"coreinit", "OSSleepTicks", OSSleepTicks},
+    {"coreinit", "OSGetCoreId", OSGetCoreId},
+    {"coreinit", "OSGetCoreCount", OSGetCoreCount},
+    {"coreinit", "OSGetMainCoreId", OSGetMainCoreId},
+    {"coreinit", "OSIsMainCore", OSIsMainCore},
+    {"coreinit", "OSCheckActiveThreads", OSCheckActiveThreads},
+    {"coreinit", "OSDisableInterrupts", OSDisableInterrupts},
+    {"coreinit", "OSEnableInterrupts", OSEnableInterrupts},
+    {"coreinit", "OSRestoreInterrupts", OSRestoreInterrupts},
+    {"coreinit", "OSIsInterruptEnabled", OSIsInterruptEnabled},
+};
+
+// The switch points around every native call.
+void before_native(rt::Cpu& c) { preempt(c); }
+void after_native(rt::Cpu& c) { preempt(c); }
+
+// Poll loops give the core to an equal or better thread: on the console a
+// loop waiting for another thread on the same core only ends that way.
+void on_idle(rt::Cpu&) { yield(); }
+
+}  // namespace
+
+std::unique_lock<std::mutex> lock() { return std::unique_lock(g_lock); }
+
+Thread* current() { return tl_thread; }
+uint32_t guest_of(const Thread* t) { return t->guest; }
+int core_of(const Thread* t) { return t->core; }
+int priority_of(const Thread* t) { return t->priority; }
+
+Thread* find(uint32_t guest) {
+    const auto it = g_by_guest.find(guest);
+    return it == g_by_guest.end() ? nullptr : it->second;
+}
+
+bool wait(std::unique_lock<std::mutex>& lk, WaitQueue& q, const char* what, uint32_t object,
+          std::optional<Clock::time_point> deadline) {
+    Thread* t = current();
+    if (!t) rt::fatal(nullptr, "a wait (%s %08X) outside any guest thread", what, object);
+    t->state = State::Waiting;
+    t->what = what;
+    t->object = object;
+    t->woken = false;
+    t->queue = &q;
+    put_state(t);
+    q.waiting.push_back(t);
+    release(t);
+    bool timed_out = false;
+    if (deadline) {
+        ++g_timed;
+        while (!t->woken) {
+            if (t->cv.wait_until(lk, *deadline) == std::cv_status::timeout && !t->woken) {
+                std::erase(q.waiting, t);
+                t->queue = nullptr;
+                timed_out = true;
+                make_ready(t);
+                break;
+            }
+        }
+        --g_timed;
+    } else {
+        check_hang();
+        while (!t->woken) t->cv.wait(lk);
+    }
+    wait_granted(lk, t);
+    return !timed_out;
+}
+
+Thread* wake_one(WaitQueue& q) {
+    if (q.waiting.empty()) return nullptr;
+    auto best = q.waiting.begin();
+    for (auto it = q.waiting.begin(); it != q.waiting.end(); ++it)
+        if ((*it)->priority < (*best)->priority) best = it;
+    Thread* t = *best;
+    q.waiting.erase(best);
+    t->queue = nullptr;
+    t->woken = true;
+    make_ready(t);
+    t->cv.notify_one();
+    return t;
+}
+
+unsigned wake_all(WaitQueue& q) {
+    unsigned n = 0;
+    while (wake_one(q)) ++n;
+    return n;
+}
+
+void expect_external(int delta) { g_external += delta; }
+
+void preempt(rt::Cpu&) {
+    if (g_ready_count.load(std::memory_order_relaxed) == 0) return;
+    Thread* t = tl_thread;
+    if (!t || !t->interrupts) return;
+    auto lk = lock();
+    if (t->core < 0) return;
+    for (const Thread* r : g_ready) {
+        if (may_run_on(r, t->core) && r->priority < t->priority) {
+            release(t);
+            make_ready(t);
+            wait_granted(lk, t);
+            return;
+        }
+    }
+}
+
+void yield() {
+    Thread* t = tl_thread;
+    if (!t || g_ready_count.load(std::memory_order_relaxed) == 0) return;
+    auto lk = lock();
+    for (const Thread* r : g_ready) {
+        if (may_run_on(r, t->core) && r->priority <= t->priority) {
+            release(t);
+            make_ready(t);
+            wait_granted(lk, t);
+            return;
+        }
+    }
+}
+
+void sleep_until(Clock::time_point when) {
+    Thread* t = tl_thread;
+    auto lk = lock();
+    t->state = State::Sleeping;
+    put_state(t);
+    ++g_sleepers;
+    release(t);
+    lk.unlock();
+    std::this_thread::sleep_until(when);
+    lk.lock();
+    --g_sleepers;
+    make_ready(t);
+    wait_granted(lk, t);
+}
+
+bool disable_interrupts() {
+    Thread* t = tl_thread;
+    const bool before = t->interrupts;
+    t->interrupts = false;
+    return before;
+}
+
+void restore_interrupts(bool enabled) {
+    tl_thread->interrupts = enabled;
+    if (enabled && rt::thread_cpu()) preempt(*rt::thread_cpu());
+}
+
+bool interrupts_enabled() { return tl_thread->interrupts; }
+
+void adopt_main(rt::Cpu& c, uint32_t guest, uint32_t stack_low, uint32_t stack_high) {
+    auto lk = lock();
+    Thread* t = new_thread();
+    t->guest = guest;
+    t->stack_top = stack_high;
+    t->stack_bottom = stack_low;
+    t->priority = 16;
+    t->affinity = 1u << kMainCore;
+    g_by_guest[guest] = t;
+    std::memset(rt::guest_ptr(guest), 0, kThreadSize);
+    rt::poke32(guest + thread_field::tag, kThreadTag);
+    rt::poke8(guest + thread_field::attr, static_cast<uint8_t>(t->affinity));
+    rt::poke16(guest + thread_field::id, static_cast<uint16_t>(t->id));
+    rt::poke32(guest + thread_field::priority, 16);
+    rt::poke32(guest + thread_field::base_priority, 16);
+    rt::poke32(guest + thread_field::stack_start, stack_high);
+    rt::poke32(guest + thread_field::stack_end, stack_low);
+    g_owner[kMainCore] = t;
+    t->core = kMainCore;
+    t->state = State::Running;
+    put_state(t);
+    tl_thread = t;
+    rt::set_thread_cpu(&c);
+}
+
+Thread* create_system_thread(const char* name, int priority, uint32_t affinity, void (*body)(rt::Cpu&, void*), void* arg,
+                             uint32_t stack_size) {
+    const uint32_t guest = system_alloc(kThreadSize, 8);
+    const uint32_t stack = system_alloc(stack_size, 16);
+    auto lk = lock();
+    Thread* t = new_thread();
+    t->guest = guest;
+    t->label = name;
+    t->system = true;
+    t->body = body;
+    t->body_arg = arg;
+    t->priority = priority;
+    t->affinity = affinity;
+    t->detached = true;
+    t->stack_bottom = stack;
+    t->stack_top = stack + stack_size;
+    g_by_guest[guest] = t;
+    rt::poke32(guest + thread_field::tag, kThreadTag);
+    rt::poke32(guest + thread_field::stack_start, t->stack_top);
+    rt::poke32(guest + thread_field::stack_end, stack);
+    t->suspend = 0;
+    make_ready(t);
+    start_host_thread(thread_main, t);
+    return t;
+}
+
+std::string describe_threads() {
+    auto lk = lock();
+    return describe_locked();
+}
+
+uint32_t system_alloc(uint32_t size, uint32_t align) {
+    const std::lock_guard g(g_system_mutex);
+    const uint32_t at = (g_system_next + align - 1) & ~(align - 1);
+    if (at + size > rt::kNativeBase || at + size < at)
+        rt::fatal(nullptr, "the runtime's own guest memory is used up (asked for %u bytes)", size);
+    rt::map(at, size);
+    g_system_next = at + size;
+    std::memset(rt::guest_ptr(at), 0, size);
+    return at;
+}
+
+void set_small_data(uint32_t r2, uint32_t r13) {
+    g_sda2 = r2;
+    g_sda = r13;
+}
+
+void provide_threads() {
+    rt::provide(kThreads);
+    rt::set_native_hooks(before_native, after_native);
+    rt::set_idle(on_idle);
+}
+
+}  // namespace windwaker::kernel

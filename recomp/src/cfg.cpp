@@ -623,6 +623,7 @@ Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
             f.leaders.insert(target);
             return target;
         }
+        if (imported_function(target)) return std::nullopt;  // a tail call into Cafe OS
         if (starts_.contains(target)) f.tails.insert(target);
         else if (clean_boundary(target)) {
             f.tails.insert(target);
@@ -655,7 +656,7 @@ Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
                 if (in.lk()) {
                     if (not_calls_.contains(a)) break;  // reads the PC; execution continues
                     if (in_text(target)) f.calls.insert(target);
-                    else f.escapes.push_back(a);
+                    else if (!imported_function(target)) f.escapes.push_back(a);
                     break;
                 }
                 if (auto t = branch_to(a, target)) work.push_back(*t);

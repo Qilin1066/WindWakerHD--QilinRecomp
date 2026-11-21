@@ -6,6 +6,7 @@
 
 #include "cafe.hpp"
 #include "guest_format.hpp"
+#include "kernel.hpp"
 
 namespace windwaker {
 
@@ -48,6 +49,8 @@ void OSFatal(rt::Cpu& c) {
 
 const std::chrono::steady_clock::time_point g_boot = std::chrono::steady_clock::now();
 
+}  // namespace
+
 // Timer ticks since the program started.
 uint64_t system_ticks() {
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_boot).count();
@@ -65,6 +68,8 @@ uint64_t calendar_ticks() {
         static_cast<uint64_t>(at_boot_ms) / 1000 * kTimerHz + static_cast<uint64_t>(at_boot_ms) % 1000 * kTimerHz / 1000;
     return base + system_ticks();  // steady from then on: the game's clock never jumps
 }
+
+namespace {
 
 // OSTick OSGetSystemTick(void); OSTime OSGetSystemTime(void): since start-up.
 void OSGetSystemTick(rt::Cpu& c) { c.r[3] = static_cast<uint32_t>(system_ticks()); }
@@ -88,6 +93,12 @@ const rt::NativeEntry kCoreinit[] = {
 
 void set_report_sink(ReportSink sink) { g_sink = sink; }
 
-void provide_cafe() { rt::provide(kCoreinit); }
+void provide_cafe() {
+    rt::provide(kCoreinit);
+    kernel::provide_threads();
+    provide_sync();
+    provide_alarms();
+    provide_memory();
+}
 
 }  // namespace windwaker

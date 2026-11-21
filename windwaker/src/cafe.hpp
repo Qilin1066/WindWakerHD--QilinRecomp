@@ -12,8 +12,18 @@ namespace windwaker {
 // The system timer: a quarter of the bus clock (248.625 MHz).
 inline constexpr uint64_t kTimerHz = 248'625'000 / 4;
 
-// Registers every native function written so far with the runtime.
+// Registers every native function written so far with the runtime, and the
+// values of the data the program imports. Call after the program is loaded.
 void provide_cafe();
+
+// The library's parts (each file's table).
+void provide_sync();
+void provide_alarms();
+void provide_memory();
+
+// The clocks, in timer ticks: since start-up, and since 2000-01-01 (OSGetTime's).
+uint64_t system_ticks();
+uint64_t calendar_ticks();
 
 // Where OSReport and its relatives print, a line at a time (the console's
 // debug output). Default: the runtime's log.

@@ -6,7 +6,7 @@ A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, 
 
 ## Status
 
-**The game does not run yet, and none of this has met the game's own files.** v0.2.0 has the tools that read the game, the recompiler core, and a runtime skeleton, all checked on test programs: a small Wii U program goes from its RPX to a native executable and runs. There is no graphics, sound, input or settings menu yet.
+**The game does not run yet, and none of this has met the game's own files.** v0.3.0 has the tools that read the game, the recompiler core, and the runtime's first part of Cafe OS (threads on three cores, synchronisation, alarms, heaps), all checked on test programs: C programs compiled for the Wii U's CPU go from their RPX to native executables and run. There is no file system, graphics, sound, input or settings menu yet.
 
 | Piece | State |
 |---|---|
@@ -16,9 +16,10 @@ A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, 
 | Function discovery and CFG, seeded by the RPX's symbols and relocations | ✅ on test programs; 🔨 this compiler's idioms still to be learnt from the game (`docs/recompiler-core.md`) |
 | Lifter → C++, differential test against a reference interpreter | ✅ 0 differences; `lwarx`/`stwcx.` atomic for the Wii U's three cores |
 | Runtime skeleton: the program loaded at its linked addresses, imports bound to native functions by name, anything missing named when called | ✅ a test program runs and prints through `OSReport` in CI on six configurations (`docs/runtime.md`) |
+| `coreinit`: threads on three cores with Cafe OS's priority rules, mutexes, conditions, events, semaphores, message queues, alarms; the memory map and the heaps; a report instead of a hang | ✅ on C test programs compiled for the 750, in CI |
 | CI: Linux x64 (GCC 14, Clang 19), Linux ARM64, macOS ARM64 and x64, Windows x64, warnings as errors | ✅ |
 | First analysis of the game: its hash, compiler, the Cafe OS libraries and functions it imports, its symbols | next |
-| Cafe OS in full (`coreinit`'s threads, heaps and files), GX2 on Vulkan, sound, the GamePad, the settings menu | roadmap steps 3 to 5 |
+| The rest of Cafe OS (files, dynamic loading, GX2 on Vulkan, sound, the GamePad), the settings menu | roadmap steps 3 to 5 |
 | Resolution, widescreen, high refresh rate | roadmap steps 6 to 8 |
 
 ## Versions and changes
