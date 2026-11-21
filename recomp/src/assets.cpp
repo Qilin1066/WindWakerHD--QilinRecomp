@@ -121,4 +121,73 @@ std::expected<std::vector<Gfx2Block>, std::string> gfx2_blocks(std::span<const u
     return std::unexpected("Gfx2: no end block");
 }
 
+namespace {
+
+// Where GX2's shader structures keep their program's size (the pointer
+// follows it), by kind.
+uint32_t program_size_at(ShaderKind k) {
+    switch (k) {
+    case ShaderKind::Vertex: return 0xD0;
+    case ShaderKind::Pixel: return 0xA4;
+    case ShaderKind::Geometry: return 0x4C;
+    }
+    return 0;
+}
+
+}  // namespace
+
+std::expected<std::vector<Shader>, std::string> bahs_shaders(std::span<const uint8_t> data) {
+    if (data.size() < 0x18 || magic(data) != "BAHS") return std::unexpected("not BAHS");
+    const uint8_t* p = data.data();
+    if (read32(p + 8, false) != data.size()) return std::unexpected("BAHS: its size isn't the file's");
+    const uint32_t name_len = read32(p + 0x14, false);
+    const size_t section = size_t(0x18) + name_len;
+    if (section + 8 > data.size()) return std::unexpected("BAHS: no program section");
+    const uint32_t section_size = read32(p + section, false), count = read32(p + section + 4, false);
+    if (section + section_size > data.size()) return std::unexpected("BAHS: the program section runs past the end");
+    std::vector<Shader> shaders;
+    shaders.reserve(count);
+    size_t r = section + 8;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (r + 16 > section + section_size) return std::unexpected(std::format("BAHS: record {} runs past its section", i));
+        const uint32_t size = read32(p + r, false), kind = read32(p + r + 4, false), rest = read32(p + r + 12, false);
+        if (size < 16 || rest != size - 16 || r + size > section + section_size)
+            return std::unexpected(std::format("BAHS: record {} at {:#x} isn't one", i, r));
+        if (kind > 2) return std::unexpected(std::format("BAHS: record {} is of kind {}", i, kind));
+        const auto k = static_cast<ShaderKind>(kind);
+        const size_t header = r + 16, at = program_size_at(k);
+        if (at + 8 > rest) return std::unexpected(std::format("BAHS: record {}'s structure is short", i));
+        const uint32_t program_size = read32(p + header + at, false), program = read32(p + header + at + 4, false);
+        if (program < at + 8 || size_t(program) + program_size > rest)
+            return std::unexpected(std::format("BAHS: record {}'s program lies outside it", i));
+        shaders.push_back({k, true, data.subspan(header, at + 8), data.subspan(header + program, program_size)});
+        r += size;
+    }
+    if (r != section + section_size) return std::unexpected("BAHS: the records don't fill their section");
+    return shaders;
+}
+
+std::expected<std::vector<Shader>, std::string> gfx2_shaders(std::span<const uint8_t> data) {
+    auto blocks = gfx2_blocks(data);
+    if (!blocks) return std::unexpected(blocks.error());
+    std::vector<Shader> shaders;
+    for (size_t i = 0; i < blocks->size(); ++i) {
+        const Gfx2Block& b = (*blocks)[i];
+        ShaderKind k;
+        uint32_t program_type;
+        if (b.type == kGfx2VertexHeader) k = ShaderKind::Vertex, program_type = kGfx2VertexProgram;
+        else if (b.type == kGfx2PixelHeader) k = ShaderKind::Pixel, program_type = kGfx2PixelProgram;
+        else if (b.type == kGfx2GeometryHeader) k = ShaderKind::Geometry, program_type = kGfx2GeometryProgram;
+        else continue;
+        // The program is the next block of its type (a padding block may come between).
+        size_t j = i + 1;
+        while (j < blocks->size() && (*blocks)[j].type == kGfx2Pad) ++j;
+        if (j == blocks->size() || (*blocks)[j].type != program_type)
+            return std::unexpected(std::format("Gfx2: shader header {} has no program after it", i));
+        if (b.data.size() < program_size_at(k) + 8) return std::unexpected(std::format("Gfx2: shader header {} is short", i));
+        shaders.push_back({k, false, b.data.first(program_size_at(k) + 8), (*blocks)[j].data});
+    }
+    return shaders;
+}
+
 }  // namespace qilin::assets

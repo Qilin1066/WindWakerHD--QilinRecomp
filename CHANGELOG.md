@@ -2,6 +2,12 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [Unreleased]
+
+### Added
+- The engine's shader archives (`BAHS`, `.sharcfb`) are read: their layout is in `docs/graphics.md`. `qilin assets` counts the shader programs in a content folder (the whole game: 11,765 distinct vertex and 18,246 pixel programs) and, with `--check`, checks a run's programs against them.
+- `QILIN_SHADER_DUMP=<folder>`: the game writes each shader program it uses there, once.
+
 ## [0.16.0] - 2026-11-21
 
 The game runs its logo and title screens (not drawn yet).

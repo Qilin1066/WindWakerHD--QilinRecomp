@@ -16,10 +16,14 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <mutex>
+#include <fstream>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -267,6 +271,40 @@ void record(rt::Cpu& c, const char* name) {
 // A drawing call recorded as it is (the renderer will carry it out).
 template <const char* Name>
 void recorded(rt::Cpu& c) { record(c, Name); }
+
+// QILIN_SHADER_DUMP=<folder>: each shader program the game sets, written
+// once as <hash>.vs, .ps or .gs (its microcode as the game gave it). For
+// working out how the build finds the game's shaders, and checking that it
+// finds them all; the files are the game's, so they stay on the player's
+// machine.
+uint64_t fnv1a(const uint8_t* p, size_t n) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h;
+}
+void dump_shaders(const std::vector<Command>& frame) {
+    static const char* folder = std::getenv("QILIN_SHADER_DUMP");
+    static std::set<uint64_t> written;
+    if (!folder) return;
+    for (const Command& k : frame) {
+        const std::string_view name = k.name;
+        uint32_t size_at = 0;
+        const char* kind = nullptr;
+        if (name == "GX2SetVertexShader") size_at = 0xD0, kind = "vs";
+        else if (name == "GX2SetPixelShader") size_at = 0xA4, kind = "ps";
+        else if (name == "GX2SetGeometryShader") size_at = 0x4C, kind = "gs";
+        else continue;
+        const uint32_t shader = k.r[0];
+        if (!shader) continue;
+        const uint32_t size = rt::peek32(shader + size_at), program = rt::peek32(shader + size_at + 4);
+        if (!size || !rt::mapped(program, size)) continue;
+        const uint64_t h = fnv1a(rt::guest_ptr(program), size);
+        if (!written.insert(h).second) continue;
+        char file[512];
+        std::snprintf(file, sizeof file, "%s/%016llx.%s", folder, static_cast<unsigned long long>(h), kind);
+        std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(rt::guest_ptr(program)), size);
+    }
+}
 
 // void GX2BeginDisplayListEx(void* list, uint32_t bytes, BOOL profiling)
 void GX2BeginDisplayListEx(rt::Cpu& c) {
@@ -627,6 +665,7 @@ void end_frame() {
     if (g_present) g_present(tv, drc, frame);
     const std::lock_guard g(g_mutex);
     ++g_frames;
+    dump_shaders(g_frame);
     const auto now = kernel::Clock::now();
     if (now - g_last_report >= std::chrono::seconds(1)) {
         g_last_report = now;
