@@ -7,7 +7,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WindWakerHDQilinRecomp VERSION 0.14.0 LANGUAGES C CXX)
+project(WindWakerHDQilinRecomp VERSION 0.15.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -171,6 +171,7 @@ target_link_libraries(qilin_game PRIVATE qilin_warnings qilin_zstd)
 
 # ---- Recompiler core ----
 add_library(qilin_core STATIC
+    recomp/src/assets.cpp
     recomp/src/cfg.cpp
     recomp/src/decoder.cpp
     recomp/src/idle.cpp

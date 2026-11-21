@@ -10,7 +10,7 @@ The game imports 108 of GX2's functions (`docs/rpx-analysis.md`): initialisation
 
 **At the API, not the hardware.** gx2.rpl is a system library: the game calls it, and never writes the GPU's registers or command packets itself (nothing in its imports or code suggests it does; checked again when the renderer runs). So each GX2 call becomes the renderer's own command, recorded and carried out on Vulkan; there is no emulation of Latte's command processor.
 
-**Display lists** are recorded, not encoded: between `GX2BeginDisplayListEx` and `GX2EndDisplayList` the calls go into a list kept by the runtime, keyed by the buffer the game gave, and `GX2CallDisplayList` on that buffer replays it. Calling a buffer nothing was recorded into stops the program (a game that writes or copies command packets by hand would need more; found then, not guessed). Context states (`GX2SetupContextStateEx`, `GX2SetContextState`) are snapshots of the recorded state.
+**Display lists** are recorded, not encoded: between `GX2BeginDisplayListEx` and `GX2EndDisplayList` the calls go into a list kept by the runtime, keyed by the buffer the game gave (each core has its own open list, as on the console: the game records on two cores at once), and `GX2CallDisplayList` on that buffer replays it. Calling a buffer nothing was recorded into stops the program (a game that writes or copies command packets by hand would need more; found then, not guessed). Context states (`GX2SetupContextStateEx`, `GX2SetContextState`) are snapshots of the recorded state.
 
 **Shaders** are Latte (R600-family) microcode, carried in the game's files and handed to GX2 in its shader structures. The build reads every shader in `content/` (the `.gsh` files and those inside the game's archives), translates each to SPIR-V, and compiles the set into the executable, keyed by the microcode's hash; at run time a shader is looked up, never translated, and one that wasn't found at build time stops the program, naming its hash. This is the "translated at build time" requirement: no shader compiler runs in the player's copy.
 
@@ -23,9 +23,18 @@ The game imports 108 of GX2's functions (`docs/rpx-analysis.md`): initialisation
 ## Where it stands
 
 - `windwaker/src/gx2.cpp`: initialisation (`GX2Init`'s attributes), the scan buffers' sizes and settings, the swap and its pacing, the swap status, and the GPU's clock (`GX2SampleTopGPUCycle` and the like, in the CPU's ticks). Every drawing call is recorded (display lists replayed into the frame, context states as commands), counted, and logged once a second. Of the recorded commands, the clears and the copies to the scan buffers are carried out at each swap, and the window shows the result: each picture in the colour it was cleared to (`qilin_cprog_gx2` checks the colours through a display list and two swaps). Fetch shaders hold the attribute streams; samplers are in the GPU's register encoding; surface sizes are conservative.
-- Next: the survey of the shaders and textures in `content/` (the exact surface sizes, against the game's own texture headers), then drawing on Vulkan 1.3, the colour buffers becoming the renderer's images.
+- The game runs to its first frames (2026-11-21): the first has about 1,200 commands, 38 of them draws, with 50 surface copies, 14 context states and 38 shader pairs.
+- Next: reading the shader archives (below), then the shaders' translation and drawing on Vulkan 1.3, the colour buffers becoming the renderer's images; the exact surface sizes, against the game's own texture headers.
+
+## The game's files
+
+`qilin assets <content folder> [--list]` opens what the build will need to read (Yaz0 and SARC as deep as they go, GX2's `Gfx2` files) and counts the rest by their first four bytes; `assets.cpp` holds the readers. In the boot files (108 files, 340 MB, of 1,009; the stages, objects and streamed music not yet looked at):
+
+- **Shaders**: 2 `Gfx2` files (the system's primitive renderer: 2 vertex and 2 pixel programs) and **945 shader archives** (`.sharcfb`, magic `BAHS`, little-endian), one or more a model, inside the `.szs` archives in `Common/Pack/`, plus the engine's own (`agl_*.sharcfb`) and 6 `AAHS` ones. Reading `BAHS` (its programs, their variations and their GX2 shader headers) is the next step for the translation.
+- **Models**: 372 `FRES` (NintendoWare's model and texture format, whose textures are GX2 surfaces), so the texture survey reads them.
+- **Layouts and fonts**: `FLYT`/`FLAN` (2D layouts and their animations), `FFNT` (fonts), `MsgS` (text).
 
 ## Open
 
-- **open**: how the shaders are found at build time (a scan of `content/` for GX2's shader headers, or the game's own shader archive format, once surveyed).
+- **open**: the layout of the `BAHS` shader archives (to be worked out from the files and from how the game's code reads them; no outside reader is used).
 - **open**: whether any of the game's draws depend on Latte behaviour Vulkan has no direct match for (the order of blending and alpha test, the exact rounding of its depth formats), and what to do about each.

@@ -7,15 +7,22 @@
 // voice into the television's channels (the main bus; front left and right,
 // with the surround and centre channels folded in), at 48 kHz. The game's
 // frame callbacks run on the runtime's AX thread before each mix, as the
-// console runs them; the mix goes to the host's audio (set_audio_sink).
+// console runs them; then each device's final-mix callback gets the mix to
+// read or change (the television's comes back to be played; the GamePad's
+// is a copy, heard nowhere yet); the mix goes to the host's audio
+// (set_audio_sink).
 //
 // Not yet (each logged once, so what's missing is heard and read): the aux
-// buses and their callbacks (the game's reverb and echo), the final-mix
-// callbacks, the voice filters (low-pass, biquad), the GamePad's own mix and
-// its virtual surround, the Wii Remote's speaker (there is none here).
+// buses and their callbacks (the game's reverb and echo), the voice filters
+// (low-pass, biquad), the GamePad's own mix and its virtual surround, the
+// Wii Remote's speaker (there is none here).
 //
 // Names, structure layouts and enum values are from wut's headers (zlib
-// licence) and the Wii's AX, whose documented structures it keeps.
+// licence) and the Wii's AX, whose documented structures it keeps. wut
+// leaves the final-mix callback's argument untyped: its layout here is read
+// from what this game's callback does with it (a pointer to the channels'
+// sample pointers, the first being all of them end to end at a channel's
+// length apart; the number of channels at +4; the samples a channel at +6).
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -81,6 +88,9 @@ uint32_t g_input_rate = kRate;
 uint32_t g_voice_base = 0;  // the AXVoice structures, in system memory
 std::array<Voice, kVoices> g_voices;
 std::vector<uint32_t> g_frame_callbacks;
+constexpr uint32_t kDevices = 2, kFinalChannels = 2;  // the television and the GamePad; stereo (AXGetDeviceMode's answer)
+std::array<uint32_t, kDevices> g_final_mix{};          // each device's final-mix callback, or 0
+uint32_t g_final_data = 0;                             // the callbacks' argument, its pointers and samples, in system memory
 std::atomic<int> g_user_protect{0};
 void (*g_sink)(const int16_t*, size_t, unsigned) = nullptr;
 std::set<std::string> g_logged;
@@ -219,9 +229,33 @@ void ax_main(rt::Cpu& c, void*) {
             c.lr = 0;
             rt::call(c, fn);
         }
+        std::array<uint32_t, kDevices> final_mix;
         {
             const std::lock_guard g(g_mutex);
             mix_frame(mixed);
+            final_mix = g_final_mix;
+        }
+        for (uint32_t device = kDevices; device-- > 0;) {  // the GamePad's first, so the television's is what's left
+            if (!final_mix[device]) continue;
+            // The argument (16 bytes), the channel pointers (one used: the
+            // channels lie end to end), then the samples, 32-bit.
+            const uint32_t samples = g_final_data + 0x20;
+            rt::poke32(g_final_data, g_final_data + 0x10);
+            rt::poke16(g_final_data + 4, kFinalChannels);
+            rt::poke16(g_final_data + 6, kFrame);
+            rt::poke16(g_final_data + 8, 1);
+            rt::poke16(g_final_data + 10, kFinalChannels);
+            for (uint32_t ch = 0; ch < kFinalChannels; ++ch) rt::poke32(g_final_data + 0x10 + 4 * ch, samples + ch * kFrame * 4);
+            for (uint32_t ch = 0; ch < kFinalChannels; ++ch)
+                for (uint32_t k = 0; k < kFrame; ++k)
+                    rt::poke32(samples + (ch * kFrame + k) * 4, static_cast<uint32_t>(mixed[2 * k + ch]));
+            c.lr = 0;
+            c.r[3] = g_final_data;
+            rt::call(c, final_mix[device]);
+            if (device == 0)
+                for (uint32_t ch = 0; ch < kFinalChannels; ++ch)
+                    for (uint32_t k = 0; k < kFrame; ++k)
+                        mixed[2 * k + ch] = static_cast<int32_t>(rt::peek32(samples + (ch * kFrame + k) * 4));
         }
         for (size_t k = 0; k < mixed.size(); ++k) pcm[k] = static_cast<int16_t>(std::clamp(mixed[k], -32768, 32767));
         if (g_sink) g_sink(pcm.data(), kFrame, kRate);
@@ -235,6 +269,7 @@ void start(rt::Cpu& c, uint32_t renderer) {
     if (g_initialised) return;
     g_input_rate = renderer == 0 ? 32000 : 48000;
     g_voice_base = kernel::system_alloc(kVoiceSize * kVoices, 8);
+    g_final_data = kernel::system_alloc(0x20 + kFinalChannels * kFrame * 4, 32);
     std::memset(rt::guest_ptr(g_voice_base), 0, kVoiceSize * kVoices);
     for (uint32_t i = 0; i < kVoices; ++i) {
         g_voices[i] = Voice{};
@@ -502,13 +537,24 @@ void aux_callbacks(rt::Cpu& c) {
     log_once("aux callbacks (the game's reverb and echo) aren't run yet");
     c.r[3] = kOk;
 }
-void final_mix_callbacks(rt::Cpu& c) {
-    log_once("final-mix callbacks aren't run yet");
+// AXResult AXRegisterDeviceFinalMixCallback(AXDeviceType, AXDeviceFinalMixCallback): 0 removes it.
+void AXRegisterDeviceFinalMixCallback(rt::Cpu& c) {
+    if (c.r[3] >= kDevices) {
+        c.r[3] = static_cast<uint32_t>(kInvalidDevice);
+        return;
+    }
+    const std::lock_guard g(g_mutex);
+    g_final_mix[c.r[3]] = c.r[4];
     c.r[3] = kOk;
 }
-// AXResult AXGetDeviceFinalMixCallback(AXDeviceType, AXDeviceFinalMixCallback*): none.
+// AXResult AXGetDeviceFinalMixCallback(AXDeviceType, AXDeviceFinalMixCallback*)
 void AXGetDeviceFinalMixCallback(rt::Cpu& c) {
-    if (c.r[4]) rt::poke32(c.r[4], 0);
+    if (c.r[3] >= kDevices) {
+        c.r[3] = static_cast<uint32_t>(kInvalidDevice);
+        return;
+    }
+    const std::lock_guard g(g_mutex);
+    if (c.r[4]) rt::poke32(c.r[4], g_final_mix[c.r[3]]);
     c.r[3] = kOk;
 }
 // AXResult AXGetDeviceMode(AXDeviceType, AXDeviceMode*): stereo for the television.
@@ -569,7 +615,7 @@ const rt::NativeEntry kAx[] = {
     {"snd_core", "AXComputeLpfCoefs", AXComputeLpfCoefs},
     {"snd_core", "AXRegisterAuxCallback", aux_callbacks},
     {"snd_core", "AXSetAuxReturnVolume", ok},
-    {"snd_core", "AXRegisterDeviceFinalMixCallback", final_mix_callbacks},
+    {"snd_core", "AXRegisterDeviceFinalMixCallback", AXRegisterDeviceFinalMixCallback},
     {"snd_core", "AXGetDeviceFinalMixCallback", AXGetDeviceFinalMixCallback},
     {"snd_core", "AXGetDeviceMode", AXGetDeviceMode},
     {"snd_core", "AXSetDeviceCompressor", ok},

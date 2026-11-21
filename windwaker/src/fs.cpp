@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <system_error>
 #include <vector>
 
@@ -437,12 +438,22 @@ uint32_t arg(rt::Cpu& c, unsigned i) { return i < 8 ? c.r[3 + i] : rt::peek32(c.
 using Args = std::vector<uint32_t>;  // from the third argument on
 using Command = int32_t (*)(rt::Cpu& c, Client& client, const Args& a);
 
+// A path the program asks after that isn't there: often expected (a program
+// looks for optional files), so logged once, not stopped at.
+int32_t not_found(const std::string& path) {
+    static std::mutex lock;
+    static std::set<std::string> seen;
+    const std::lock_guard hold(lock);
+    if (seen.insert(path).second) rt::log("fs: no %s", path.c_str());
+    return kNotFound;
+}
+
 int32_t cmd_open_file(rt::Cpu& c, Client& client, const Args& a) {
     const std::string path = path_arg(c, a[0]), mode = path_arg(c, a[1]);
     const uint32_t handle_out = a[2];
     Volume* v = nullptr;
     std::string rel;
-    if (!split(client.cwd, path, v, rel)) return kNotFound;
+    if (!split(client.cwd, path, v, rel)) return not_found(path);
     const bool plus = mode.find('+') != std::string::npos;
     bool read = false, write = false, create = false, truncate = false, append = false;
     switch (mode.empty() ? 'r' : mode[0]) {
@@ -453,7 +464,7 @@ int32_t cmd_open_file(rt::Cpu& c, Client& client, const Args& a) {
     }
     int32_t status = kOk;
     auto file = v->open(rel, write, create, truncate, status);
-    if (!file) return status;
+    if (!file) return status == kNotFound ? not_found(path) : status;
     const uint32_t h = g_next_handle++;
     OpenFile& f = g_files[h];
     f.volume = v;
@@ -528,9 +539,10 @@ int32_t cmd_truncate(rt::Cpu& c, Client&, const Args& a) {
 int32_t cmd_stat(rt::Cpu& c, Client& client, const Args& a) {
     Volume* v = nullptr;
     std::string rel;
-    if (!split(client.cwd, path_arg(c, a[0]), v, rel)) return kNotFound;
+    const std::string path = path_arg(c, a[0]);
+    if (!split(client.cwd, path, v, rel)) return not_found(path);
     const auto n = v->stat(rel);
-    if (!n) return kNotFound;
+    if (!n) return not_found(path);
     put_stat(a[1], *n);
     return kOk;
 }

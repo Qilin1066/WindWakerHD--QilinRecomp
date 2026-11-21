@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "assets.hpp"
 #include "bytes.hpp"
 #include "cfg.hpp"
 #include "decoder.hpp"
@@ -689,8 +690,10 @@ struct Program {
         word(0x800031A0, b(0x800031A0, 0x800031A4, true));
         word(0x800031A4, 0x7C6802A6);                     // mflr r3
         word(0x800031A8, 0x4E800020);
-        word(0x800031C0, li(3, 5));                       // reached only by the tail call
-        word(0x800031C4, 0x4E800020);
+        word(0x800031C0, 0x3C008000);                     // reached only by the tail call: lis r0,0x8000
+        word(0x800031C4, 0x300031CC);                     // addic r0,r0,0x31CC (Green Hills' way)
+        word(0x800031C8, 0x4E800020);
+        word(0x800031CC, 0x4E800020);                     // a function that is only a blr, after a blr
         word(0x800031D0, li(3, 6));                       // reached only through lis/addi
         word(0x800031D4, 0x4E800020);
         word(0x800031E0, li(3, 7));                       // reached only through a vtable in data
@@ -748,7 +751,8 @@ void test_cfg() {
     const std::vector<std::pair<uint32_t, Origin>> expected = {
         {0x80003100, Origin::Entry},   {0x80003140, Origin::Call},    {0x80003180, Origin::Call},
         {0x80003184, Origin::Call},    {0x800031A0, Origin::Call},    {0x800031C0, Origin::TailCall},
-        {0x800031D0, Origin::ImmPtr},  {0x800031E0, Origin::DataPtr}, {0x80003200, Origin::Gap},
+        {0x800031CC, Origin::ImmPtr},  {0x800031D0, Origin::ImmPtr},  {0x800031E0, Origin::DataPtr},
+        {0x80003200, Origin::Gap},
         {0x80003210, Origin::DataPtr}, {0x80003220, Origin::DataPtr}, {0x8000322C, Origin::TailCall},
         {0x80003240, Origin::DataPtr},
     };
@@ -777,6 +781,7 @@ void test_cfg() {
     CHECK(fs.at(0x80003180).falls_into == 0x80003184 && fs.at(0x80003180).insns.size() == 1);
     CHECK(fs.at(0x800031A0).calls.empty() && fs.at(0x800031A0).insns.size() == 3);
     CHECK(fs.at(0x800031E0).insns.size() == 3);
+    CHECK(fs.at(0x800031C0).insns.size() == 3 && fs.at(0x800031CC).insns.size() == 1);
     CHECK(fs.at(0x80003210).itails == (std::vector<uint32_t>{0x80003218}));
     CHECK(fs.at(0x80003220).tails == (std::set<uint32_t>{0x8000322C}) && fs.at(0x80003220).insns.size() == 2);
     CHECK(fs.at(0x80003240).itails == (std::vector<uint32_t>{0x80003248}));
@@ -786,10 +791,10 @@ void test_cfg() {
     const auto cov = cfg.coverage();
     CHECK(cov.size() == 1);
     if (cov.size() == 1) {
-        CHECK(cov[0].code == 51);
+        CHECK(cov[0].code == 53);
         CHECK(cov[0].dead == 4);  // 800031E8, the leftover blr at 80003228, the epilogue at 8000324C
         CHECK(cov[0].unknown == 0);
-        CHECK(cov[0].padding == 128 - 55);
+        CHECK(cov[0].padding == 128 - 57);
     }
     CHECK(cfg.to_json().contains("\"falls_into\": \"0x80003184\""));
     CHECK(percent(1, 3, 2) == "33.33%" && percent(2, 3, 0) == "67%" && percent(0, 0, 1) == "n/a");
@@ -1111,6 +1116,78 @@ void test_poll_loops() {
 
 }  // namespace
 
+void test_assets() {
+    using namespace qilin;
+    const auto be = [](std::vector<uint8_t>& v, uint32_t x, int n) {
+        for (int i = n - 1; i >= 0; --i) v.push_back(static_cast<uint8_t>(x >> (8 * i)));
+    };
+    const auto text = [](std::vector<uint8_t>& v, std::string_view s) { v.insert(v.end(), s.begin(), s.end()); };
+
+    // Yaz0: two literals, then eight bytes copied from two back ("abababababab"
+    // overlapping its own output); then the long form (N = 0: third byte + 0x12).
+    std::vector<uint8_t> y;
+    text(y, "Yaz0");
+    be(y, 10 + 19, 4);
+    be(y, 0, 4), be(y, 0, 4);
+    y.insert(y.end(), {0b11010000, 'a', 'b', 0x60, 0x01, 'x', 0x00, 0x00, 0x00});
+    auto out = assets::yaz0_decode(y);
+    CHECK(out && out->size() == 29);
+    if (out) {
+        CHECK(std::string(out->begin(), out->begin() + 10) == "ababababab");
+        CHECK((*out)[10] == 'x' && (*out)[28] == 'x' && (*out)[27] == 'x');
+    }
+    y.resize(y.size() - 2);  // cut short: an error, not a short result
+    CHECK(!assets::yaz0_decode(y));
+    std::vector<uint8_t> early;  // a copy from before the start
+    text(early, "Yaz0");
+    be(early, 4, 4), be(early, 0, 4), be(early, 0, 4);
+    early.insert(early.end(), {0x00, 0x20, 0x05});
+    CHECK(!assets::yaz0_decode(early));
+
+    // SARC, big-endian: two named files.
+    std::vector<uint8_t> sarc;
+    text(sarc, "SARC");
+    be(sarc, 0x14, 2), be(sarc, 0xFEFF, 2), be(sarc, 0x58 + 8, 4), be(sarc, 0x58, 4), be(sarc, 0x0100, 2), be(sarc, 0, 2);
+    text(sarc, "SFAT");
+    be(sarc, 0x0C, 2), be(sarc, 2, 2), be(sarc, 0x65, 4);
+    be(sarc, 0x1111, 4), be(sarc, 0x01000000, 4), be(sarc, 0, 4), be(sarc, 4, 4);
+    be(sarc, 0x2222, 4), be(sarc, 0x01000002, 4), be(sarc, 4, 4), be(sarc, 7, 4);
+    text(sarc, "SFNT");
+    be(sarc, 8, 2), be(sarc, 0, 2);
+    text(sarc, std::string_view("a.bin\0\0\0dir/b\0\0\0", 16));
+    CHECK(sarc.size() == 0x58);
+    text(sarc, "ABCDxyz");
+    sarc.push_back(0);
+    auto files = assets::sarc_files(sarc);
+    CHECK(files && files->size() == 2);
+    if (files && files->size() == 2) {
+        CHECK((*files)[0].name == "a.bin" && (*files)[0].hash == 0x1111);
+        CHECK(std::string((*files)[0].data.begin(), (*files)[0].data.end()) == "ABCD");
+        CHECK((*files)[1].name == "dir/b" && (*files)[1].data.size() == 3 && (*files)[1].data[0] == 'x');
+    }
+    sarc[0x3F] = 0x40;  // the second file's end past the archive
+    CHECK(!assets::sarc_files(sarc));
+
+    // Gfx2: a vertex program block of eight bytes, then the end.
+    std::vector<uint8_t> g;
+    text(g, "Gfx2");
+    be(g, 0x20, 4), be(g, 7, 4), be(g, 1, 4), be(g, 2, 4), be(g, 0, 4), be(g, 0, 4), be(g, 0, 4);
+    const auto block = [&](uint32_t type, uint32_t size) {
+        text(g, "BLK{");
+        be(g, 0x20, 4), be(g, 1, 4), be(g, 0, 4), be(g, type, 4), be(g, size, 4), be(g, 0, 4), be(g, 3, 4);
+        for (uint32_t i = 0; i < size; ++i) g.push_back(static_cast<uint8_t>(i));
+    };
+    block(assets::kGfx2VertexProgram, 8);
+    block(assets::kGfx2End, 0);
+    auto blocks = assets::gfx2_blocks(g);
+    CHECK(blocks && blocks->size() == 2);
+    if (blocks && blocks->size() == 2)
+        CHECK((*blocks)[0].type == assets::kGfx2VertexProgram && (*blocks)[0].data.size() == 8 && (*blocks)[0].index == 3);
+    g.resize(g.size() - 0x20);  // no end block
+    CHECK(!assets::gfx2_blocks(g));
+    CHECK(assets::magic(std::vector<uint8_t>{0x01, 'A', 'B', 'C'}) == "01414243");
+}
+
 int main() {
     test_sha256();
     test_decoder();
@@ -1123,6 +1200,7 @@ int main() {
     test_lift();
     test_fp();
     test_poll_loops();
+    test_assets();
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);
         return 1;
