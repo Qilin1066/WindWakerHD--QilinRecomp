@@ -317,7 +317,10 @@ struct Display::Impl {
     }
 
     void build_swapchain() {
-        vkDeviceWaitIdle(gpu.device);
+        {
+            const std::lock_guard q(queue_mutex());
+            vkDeviceWaitIdle(gpu.device);
+        }
         VkSurfaceCapabilitiesKHR caps;
         check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
         if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) die("the window's surface can't be drawn into");
@@ -536,7 +539,10 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
 Display::~Display() {
     Impl& d = *impl_;
     if (d.gpu.device) {
-        vkDeviceWaitIdle(d.gpu.device);
+        {
+            const std::lock_guard q(queue_mutex());
+            vkDeviceWaitIdle(d.gpu.device);
+        }
         d.staging.destroy(d.gpu);
         d.frame.destroy(d.gpu);
         d.staging2.destroy(d.gpu);
@@ -783,7 +789,10 @@ void Display::Impl::show(const Src& main, const Src* second) {
         si.signalSemaphoreInfoCount = 1;
         si.pSignalSemaphoreInfos = &signal;
     }
-    check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    {
+        const std::lock_guard q(queue_mutex());
+        check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    }
     if (d.window) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
@@ -796,7 +805,11 @@ void Display::Impl::show(const Src& main, const Src* second) {
         pid.swapchainCount = 1;
         pid.pPresentIds = &id;
         if (d.gpu.present_wait) pi.pNext = &pid;
-        const VkResult r = vkQueuePresentKHR(d.gpu.queue, &pi);
+        VkResult r;
+        {
+            const std::lock_guard q(queue_mutex());
+            r = vkQueuePresentKHR(d.gpu.queue, &pi);
+        }
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) d.need_rebuild = true;
         else check(r, "vkQueuePresentKHR");
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) d.waitable_id = id;
@@ -893,7 +906,10 @@ std::vector<uint8_t> Display::read_back() {
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbi;
-    check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    {
+        const std::lock_guard q(queue_mutex());
+        check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    }
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     const auto* p = static_cast<const uint8_t*>(out.mapped);
     std::vector<uint8_t> pixels(p, p + out.size);

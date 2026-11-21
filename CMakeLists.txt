@@ -434,7 +434,7 @@ add_test(NAME windwaker_settings_test COMMAND windwaker_settings_test)
 if(QILIN_HOST)
     # The window's part of the runtime: the settings file and menu (with the
     # host layer, SDL3, Dear ImGui).
-    add_library(windwaker_window STATIC windwaker/src/settings.cpp windwaker/src/menu.cpp)
+    add_library(windwaker_window STATIC windwaker/src/settings.cpp windwaker/src/menu.cpp windwaker/src/renderer.cpp)
     target_link_libraries(windwaker_window PUBLIC windwaker_cafe qilin_host qilin_imgui SDL3::SDL3-static)
     target_compile_options(windwaker_window PRIVATE ${windwaker_warnings})
     # Vulkan structures written {sType} with the rest zeroed, as in the host layer.

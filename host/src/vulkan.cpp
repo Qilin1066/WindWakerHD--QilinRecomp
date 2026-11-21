@@ -8,6 +8,11 @@
 
 namespace qilin::host {
 
+std::mutex& queue_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 void die(const char* format, ...) {
     std::fputs("windwakerhd: ", stderr);
     va_list args;

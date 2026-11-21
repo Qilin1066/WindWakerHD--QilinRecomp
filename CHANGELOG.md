@@ -10,10 +10,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A decoder for Latte's shader microcode (`recomp/src/latte.cpp`, from AMD's published R700 instruction set): `qilin assets --decode` decodes all 30,011 of the game's programs and counts the instructions they use; `--show` disassembles one.
 - The shader translation's first pass: Latte programs to SPIR-V (`latte_spirv.cpp`, over a SPIR-V builder of our own, `spirv.cpp`). `qilin assets --spirv <folder>` translates the game's programs: 30,008 of 30,011 become modules that `spirv-val` accepts (the other 3 use loops, not yet translated). Not yet used for drawing.
 - The console's standard system font (`OSGetSharedData`), which the game decodes at start: Noto Sans (SIL Open Font Licence 1.1) stands in for it, fetched by CMake at a pinned commit and embedded. Without a font the game made NaNs from its metrics.
+- The renderer's first part (`renderer.cpp`): the game's colour and depth buffers become Vulkan images, and their clears, surface copies and copies to the television's and the GamePad's pictures are carried out on the GPU, the window showing the results. Draws are next.
 - The software keyboard (naming Link, writing a Tingle Bottle) is the player's keyboard: a box over the game shows the game's hint and the text as it's typed, within the game's length; Enter gives it to the game, Esc cancels. Typing goes through SDL's text input, so a tablet's on-screen keyboard and input methods work. Before, the game stopped there.
 - `QILIN_FP_NAN_TRAP` (a CMake option, off by default): lifted code calls `qilin::rt::fp::new_nan()` wherever it makes a NaN from operands that aren't, for a debugger to stop on.
 
 ### Fixed
+- GX2's calls copy the structures they're given (colour and depth buffers, surfaces, textures, samplers, shaders) when they're called, as the console's GX2 does: the game passes some from its stack, and by the swap they were gone.
 - Threads start with the paired-single quantisation registers GQR2-5 in the fast-cast formats (u8, u16, s8, s16). The game's cloth simulation loads 16-bit angles through GQR3 on a thread that never sets it; with zero there it read floats, diverged, and the title's scene stopped on a NaN. With this the title runs.
 - A DSP ADPCM voice's current offset is never left on a frame's header (it steps to the next frame's first sample at once), as a program reading it expects; the sound test caught it on macOS.
 

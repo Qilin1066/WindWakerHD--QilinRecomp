@@ -11,6 +11,7 @@
 #include <volk.h>
 
 #include <cstdint>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -18,6 +19,11 @@
 namespace qilin::host {
 
 [[noreturn]] void die(const char* format, ...);
+
+// The one queue is used from more than one thread (the window's on the main
+// thread, a renderer's on the program's): every vkQueueSubmit*,
+// vkQueuePresentKHR, vkQueueWaitIdle and vkDeviceWaitIdle holds this.
+std::mutex& queue_mutex();
 void check(VkResult r, const char* what);  // dies with the call's name and the error
 
 struct Gpu {
