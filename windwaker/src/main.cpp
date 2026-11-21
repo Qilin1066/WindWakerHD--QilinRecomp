@@ -36,13 +36,18 @@ int main(int argc, char** argv) {
                   argv[1], rpx->sha256.c_str(), gen::kProgram.sha256);
 
     rt::init(gen::kProgram);
+    const windwaker::Loaded loaded = windwaker::load_program(*rpx);
     windwaker::provide_cafe();
     if (const char* list = std::getenv("QILIN_LIST_UNPROVIDED"); list && *list && *list != '0') {
         const unsigned n = rt::unprovided([](const rt::ImportEntry& e) { rt::log("  not provided yet: %s (%s)", e.name, e.library); });
         rt::log("%u imported functions have no native code yet", n);
     }
-    const windwaker::Loaded loaded = windwaker::load_program(*rpx);
-    const uint32_t result = windwaker::run_program(*rpx, loaded);
+    // Data the program imports is read where it stands, with no call to stop
+    // at: every value must be there before the program starts.
+    if (const unsigned n = rt::unprovided_data([](const rt::ImportEntry& e) { rt::log("  no value yet for data %s (%s)", e.name, e.library); }))
+        rt::fatal(nullptr, "the program imports %u variables the runtime has no value for (above)", n);
+    const uint32_t result = windwaker::run_program(loaded);
     rt::log("the program returned %u", result);
-    return static_cast<int>(result & 0xFF);
+    std::fflush(nullptr);
+    std::_Exit(static_cast<int>(result & 0xFF));  // other guest threads may still run: no static destructors
 }

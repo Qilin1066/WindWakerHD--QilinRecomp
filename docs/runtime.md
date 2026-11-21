@@ -1,6 +1,6 @@
 # Runtime
 
-What runs the lifted program: the guest machine (`runtime/`), and the game's executable built around it (`windwaker/`). v0.2.0 has the skeleton: a program is loaded, started and can print. There are no threads, heaps, files, graphics, sound or input yet, and the settings menu comes with the window (roadmap step 5).
+What runs the lifted program: the guest machine (`runtime/`), and the game's executable built around it (`windwaker/`). As of v0.3.0 a program is loaded, gets its heaps, runs threads on three cores with Cafe OS's scheduling rules and synchronisation objects, sets alarms and prints. There are no files, graphics, sound or input yet, and the settings menu comes with the window (roadmap step 5).
 
 ## The guest machine (`runtime/`)
 
@@ -15,18 +15,53 @@ Built by `cmake -DQILIN_GAME=<your copy>`: `qilin lift` writes the game's code a
 
 - `boot.*`: the executable's sections are copied to their linked addresses, so none of its relocations needs applying. The main thread gets a stack of the size the file information asks for.
 - `guest_format.*`: `printf` for format strings and arguments in the guest, read as the PowerPC EABI passes them (register pairs for 64-bit integers, doubles in `f1`–`f8`, the stack after that, and `va_list`). An unsupported conversion stops the runtime.
-- `coreinit.cpp`: the first native functions.
+- `coreinit.cpp`: debug output and clocks; `provide_cafe()` registers every file's table.
+- `kernel.*`: the scheduler and the thread functions; `sync.cpp`: the synchronisation objects; `alarm.cpp`: alarms; `memory.*`: the address map and the heaps.
+
+### Memory
+
+| Range | What |
+|---|---|
+| `0x01000000`–`0x01FF0000` | the runtime's own guest memory: the main thread's `OSThread` and stack, the system threads' stacks, `OSAllocFromSystem`'s heap (4 MB) |
+| `0x01FF0000`–`0x01FF8000` | addresses that call native functions (the default heap's allocator, which coreinit hands a program through variables) |
+| `0x02000000`– | the program's code, as linked; its function imports after it |
+| MEM2, from 64 KB below the program's data to `0x50000000` | the program's data, as linked, and the default heap (`OSGetMemBound(OS_MEM2)`) |
+| `0xE0000000`, 40 MB | the foreground bucket |
+| `0xF4000000`, 32 MB | MEM1 |
+
+The console's loader allocates a program's data from the default heap. Here the data stays at its linked address (no relocation is applied) and is taken out of whichever heap covers it, so the heap never hands it out. A program that exports `__preinit_user` makes its own heaps there (it is called with the three base heap handles to fill in); otherwise the runtime makes Cafe OS's defaults: an expanded heap over MEM2 and frame heaps over MEM1 and the foreground bucket.
+
+The heaps are native: their bookkeeping is on the host, but each lives in the guest memory it was given, with a header of Cafe OS's size and the fields a program might read (tag, data start and end, flags), and each block of an expanded heap is preceded by a block header's worth of space. So the sizes a program sees free come out as the console's would, to within those headers. Frame heaps record their states in their own memory (16 bytes each), as on the console. Variables a program imports (`MEMAllocFromDefaultHeap` and its siblings) are written where the program reads them, the import's own slot; one with no value stops the program before it starts.
+
+The cache operations change nothing a program can see (the host's memory is coherent, and the GPU's work will read and write guest memory itself), except `DCZeroRange`, which zeroes.
+
+### Threads
+
+Each guest thread is a host thread with a 16 MB stack (lifted code nests as deeply as the guest's). Each of the three guest cores is a token: a thread runs guest code only while it holds a core its affinity allows; waiting, sleeping and yielding give it up, to the highest-priority ready thread that may take it (the longest waiting among equals). A thread of higher priority made ready on a busy core takes it at that core's next switch point: before and after every call into Cafe OS, and at the back edge of every poll loop. So the rules a program can see hold: two threads that share a core never run at once, a better thread resumed or woken on the caller's core runs before the call returns, and a thread with interrupts disabled is not preempted. Not modelled: preemption inside a program's own code between those points, run quanta, and priority inheritance through mutexes.
+
+- Threads: create (suspended), resume, suspend (itself, or one not yet started), join, detach, exit (unwinding the guest's stack), priority, affinity, names, the 16 thread-specific values, the cleanup callback (on the thread, as it ends) and the deallocator (after it ends, on a stack of the runtime's since it may free the thread's own; joiners are woken after it). The `OSThread` gets its tags, state, attributes, priority, stack bounds, entry and exit value as Cafe OS lays them out.
+- Mutexes and fast mutexes (recursive, owner-checked), condition variables (`OSSignalCond` wakes every waiter), events (manual and automatic), semaphores, message queues (in the guest's own array), spin locks (the uninterruptible kind disables interrupts while held).
+- Alarms: one-shot and periodic, cancelled singly or by group, waited for. A host timer thread watches the deadlines; each core has a handler thread of the runtime's at a priority above any a program can give, which runs the callback at that core's next switch point.
+- **The hang report**: when every guest thread waits and nothing outside the guest (a timed wait, a sleep, an alarm) will wake one, the program would hang on the console; the runtime stops instead, listing each thread and what it waits for.
+- Unconfirmed: the timeout of `OSWaitEventWithTimeout` and `OSTryAcquireSpinLockWithTimeout` is taken as nanoseconds.
 
 | Library | Provided |
 |---|---|
-| `coreinit` | `OSReport`, `OSVReport` (to the log, as `[game] ...`); `OSPanic`, `OSFatal` (stop, with the game's message); `OSGetSystemTick`, `OSGetSystemTime`, `OSGetTick`, `OSGetTime` (the 62,156,250 Hz timer: a quarter of the 248.625 MHz bus clock; the calendar clock counts from 2000) |
+| `coreinit` | debug output (`OSReport`, `OSVReport`, `OSPanic`, `OSFatal`), clocks (`OSGetTime`, `OSGetSystemTime`, `OSGetTick`, `OSGetSystemTick`; 62,156,250 Hz, a quarter of the 248.625 MHz bus clock; the calendar from 2000), 32 thread functions, 44 for synchronisation, 10 for alarms, 55 for memory, heaps and caches (each file's table lists them) |
 
 ## Checks
 
-- `qilin_program_hello` (CI): a test program written as an RPX, lifted, built and run exactly as the game is; it must print an integer, a string and a double through `OSReport`, the sum from a counted loop, and return 7.
-- `qilin_program_missing` (CI): the same program calling a function nothing provides must stop, naming the function, its library and the caller.
-- `windwaker_format_test` (CI): the formatter's argument passing, against hand-placed registers, stack and `va_list`.
+All in CI on the six configurations:
+
+- `qilin_program_hello`, `qilin_program_missing`: a hand-assembled program, lifted, built and run as the game is; it prints through `OSReport` and returns 7, or stops naming the function nothing provides.
+- `qilin_cprog_threads`: a C program compiled for the 750 (`tools/testprog`) checking the scheduling rules above (a better thread resumed on the caller's core runs before the resume returns, a worse one only once the caller waits, equal priorities take turns only by yielding, interrupts off holds a better thread back), mutexes, `lwarx`/`stwcx.` and fast mutexes across three cores (9,000, 60,000 and 6,000 increments with none lost), condition variables, both kinds of event, semaphores, message queues, thread-specific values, cleanup and deallocator callbacks, one-shot and periodic alarms, sleeping. Run 200 times here, and 100 times pinned to a single host CPU, with no failure.
+- `qilin_cprog_heaps`: the address map, the program's data, the default heap's functions, expanded heaps (head and tail, alignment, merging, resizing, zeroing), frame heaps (states), unit heaps, the system allocator, the cache operations.
+- `qilin_cprog_preinit`: a program that makes its own heaps in `__preinit_user`, with its data kept out of them.
+- `qilin_cprog_hang`: a program that would hang must be stopped with the report.
+- `windwaker_format_test`: the formatter's argument passing.
+
+The C programs are committed as RPX files (`windwaker/tests/programs/`) beside their sources; CI rebuilds them with a pinned zig and fails if they differ. They are built by our own ELF-to-RPX converter (`tools/testprog/build.py`): code at `0x02000000` with the function imports right after it, so a call reaches its import directly, and the data imports after the data.
 
 ## Next
 
-In the order the game will ask for them (each stop names the next): the start-up code's needs from `coreinit` (the default heap and the memory API, threads and the scheduler on three host threads, mutexes and the rest, files through the game's content), then `gx2`, `vpad`, `sndcore2`, `nn_save`. The design decisions are in `roadmap-and-design-targets.md`.
+In the order the game will ask for them (each stop names the next): the rest of the start-up code's needs (`OSDynLoad`, thread-local storage for the Green Hills compiler's runtime, the file system over the game's content), then `gx2`, `vpad`, `sndcore2`, `nn_save`. The design decisions are in `roadmap-and-design-targets.md`.

@@ -117,6 +117,11 @@ public:
     // Decoded word at a text address (invalid outside text).
     ppc::Insn insn(uint32_t a) const;
     bool in_text(uint32_t a) const;
+    // A function the program imports from Cafe OS (a call to it is known, and isn't lifted).
+    bool imported_function(uint32_t a) const {
+        const ImageImport* m = image_.import_at(a);
+        return m && !m->data;
+    }
     // Does execution never continue past this instruction?
     static bool is_terminator(const ppc::Insn& in);
 

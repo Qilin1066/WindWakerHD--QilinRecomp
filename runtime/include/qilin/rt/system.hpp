@@ -63,6 +63,28 @@ void provide(std::span<const NativeEntry> natives);
 // The imports that have no native function yet, for a report at start-up.
 unsigned unprovided(void (*each)(const ImportEntry&));
 
+// Data the program imports (a variable of a Cafe OS library). Its import's
+// address stands for the variable: the program reads it there, because no
+// relocation is applied (the program sits at its linked address). So the
+// value is written at that address, which must be mapped; at most 8 bytes
+// (an import's slot). False if the program doesn't import it.
+bool provide_data(const char* library, const char* name, std::span<const uint8_t> value);
+bool provide_data_u32(const char* library, const char* name, uint32_t value);
+// The data imports with no value yet: before the program starts, any is an error.
+unsigned unprovided_data(void (*each)(const ImportEntry&));
+
+// A guest address that, called, runs a native function: for function pointers
+// the runtime gives the program (the default heap's allocator in a variable
+// it imports, say). Such addresses lie in [kNativeBase, kNativeEnd), where
+// nothing else is; at most 4096 of them.
+inline constexpr uint32_t kNativeBase = 0x01FF0000u, kNativeEnd = 0x01FF8000u;
+uint32_t native_address(Native fn, const char* name);
+
+// Called before and after every native function the program imports, on the
+// calling thread (a scheduler's preemption point).
+using NativeHook = void (*)(Cpu&);
+void set_native_hooks(NativeHook before, NativeHook after);
+
 // Lifted poll loops (a branch back over only loads and compares) call this on
 // every pass, with the registers written back. Without one, they spin.
 using IdleHook = void (*)(Cpu&);

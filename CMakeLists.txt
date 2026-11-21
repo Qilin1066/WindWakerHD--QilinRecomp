@@ -7,7 +7,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WindWakerHDQilinRecomp VERSION 0.2.0 LANGUAGES C CXX)
+project(WindWakerHDQilinRecomp VERSION 0.3.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -171,7 +171,8 @@ endif()
 
 # ---- The game's runtime: everything in windwakerhd but the code lifted from the RPX ----
 set(windwaker_runtime_sources windwaker/src/main.cpp windwaker/src/boot.cpp windwaker/src/coreinit.cpp
-    windwaker/src/guest_format.cpp)
+    windwaker/src/guest_format.cpp windwaker/src/kernel.cpp windwaker/src/sync.cpp windwaker/src/alarm.cpp
+    windwaker/src/memory.cpp)
 
 # An executable from a Wii U program: `qilin lift` turns its RPX into C++ at
 # build time (into the build tree, never the source tree), and the runtime is
@@ -230,6 +231,21 @@ set_tests_properties(qilin_program_hello PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "answer 42, hello, 2\\.50(.|\n)*sum 55(.|\n)*the program returned 7")
 set_tests_properties(qilin_program_missing PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "no native code yet for OSNotThereYet \\(coreinit\\), called from 02000030")
+
+# C programs compiled for the Wii U's CPU (tools/testprog: sources, and how
+# the RPX files were made), each checking a part of Cafe OS as the runtime
+# provides it. Each prints "<name>: all passed", or a FAIL line per check.
+foreach(name threads heaps preinit)
+    qilin_add_program(qilin_cprog_${name} ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/${name}.rpx 1)
+    add_test(NAME qilin_cprog_${name} COMMAND qilin_cprog_${name} ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/${name}.rpx)
+    set_tests_properties(qilin_cprog_${name} PROPERTIES TIMEOUT 60
+        PASS_REGULAR_EXPRESSION "${name}: all passed" FAIL_REGULAR_EXPRESSION "FAIL|crashed|internal error")
+endforeach()
+# A program that would hang on the console must be stopped, naming the waits.
+qilin_add_program(qilin_cprog_hang ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/hang.rpx 1)
+add_test(NAME qilin_cprog_hang COMMAND qilin_cprog_hang ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/hang.rpx)
+set_tests_properties(qilin_cprog_hang PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "every guest thread is waiting(.|\n)*for OSLockMutex(.|\n)*for OSWaitEvent")
 
 # The guest printf formatter.
 add_executable(windwaker_format_test windwaker/tests/format_test.cpp windwaker/src/guest_format.cpp)

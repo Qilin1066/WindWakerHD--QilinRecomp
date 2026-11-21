@@ -5,6 +5,8 @@
 *.wup
 *.iso
 *.rpx
+# ...except the runtime's own test programs, built from tools/testprog.
+!/windwaker/tests/programs/*.rpx
 *.rpl
 *.elf
 *.7z
