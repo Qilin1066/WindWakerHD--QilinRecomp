@@ -2,6 +2,18 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.6.0] - 2026-11-21
+
+The file system.
+
+### Added
+- coreinit's file system (`windwaker/src/fs.cpp`): files and folders on the title's volumes (`/vol/content`, `/vol/code`, `/vol/meta`, read from the player's `.wua` or a dump's folder) and a save volume (`/vol/save`, a folder in the data folder); names in any case; current folders; every call in its synchronous and asynchronous form, the latter reporting to a callback on the runtime's I/O thread or as a message. Errors a program doesn't handle stop it, naming the call and the path.
+- `qilin`'s title lookup also gives where the title's files are (`open_game_files`).
+- Tests: a C program uses the file system on a small test title, both as a dump's folder and packed as a `.wua` (`pack_wua`, a packer for the tests).
+
+### Changed
+- The game's runtime is built once, as libraries, and linked into each program: only `main.cpp` and the lifted code are built per program, so a build compiles the runtime once rather than once per test program.
+
 ## [0.5.0] - 2026-11-21
 
 The GamePad's input.

@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "cafe.hpp"
+#include "fs.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/system.hpp"
 
@@ -470,6 +471,23 @@ bool receive(rt::Cpu& c, bool peek, const char* function) {
 }
 void OSReceiveMessage(rt::Cpu& c) { c.r[3] = receive(c, false, "OSReceiveMessage"); }
 void OSPeekMessage(rt::Cpu& c) { c.r[3] = receive(c, true, "OSPeekMessage"); }
+
+}  // namespace
+
+bool post_message(uint32_t a, uint32_t message) {
+    auto lk = kernel::lock();
+    const auto it = g_queues.find(a);
+    if (it == g_queues.end()) rt::fatal(nullptr, "a message posted to %08X, which was never initialised as a queue", a);
+    Queue& q = it->second;
+    if (q.used == q.size) return false;
+    std::memcpy(rt::guest_ptr(q.messages + ((q.first + q.used) % q.size) * 16), rt::guest_ptr(message), 16);
+    ++q.used;
+    put_indices(a, q);
+    kernel::wake_one(q.receivers);
+    return true;
+}
+
+namespace {
 
 const rt::NativeEntry kSync[] = {
     {"coreinit", "OSInitMutex", OSInitMutex},

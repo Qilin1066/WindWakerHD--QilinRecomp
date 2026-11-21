@@ -7,7 +7,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WindWakerHDQilinRecomp VERSION 0.5.0 LANGUAGES C CXX)
+project(WindWakerHDQilinRecomp VERSION 0.6.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -242,17 +242,28 @@ if(Python3_FOUND)
 endif()
 
 # ---- The game's runtime: everything in windwakerhd but the code lifted from the RPX ----
-set(windwaker_runtime_sources windwaker/src/main.cpp windwaker/src/boot.cpp windwaker/src/coreinit.cpp
+# Built once, as libraries, and linked into every program (the game and the
+# test programs): only main.cpp and the lifted code are built per program.
+set(windwaker_warnings "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-;/utf-8;$<$<BOOL:${QILIN_WERROR}>:/WX>,-Wall;-Wextra;-Wpedantic;-Wshadow;$<$<BOOL:${QILIN_WERROR}>:-Werror>>")
+add_library(windwaker_cafe STATIC windwaker/src/boot.cpp windwaker/src/coreinit.cpp
     windwaker/src/guest_format.cpp windwaker/src/kernel.cpp windwaker/src/sync.cpp windwaker/src/alarm.cpp
-    windwaker/src/memory.cpp windwaker/src/input.cpp windwaker/src/vpad.cpp)
-
-# With the window: the settings file and menu (and the host layer, SDL3, Dear ImGui).
-set(windwaker_window_sources windwaker/src/settings.cpp windwaker/src/menu.cpp)
+    windwaker/src/memory.cpp windwaker/src/input.cpp windwaker/src/vpad.cpp windwaker/src/fs.cpp)
+target_include_directories(windwaker_cafe PUBLIC windwaker/src host/include)
+target_link_libraries(windwaker_cafe PUBLIC qilin_rt qilin_game)
+target_compile_options(windwaker_cafe PRIVATE ${windwaker_warnings})
+if(WIN32)
+    target_link_libraries(windwaker_cafe PUBLIC winmm)
+endif()
+if(MSVC)
+    target_compile_definitions(windwaker_cafe PUBLIC _CRT_SECURE_NO_WARNINGS)
+endif()
 
 # An executable from a Wii U program: `qilin lift` turns its RPX into C++ at
 # build time (into the build tree, never the source tree), and the runtime is
 # built around that. `game` is the .rpx, a dump's folder or a .wua; `files` is
-# how many source files the lifted code is spread over.
+# how many source files the lifted code is spread over. WINDOW: with the
+# window and the settings menu (windwaker_window, made below when the host
+# layer is built).
 function(qilin_add_program target game files)
     cmake_parse_arguments(PARSE_ARGV 3 arg "WINDOW" "" "")
     set(gen ${CMAKE_CURRENT_BINARY_DIR}/${target}-generated)
@@ -272,31 +283,17 @@ function(qilin_add_program target game files)
         COMMAND qilin lift ${game} -o ${gen} --files ${files}
         DEPENDS qilin ${game} ${arg_UNPARSED_ARGUMENTS}
         COMMENT "Lifting ${target}'s executable to C++")
-    set(sources ${windwaker_runtime_sources})
-    if(arg_WINDOW)
-        list(APPEND sources ${windwaker_window_sources})
-    endif()
-    add_executable(${target} ${sources} ${gen_sources})
-    target_include_directories(${target} PRIVATE windwaker/src host/include ${gen})
-    target_link_libraries(${target} PRIVATE qilin_rt qilin_game)
+    add_executable(${target} windwaker/src/main.cpp ${gen_sources})
+    target_include_directories(${target} PRIVATE ${gen})
+    target_link_libraries(${target} PRIVATE windwaker_cafe)
     target_compile_definitions(${target} PRIVATE QILIN_GAME_NAME="${target}" WINDWAKERHD_VERSION="${PROJECT_VERSION}")
     if(arg_WINDOW)
-        target_link_libraries(${target} PRIVATE qilin_host qilin_imgui SDL3::SDL3-static)
+        target_link_libraries(${target} PRIVATE windwaker_window)
         target_compile_definitions(${target} PRIVATE QILIN_WINDOW=1)
-        # Vulkan structures written {sType} with the rest zeroed, as in the host layer.
-        if(NOT MSVC)
-            set_source_files_properties(windwaker/src/menu.cpp TARGET_DIRECTORY ${target}
-                PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic;-Wshadow;-Wno-missing-field-initializers;$<$<BOOL:${QILIN_WERROR}>:-Werror>")
-        endif()
     endif()
-    # Our own sources get the warning set; the lifter's output doesn't (unused labels and locals).
-    set_source_files_properties(${windwaker_runtime_sources}
-        PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-;/utf-8;$<$<BOOL:${QILIN_WERROR}>:/WX>,-Wall;-Wextra;-Wpedantic;-Wshadow;$<$<BOOL:${QILIN_WERROR}>:-Werror>>")
-    if(WIN32)
-        target_link_libraries(${target} PRIVATE winmm)
-    endif()
+    # main.cpp gets the warning set; the lifter's output doesn't (unused labels and locals).
+    set_source_files_properties(windwaker/src/main.cpp TARGET_DIRECTORY ${target} PROPERTIES COMPILE_OPTIONS "${windwaker_warnings}")
     if(MSVC)
-        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
         set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "/w;/bigobj")
         # Lifted code calls nest as deeply as the guest's: a large host stack.
         target_link_options(${target} PRIVATE /STACK:16777216)
@@ -333,6 +330,33 @@ foreach(name threads heaps preinit vpad)
     set_tests_properties(qilin_cprog_${name} PROPERTIES TIMEOUT 60
         PASS_REGULAR_EXPRESSION "${name}: all passed" FAIL_REGULAR_EXPRESSION "FAIL|crashed|internal error")
 endforeach()
+# The file system, over a test title's files as a dump's folder and as a .wua
+# (packed here, from windwaker/tests/fs-title and the program).
+add_executable(pack_wua windwaker/tests/pack_wua.cpp)
+target_link_libraries(pack_wua PRIVATE qilin_warnings)
+set(fs_title ${CMAKE_CURRENT_BINARY_DIR}/fs-title)
+set(fs_title_name 0005000010FFFF00_v0)
+file(GLOB_RECURSE fs_title_files CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/fs-title/*)
+add_custom_command(OUTPUT ${fs_title}/code/fs.rpx ${CMAKE_CURRENT_BINARY_DIR}/fs-title.wua
+    COMMAND ${CMAKE_COMMAND} -E rm -rf ${fs_title}
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/fs-title ${fs_title}
+    COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/fs.rpx ${fs_title}/code/fs.rpx
+    COMMAND pack_wua ${fs_title} ${fs_title_name} ${CMAKE_CURRENT_BINARY_DIR}/fs-title.wua
+    DEPENDS pack_wua ${fs_title_files} ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/fs.rpx
+    COMMENT "the file system test's title")
+add_custom_target(fs_title ALL DEPENDS ${fs_title}/code/fs.rpx ${CMAKE_CURRENT_BINARY_DIR}/fs-title.wua)
+qilin_add_program(qilin_cprog_fs ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/fs.rpx 1)
+foreach(form folder wua)
+    if(form STREQUAL folder)
+        set(game ${fs_title})
+    else()
+        set(game ${CMAKE_CURRENT_BINARY_DIR}/fs-title.wua)
+    endif()
+    add_test(NAME qilin_cprog_fs_${form} COMMAND qilin_cprog_fs ${game})
+    set_tests_properties(qilin_cprog_fs_${form} PROPERTIES TIMEOUT 60
+        ENVIRONMENT "WINDWAKERHD_SAVE_DIR=${CMAKE_CURRENT_BINARY_DIR}/fs-saves-${form}"
+        PASS_REGULAR_EXPRESSION "fs: all passed" FAIL_REGULAR_EXPRESSION "FAIL|crashed|internal error")
+endforeach()
 # A program that would hang on the console must be stopped, naming the waits.
 qilin_add_program(qilin_cprog_hang ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/hang.rpx 1)
 add_test(NAME qilin_cprog_hang COMMAND qilin_cprog_hang ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/hang.rpx)
@@ -349,6 +373,15 @@ add_test(NAME windwaker_settings_test COMMAND windwaker_settings_test)
 # built (not run: CI has no display), so the window's code is compiled on
 # every platform.
 if(QILIN_HOST)
+    # The window's part of the runtime: the settings file and menu (with the
+    # host layer, SDL3, Dear ImGui).
+    add_library(windwaker_window STATIC windwaker/src/settings.cpp windwaker/src/menu.cpp)
+    target_link_libraries(windwaker_window PUBLIC windwaker_cafe qilin_host qilin_imgui SDL3::SDL3-static)
+    target_compile_options(windwaker_window PRIVATE ${windwaker_warnings})
+    # Vulkan structures written {sType} with the rest zeroed, as in the host layer.
+    if(NOT MSVC)
+        target_compile_options(windwaker_window PRIVATE -Wno-missing-field-initializers)
+    endif()
     qilin_add_program(qilin_program_windowed ${CMAKE_CURRENT_BINARY_DIR}/test_hello.rpx 1 WINDOW)
     # A program that runs until it's closed, for trying the window and the menu by hand:
     # qilin_program_idle windwaker/tests/programs/idle.rpx

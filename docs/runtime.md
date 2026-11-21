@@ -35,6 +35,21 @@ Checked by hand (not in CI, which has no display): on a virtual X display with M
 - The rumble is on while a pattern is given (`VPADControlMotor`), on the controller, if the settings allow it; the pattern's own on and off isn't followed yet.
 - The battery reads full, the volume slider in the middle, no headphones and no microphone.
 
+### Files
+
+`fs.cpp` provides coreinit's file system (`FS*`, 57 functions: each call and its `…Async` form, and the client, command block and result functions) over four volumes:
+
+| Path | What | |
+|---|---|---|
+| `/vol/content`, `/vol/code`, `/vol/meta` | the title's own files, from the player's `.wua` (read through its block cache, one reader at a time) or a dump's folder | read-only |
+| `/vol/save` | the `save/` folder in the data folder (`WINDWAKERHD_SAVE_DIR`, or the temporary folder for the test programs) | read and write |
+
+- Names are matched without regard to case, as the console's file system does; a path relative to the client's current folder (`FSChangeDir`, starting at `/vol/content`) is resolved with `.` and `..`.
+- Every command does its work when called. An `…Async` call then reports it after it returns, as on the console: to the callback its `FSAsyncData` names, run on the runtime's own "app I/O" thread (priority 16), or as a message (`FS_CMD_ASYNC`, carrying the `FSAsyncResult`) on its message queue. The result is kept in the command block's last 0x40 bytes, which only the system uses.
+- An error is returned only if the call's error mask lets it through (`FS_STATUS_END` always is); any other stops the program naming the call, the path and the error, as the console stops with its error screen. A handle that isn't open, a path that runs out of memory or is over 639 bytes, or a buffer that isn't all memory stop it too.
+- Writing anywhere but `/vol/save` is a permission error, as on the console. Sizes and the free space are the host's; the stat's mode bits, owner and times are not filled in yet.
+- `nn_save`, which gives a program its paths under `/vol/save`, is still to do.
+
 ### Memory
 
 | Range | What |
@@ -76,10 +91,11 @@ All in CI on the six configurations:
 - `qilin_cprog_heaps`: the address map, the program's data, the default heap's functions, expanded heaps (head and tail, alignment, merging, resizing, zeroing), frame heaps (states), unit heaps, the system allocator, the cache operations.
 - `qilin_cprog_preinit`: a program that makes its own heaps in `__preinit_user`, with its data kept out of them.
 - `qilin_cprog_hang`: a program that would hang must be stopped with the report.
+- `qilin_cprog_fs_folder`, `qilin_cprog_fs_wua`: the file system on a small test title (`windwaker/tests/fs-title` with the program as its `code/`), once as a dump's folder and once packed as a `.wua` by `pack_wua` (ours, for the tests: every block stored uncompressed, which the format allows). Names in any case, reading across the archive's 64 KiB blocks, positions, folders listed, writing refused on the title's volumes; writing, appending, renaming and removing in the save folder, current folders; both ways of being told an asynchronous call's result.
 - `windwaker_format_test`: the formatter's argument passing.
 
 The C programs are committed as RPX files (`windwaker/tests/programs/`) beside their sources; CI rebuilds them with a pinned zig and fails if they differ. They are built by our own ELF-to-RPX converter (`tools/testprog/build.py`): code at `0x02000000` with the function imports right after it, so a call reaches its import directly, and the data imports after the data.
 
 ## Next
 
-In the order the game will ask for them (each stop names the next): the rest of the start-up code's needs (`OSDynLoad`, thread-local storage for the Green Hills compiler's runtime, the file system over the game's content), then `gx2`, `vpad`, `sndcore2`, `nn_save`. The design decisions are in `roadmap-and-design-targets.md`.
+In the order the game will ask for them (each stop names the next): the rest of the start-up code's needs (`OSDynLoad`, thread-local storage for the Green Hills compiler's runtime, `nn_save`, ProcUI), then `gx2` and `sndcore2`. The design decisions are in `roadmap-and-design-targets.md`.

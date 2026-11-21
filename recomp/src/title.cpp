@@ -19,12 +19,10 @@ bool ends_with_nocase(std::string_view s, std::string_view suffix) {
                       [](char x, char y) { return x == lower(y); });
 }
 
-// The .rpx of a .wua: <title>/code/<name>.rpx.
-std::expected<Rpx, std::string> from_wua(const fs::path& path, const std::string& title) {
-    auto wua = Wua::open(path);
-    if (!wua) return std::unexpected(wua.error());
+// The executable in a .wua: <title>/code/<name>.rpx, exactly one.
+std::expected<const Wua::Entry*, std::string> find_rpx(const Wua& wua, const std::string& title) {
     std::vector<const Wua::Entry*> found;
-    for (const Wua::Entry& e : wua->entries()) {
+    for (const Wua::Entry& e : wua.entries()) {
         if (!e.file || !ends_with_nocase(e.path, ".rpx")) continue;
         const size_t first = e.path.find('/'), last = e.path.rfind('/');
         if (first == e.path.npos || e.path.find('/', first + 1) != last) continue;  // not <title>/<folder>/<file>
@@ -38,12 +36,42 @@ std::expected<Rpx, std::string> from_wua(const fs::path& path, const std::string
         for (const Wua::Entry* e : found) list += "\n  " + e->path;
         return std::unexpected("more than one executable; choose its folder with --title:" + list);
     }
-    auto bytes = wua->read(*found[0]);
+    return found[0];
+}
+
+std::expected<Rpx, std::string> from_wua(const fs::path& path, const std::string& title) {
+    auto wua = Wua::open(path);
+    if (!wua) return std::unexpected(wua.error());
+    auto rpx = find_rpx(*wua, title);
+    if (!rpx) return std::unexpected(rpx.error());
+    auto bytes = wua->read(**rpx);
     if (!bytes) return std::unexpected(bytes.error());
     return Rpx::parse(*bytes);
 }
 
 }  // namespace
+
+std::expected<GameFiles, std::string> open_game_files(const fs::path& game, const std::string& title) {
+    GameFiles files;
+    std::error_code ec;
+    if (fs::is_directory(game, ec)) {
+        // The dump's folder, or its code/ folder.
+        files.folder = fs::is_directory(game / "code", ec) ? game : game.parent_path();
+        return files;
+    }
+    if (ends_with_nocase(game.string(), ".wua")) {
+        auto wua = Wua::open(game);
+        if (!wua) return std::unexpected(wua.error());
+        auto rpx = find_rpx(*wua, title);
+        if (!rpx) return std::unexpected(rpx.error());
+        files.title = (*rpx)->path.substr(0, (*rpx)->path.find('/'));
+        files.wua = std::make_shared<Wua>(std::move(*wua));
+        return files;
+    }
+    // The .rpx itself: its folder is code/, in a dump's folder.
+    files.folder = game.parent_path().parent_path();
+    return files;
+}
 
 std::expected<Rpx, std::string> load_game_rpx(const fs::path& game, const std::string& title) {
     std::error_code ec;

@@ -100,6 +100,7 @@ void provide_cafe() {
     provide_alarms();
     provide_memory();
     provide_vpad();
+    provide_fs();
 }
 
 }  // namespace windwaker
