@@ -210,12 +210,19 @@ inline double quiet(double d) { return from_bits(bits(d) | kQuiet); }
 // stop. Off, it costs nothing.
 #ifdef QILIN_FP_NAN_TRAP
 void new_nan();
+void new_inf();
 inline double default_nan() {
     new_nan();
     return from_bits(kDefaultNan);
 }
+// An infinite result from finite operands (a division by zero, an overflow).
+inline double check_inf(double r, double a, double b) {
+    if (std::isinf(r) && std::isfinite(a) && std::isfinite(b)) new_inf();
+    return r;
+}
 #else
 inline double default_nan() { return from_bits(kDefaultNan); }
+inline double check_inf(double r, double, double) { return r; }
 #endif
 
 // A NaN result: the first NaN operand, made quiet, else the default NaN.
@@ -257,19 +264,19 @@ QILIN_INLINE double fused(double a, double b, double c) {
 
 inline double add(double a, double b) {
     const double r = a + b;
-    return is_nan(r) ? nan2(a, b) : r;
+    return is_nan(r) ? nan2(a, b) : check_inf(r, a, b);
 }
 inline double sub(double a, double b) {
     const double r = a - b;
-    return is_nan(r) ? nan2(a, b) : r;
+    return is_nan(r) ? nan2(a, b) : check_inf(r, a, b);
 }
 inline double mul(double a, double b) {
     const double r = a * b;
-    return is_nan(r) ? nan2(a, b) : r;
+    return is_nan(r) ? nan2(a, b) : check_inf(r, a, b);
 }
 inline double div(double a, double b) {
     const double r = a / b;
-    return is_nan(r) ? nan2(a, b) : r;
+    return is_nan(r) ? nan2(a, b) : check_inf(r, a, b);
 }
 // a * c + b (or - b) with one rounding; NaNs looked at in the order a, b, c,
 // with b as it was before any negation.

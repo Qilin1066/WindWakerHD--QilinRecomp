@@ -46,6 +46,7 @@
 #include "decoder.hpp"
 #include "image.hpp"
 #include "latte.hpp"
+#include "latte_spirv.hpp"
 #include "lift.hpp"
 #include "rpx.hpp"
 #include "title.hpp"
@@ -80,7 +81,7 @@ int usage() {
                "  qilin lift    <game> -o <dir> [--files n]\n"
                "  qilin wua     <file.wua>\n"
                "  qilin extract <file.wua> -o <folder> [--only prefix]\n"
-               "  qilin assets  <content folder> [--list] [--check <QILIN_SHADER_DUMP folder>] [--decode] [--show <hash>]\n"
+               "  qilin assets  <content folder> [--list] [--check <QILIN_SHADER_DUMP folder>] [--decode] [--show <hash>] [--spirv <folder>]\n"
                "  qilin --version\n"
                "options: --title <folder in the .wua>\n");
     return 2;
@@ -88,7 +89,7 @@ int usage() {
 
 struct Args {
     std::string command, input;
-    std::optional<std::string> out, json, title, only, check, show;
+    std::optional<std::string> out, json, title, only, check, show, spirv;
     uint32_t base = 0, files = 0;
     bool list = false, decode = false;
 };
@@ -121,6 +122,7 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--only") a.only = value();
         else if (arg == "--check") a.check = value();
         else if (arg == "--show") a.show = value();
+        else if (arg == "--spirv") a.spirv = value();
         else if (arg == "--decode") a.decode = true;
         else if (arg == "--list") a.list = true;
         else if (arg == "--files") a.files = parse_u32(value());
@@ -538,12 +540,14 @@ int cmd_assets(const Args& a) {
     // it uses counted; --show <hash>: one program's disassembly.
     std::map<std::string, uint64_t> uses;
     std::map<std::string, std::string> decode_errors;  // the first program each error is seen in
-    size_t decoded = 0;
+    size_t decoded = 0, translated = 0;
+    std::map<std::string, size_t> translate_errors;  // --spirv: why programs weren't translated, and how many
+    if (a.spirv) fs::create_directories(*a.spirv);
     std::string shown;
     auto add_program = [&](const assets::Shader& sh) {
         const uint64_t h = fnv1a(sh.program);
         ++instances[static_cast<size_t>(sh.kind)];
-        if (!programs.emplace(h, sh.kind).second || (!a.decode && !a.show)) return;
+        if (!programs.emplace(h, sh.kind).second || (!a.decode && !a.show && !a.spirv)) return;
         const std::string name = std::format("{:016x}", h);
         auto p = latte::decode(sh.program);
         if (!p) {
@@ -552,6 +556,19 @@ int cmd_assets(const Args& a) {
         }
         ++decoded;
         if (a.show && *a.show == name) shown = latte::disassemble(*p);
+        if (a.spirv && sh.kind != assets::ShaderKind::Geometry) {
+            const auto stage = sh.kind == assets::ShaderKind::Vertex ? latte::Stage::Vertex : latte::Stage::Pixel;
+            const auto info = latte::shader_info(stage, sh.header.data(), sh.header.size(), sh.little_endian);
+            auto words = latte::to_spirv(*p, info);
+            if (!words) {
+                ++translate_errors[words.error()];
+                return;
+            }
+            ++translated;
+            const auto file = fs::path(*a.spirv) / std::format("{}.{}.spv", name, stage == latte::Stage::Vertex ? "vs" : "ps");
+            std::ofstream(file, std::ios::binary)
+                .write(reinterpret_cast<const char*>(words->data()), static_cast<std::streamsize>(words->size() * 4));
+        }
         for (const latte::Cf& cf : p->cf) ++uses[std::format("CF {}", latte::cf_name(cf))];
         for (const latte::Clause& c : p->clauses) {
             for (const latte::AluGroup& g : c.alu)
@@ -643,6 +660,10 @@ int cmd_assets(const Args& a) {
         std::println("\ndecoded {} of {} distinct programs; {} kinds of error", decoded, programs.size(), decode_errors.size());
         for (const auto& [e, first] : decode_errors) std::println("  {} (first in {})", e, first);
         for (const auto& [what, n] : uses) std::println("  {:<28} {:>9}", what, n);
+    }
+    if (a.spirv) {
+        std::println("\ntranslated {} programs to SPIR-V in {}; not yet: {}", translated, *a.spirv, programs.size() - translated);
+        for (const auto& [e, n] : translate_errors) std::println("  {:>6}  {}", n, e);
     }
     if (a.show) {
         if (shown.empty()) errors.push_back(std::format("{}: no such program (or it doesn't decode)", *a.show));

@@ -181,8 +181,10 @@ add_library(qilin_core STATIC
     recomp/src/idle.cpp
     recomp/src/image.cpp
     recomp/src/latte.cpp
+    recomp/src/latte_spirv.cpp
     recomp/src/lift.cpp
     recomp/src/rpx_json.cpp
+    recomp/src/spirv.cpp
 )
 target_include_directories(qilin_core PUBLIC recomp/src)
 target_link_libraries(qilin_core PUBLIC qilin_game PRIVATE qilin_warnings)
@@ -203,6 +205,14 @@ add_executable(qilin_tests recomp/tests/tests.cpp)
 target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)
 qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# With spirv-val about, the module the unit test translates is validated too.
+find_program(QILIN_SPIRV_VAL spirv-val)
+if(QILIN_SPIRV_VAL)
+    add_test(NAME qilin_spirv_module COMMAND ${CMAKE_COMMAND} -E env QILIN_SPIRV_TEST_OUT=${CMAKE_CURRENT_BINARY_DIR}/test.spv
+             $<TARGET_FILE:qilin_tests>)
+    add_test(NAME qilin_spirv_valid COMMAND ${QILIN_SPIRV_VAL} --target-env vulkan1.3 ${CMAKE_CURRENT_BINARY_DIR}/test.spv)
+    set_tests_properties(qilin_spirv_valid PROPERTIES DEPENDS qilin_spirv_module)
+endif()
 # qilin's exit codes: a usage error is 2, a missing file 1, the version 0.
 add_test(NAME qilin_version COMMAND qilin --version)
 add_test(NAME qilin_missing_file COMMAND qilin info no-such-file.rpx)
@@ -251,7 +261,36 @@ endif()
 # Built once, as libraries, and linked into every program (the game and the
 # test programs): only main.cpp and the lifted code are built per program.
 set(windwaker_warnings "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-;/utf-8;$<$<BOOL:${QILIN_WERROR}>:/WX>,-Wall;-Wextra;-Wpedantic;-Wshadow;$<$<BOOL:${QILIN_WERROR}>:-Werror>>")
-add_library(windwaker_cafe STATIC windwaker/src/boot.cpp windwaker/src/coreinit.cpp
+# The console's standard system font (OSGetSharedData) is Nintendo's, in the
+# console's own files: the game asks for it at start and decodes it as
+# TrueType. Noto Sans (SIL Open Font Licence 1.1) stands in for it, fetched
+# here, pinned, and embedded in the runtime. QILIN_SYSTEM_FONT=<file.ttf>
+# uses another (or a copy, building offline).
+set(QILIN_SYSTEM_FONT "" CACHE FILEPATH "The TrueType font given as the console's standard system font (default: Noto Sans, fetched)")
+if(QILIN_SYSTEM_FONT)
+    set(qilin_font ${QILIN_SYSTEM_FONT})
+else()
+    set(qilin_font ${CMAKE_CURRENT_BINARY_DIR}/_deps/NotoSans-Regular.ttf)
+    if(NOT EXISTS ${qilin_font})
+        file(DOWNLOAD
+            https://raw.githubusercontent.com/notofonts/notofonts.github.io/ab2c1e2157930e8c211d6e26f52f68e6d52f02ad/fonts/NotoSans/hinted/ttf/NotoSans-Regular.ttf
+            ${qilin_font}
+            EXPECTED_HASH SHA256=478c558ea716033cd60c03438f628dfa75694dcf6b5f6d505a2f05fd2b4f3823
+            STATUS qilin_font_status)
+        list(GET qilin_font_status 0 qilin_font_code)
+        if(NOT qilin_font_code EQUAL 0)
+            file(REMOVE ${qilin_font})
+            message(FATAL_ERROR "Couldn't download Noto Sans (${qilin_font_status}); set QILIN_SYSTEM_FONT to a TrueType font")
+        endif()
+    endif()
+endif()
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/system_font.cpp
+    COMMAND ${CMAKE_COMMAND} -DINPUT=${qilin_font} -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/system_font.cpp -DNAME=kSystemFont
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake
+    DEPENDS ${qilin_font} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake
+    COMMENT "Embedding the system font")
+
+add_library(windwaker_cafe STATIC ${CMAKE_CURRENT_BINARY_DIR}/system_font.cpp windwaker/src/boot.cpp windwaker/src/coreinit.cpp
     windwaker/src/guest_format.cpp windwaker/src/kernel.cpp windwaker/src/sync.cpp windwaker/src/alarm.cpp
     windwaker/src/memory.cpp windwaker/src/input.cpp windwaker/src/vpad.cpp windwaker/src/fs.cpp windwaker/src/dynload.cpp windwaker/src/procui.cpp
     windwaker/src/crt.cpp windwaker/src/offline.cpp windwaker/src/gx2.cpp windwaker/src/ax.cpp)
