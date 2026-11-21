@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -337,8 +338,18 @@ void GX2GetContextStateDisplayList(rt::Cpu& c) {
 // attributes. Here the program holds the attribute streams themselves (a
 // 16-byte header, "QFS1" and the count, then the GX2AttribStreams as given),
 // which the renderer reads; the size is what that needs.
-constexpr uint32_t kAttribStream = 0x20, kFetchHeader = 16, kFetchMagic = 0x51465331;  // "QFS1"
-uint32_t fetch_size(uint32_t attribs) { return (kFetchHeader + kAttribStream * attribs + 255) & ~255u; }
+// A fetch shader's size as the console's: Latte's control flow (an 8-byte
+// word for each clause of up to 16 fetches, and the return), padded to 16
+// bytes, then a 16-byte fetch for each attribute. The game allocates by it,
+// thousands of times (its particle heap has no room for more). The buffer
+// holds the runtime's own record instead: a tag and the attribute streams'
+// index in g_fetch, where the streams are kept.
+constexpr uint32_t kAttribStream = 0x20, kFetchMagic = 0x51465331;  // "QFS1"
+uint32_t fetch_size(uint32_t attribs) {
+    const uint32_t clauses = (attribs + 15) / 16;
+    return (((clauses + 1) * 8 + 15) & ~15u) + 16 * attribs;
+}
+std::map<uint32_t, std::vector<uint8_t>> g_fetch;  // each fetch shader's attribute streams, by its buffer
 
 // uint32_t GX2CalcFetchShaderSizeEx(uint32_t attribs, GX2FetchShaderType, GX2TessellationMode)
 void GX2CalcFetchShaderSizeEx(rt::Cpu& c) {
@@ -356,7 +367,11 @@ void GX2InitFetchShaderEx(rt::Cpu& c) {
     rt::poke32(buffer + 4, count);
     rt::poke32(buffer + 8, c.r[7]);
     rt::poke32(buffer + 12, c.r[8]);
-    std::memcpy(rt::guest_ptr(buffer + kFetchHeader), rt::guest_ptr(attribs), kAttribStream * count);
+    {
+        const uint8_t* from = rt::guest_ptr(attribs);
+        const std::lock_guard g(g_mutex);
+        g_fetch[buffer].assign(from, from + kAttribStream * count);
+    }
     // Divisors: the instanced streams' (above 1), at most two distinct.
     uint32_t divisors[2] = {0, 0}, n = 0;
     for (uint32_t i = 0; i < count; ++i) {
@@ -420,13 +435,17 @@ uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 // void GX2CalcSurfaceSizeAndAlignment(GX2Surface*): the sizes, pitch,
 // alignment and mip offsets for a surface's description.
 //
-// **Conservative, not yet the console's**: each level is laid out with its
-// pitch a multiple of 64 elements and its height of 32 (16 and 8 for the
-// 1D tile modes, 1 for linear), at an alignment of 2,048 bytes (or 256),
-// which is at least what Latte's tiling needs. A surface the game makes
-// and fills itself gets room enough; the exact figures come from Latte's
-// tiling, to be matched against the sizes the game's own texture files
-// record (docs/graphics.md).
+// Latte's tiling as the public descriptions of the R600 family give it, for
+// the Wii U's two pipes, four banks and 256-byte pipe interleave. A micro
+// tile is 8x8 elements (pixels, or 4x4 blocks of a compressed format); a
+// 2D-tiled macro tile is 32x16 elements (4 banks by 2 pipes of micro tiles),
+// aligned to its own size; a 1D-tiled surface is micro tiles in rows,
+// aligned to the pipe interleave; a linear one is rows of 64 elements or
+// 256 bytes at least. Levels after the first are padded to powers of two,
+// and a level smaller than a macro tile in either dimension falls back to
+// 1D tiling. **Not yet checked against the console's figures** (the game's
+// texture files record them: docs/graphics.md); what's here is what the
+// game's own heaps assume, within a little.
 void GX2CalcSurfaceSizeAndAlignment(rt::Cpu& c) {
     using namespace surface;
     const uint32_t a = c.r[3];
@@ -436,32 +455,51 @@ void GX2CalcSurfaceSizeAndAlignment(rt::Cpu& c) {
     uint32_t tile = rt::peek32(a + tile_mode);
     if (tile == 0) tile = 4;  // the default: 2D-tiled, as GX2 picks for most surfaces
     if (tile > 16) rt::fatal(&c, "GX2CalcSurfaceSizeAndAlignment with tile mode %u, which isn't one", tile);
-    const bool linear = tile == 1 || tile == 16, one_d = tile == 2 || tile == 3;
+    const bool linear = tile == 1 || tile == 16;
     const bool thick = tile == 3 || tile == 7 || tile == 11 || tile == 13 || tile == 15;
-    const uint32_t pitch_align = linear ? std::max<uint32_t>(64, 256 / e->bytes) : one_d ? 16 : 64;
-    const uint32_t height_align = linear ? 1 : one_d ? 8 : 32;
-    const uint32_t base_align = linear || one_d ? 256 : 2048;
     const uint32_t samples = 1u << std::min<uint32_t>(rt::peek32(a + aa), 3);
     const uint32_t d = rt::peek32(a + dim);
     const uint32_t levels = std::clamp<uint32_t>(rt::peek32(a + mips), 1, 14);
     const uint32_t w0 = std::max<uint32_t>(rt::peek32(a + width), 1), h0 = std::max<uint32_t>(rt::peek32(a + height), 1);
     const uint32_t depth0 = std::max<uint32_t>(rt::peek32(a + depth), 1);
     const bool volume = d == 2;  // 3D: depth shrinks with the level; arrays and cubes keep their slices
-    uint32_t image = 0, mipmaps = 0, pitch0 = 0;
+    const uint32_t element = e->bytes * samples * (thick ? 4 : 1);  // bytes an element of a micro tile's column
+    auto pow2 = [](uint32_t v) { return std::bit_ceil(std::max<uint32_t>(v, 1)); };
+    struct Level {
+        uint32_t pitch, bytes, align;
+    };
+    auto layout = [&](uint32_t w, uint32_t h, uint32_t slices) -> Level {
+        const uint32_t ew = (w + e->block - 1) / e->block, eh = (h + e->block - 1) / e->block;
+        if (linear) {
+            const uint32_t p = align_up(ew, std::max<uint32_t>(64, 256 / e->bytes));
+            return {p, align_up(p * eh * e->bytes * samples * slices, 256), 256};
+        }
+        const bool two_d = tile >= 4 && ew >= 32 && eh >= 16;  // smaller than a macro tile: 1D
+        if (two_d) {
+            const uint32_t p = align_up(ew, 32), rows = align_up(eh, 16);
+            const uint32_t macro = 32 * 16 * element;
+            return {p, align_up(p * rows * element * (thick ? slices / 4 : slices), macro), std::max<uint32_t>(macro, 2048)};
+        }
+        const uint32_t p = align_up(ew, std::max<uint32_t>(8, 256 / (8 * element))), rows = align_up(eh, 8);
+        return {p, align_up(p * rows * element * (thick ? slices / 4 : slices), 256), 256};
+    };
+    uint32_t image = 0, mipmaps = 0, pitch0 = 0, base_align = 256;
     for (uint32_t l = 0; l < levels; ++l) {
-        const uint32_t w = std::max<uint32_t>(w0 >> l, 1), h = std::max<uint32_t>(h0 >> l, 1);
-        const uint32_t slices = volume ? align_up(std::max<uint32_t>(depth0 >> l, 1), thick ? 4 : 1) : depth0;
-        const uint32_t pw = align_up((w + e->block - 1) / e->block, pitch_align);
-        const uint32_t ph = align_up((h + e->block - 1) / e->block, height_align);
-        const uint64_t bytes = uint64_t{pw} * ph * e->bytes * slices * samples;
-        if (bytes > 0x40000000u) rt::fatal(&c, "GX2CalcSurfaceSizeAndAlignment: a surface of over 1 GB (%ux%u)", w0, h0);
+        uint32_t w = std::max<uint32_t>(w0 >> l, 1), h = std::max<uint32_t>(h0 >> l, 1);
+        uint32_t slices = volume ? std::max<uint32_t>(depth0 >> l, 1) : depth0;
+        if (l > 0) w = pow2(w), h = pow2(h), slices = volume ? pow2(slices) : slices;
+        if (thick) slices = align_up(slices, 4);
+        const Level v = layout(w, h, slices);
+        if (uint64_t{v.bytes} > 0x40000000u) rt::fatal(&c, "GX2CalcSurfaceSizeAndAlignment: a surface of over 1 GB (%ux%u)", w0, h0);
         if (l == 0) {
-            pitch0 = pw;
-            image = align_up(static_cast<uint32_t>(bytes), base_align);
+            pitch0 = v.pitch;
+            image = v.bytes;
+            base_align = v.align;
         } else {
             // mipLevelOffset[l - 1]: where level l starts, from the mipmaps' base (level 1 at 0).
+            mipmaps = align_up(mipmaps, v.align);
             if (l - 1 < 13) rt::poke32(a + mip_offsets + 4 * (l - 1), mipmaps);
-            mipmaps = align_up(mipmaps + static_cast<uint32_t>(bytes), base_align);
+            mipmaps += v.bytes;
         }
     }
     for (uint32_t l = levels; l < 14; ++l)
