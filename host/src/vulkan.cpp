@@ -106,7 +106,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             reject("Vulkan older than 1.3");
             continue;
         }
-        VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &f12};
         VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
         vkGetPhysicalDeviceFeatures2(pd, &f2);
         const Requirement* missing = nullptr;
@@ -114,6 +115,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             if (!(f13.*r.f13)) missing = &r;
         if (missing) {
             reject((std::string("no ") + missing->name).c_str());
+            continue;
+        }
+        if (!f12.bufferDeviceAddress) {  // the shaders read through buffer addresses
+            reject("no bufferDeviceAddress");
             continue;
         }
         if (want_swapchain && !has_extension(pd, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
@@ -160,6 +165,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     qci.queueFamilyIndex = g.family;
     qci.queueCount = 1;
     qci.pQueuePriorities = &priority;
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    f12.bufferDeviceAddress = VK_TRUE;
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     for (const auto& r : kRequired13) f13.*r.f13 = VK_TRUE;
     // Optional features: on where the device has them.
@@ -170,6 +177,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     f2.features.wideLines = have.wideLines;
     f2.features.largePoints = have.largePoints;
     f2.features.samplerAnisotropy = have.samplerAnisotropy;
+    f2.features.independentBlend = have.independentBlend;
+    g.independent_blend = have.independentBlend;
     if (have.samplerAnisotropy) g.max_anisotropy = g.properties.limits.maxSamplerAnisotropy;
     g.logic_op = have.logicOp;
     g.wide_lines = have.wideLines;
@@ -236,6 +245,12 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
 #if defined(__APPLE__)
     if (has_extension(g.physical, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
 #endif
+    {
+        // Vulkan 1.2's features last in the chain.
+        VkBaseOutStructure* last = reinterpret_cast<VkBaseOutStructure*>(&f2);
+        while (last->pNext) last = last->pNext;
+        last->pNext = reinterpret_cast<VkBaseOutStructure*>(&f12);
+    }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;

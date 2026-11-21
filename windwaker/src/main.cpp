@@ -102,7 +102,11 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     // the lock, so no frame is half done) before it goes.
     static std::mutex renderer_mutex;
     static windwaker::Renderer* renderer_now = nullptr;
-    windwaker::Renderer renderer(display.gpu());
+    // The shaders the build translated, beside the executable (QILIN_SHADERS: elsewhere).
+    const char* shader_env = std::getenv("QILIN_SHADERS");
+    const std::string shader_file =
+        shader_env && *shader_env ? std::string(shader_env) : (host::program_folder() / "windwakerhd.shaders").string();
+    windwaker::Renderer renderer(display.gpu(), shader_file);
     {
         const std::lock_guard g(renderer_mutex);
         renderer_now = &renderer;

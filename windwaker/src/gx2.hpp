@@ -18,6 +18,7 @@ struct Command {
     const char* name;      // the GX2 function's name (a string literal: compare by content)
     uint32_t r[8];         // r3-r10
     double f[8];           // f1-f8
+    uint32_t stack[5];     // integer arguments 9-13, from the caller's stack (the calls that take them)
     // Copied at the call, as the console's GX2 encodes them into its
     // command buffer then (a structure may be on the program's stack):
     // GX2Set*UniformReg's values, then the structures the call was given
