@@ -269,6 +269,7 @@ void call_guest(rt::Cpu& c, uint32_t fn, uint32_t r3, uint32_t r4, uint32_t sp =
 void thread_main(void* arg) {
     Thread* t = static_cast<Thread*>(arg);
     rt::Cpu c = rt::new_cpu();
+    init_context(c);
     rt::set_thread_cpu(&c);
     tl_thread = t;
     {
@@ -664,6 +665,20 @@ void after_native(rt::Cpu& c) { preempt(c); }
 void on_idle(rt::Cpu&) { yield(); }
 
 }  // namespace
+
+// A new thread's registers as Cafe OS starts them. The paired-single
+// quantisation registers GQR2-5 hold the fast-cast formats (unsigned and
+// signed 8- and 16-bit, unscaled): the game's code loads 16-bit angles and
+// the like through them on threads that never set them (its audio thread
+// sets the same four itself); with them zero, those loads read floats and
+// the game's cloth simulation diverged to NaN. **Unconfirmed** on a
+// console: what fits the game's code.
+void init_context(rt::Cpu& c) {
+    c.gqr[2] = 0x00040004;  // u8
+    c.gqr[3] = 0x00050005;  // u16
+    c.gqr[4] = 0x00060006;  // s8
+    c.gqr[5] = 0x00070007;  // s16
+}
 
 std::unique_lock<std::mutex> lock() { return std::unique_lock(g_lock); }
 

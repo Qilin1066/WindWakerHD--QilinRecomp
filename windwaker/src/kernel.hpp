@@ -116,6 +116,8 @@ struct ThreadExit {
     uint32_t value;
 };
 
+// A new thread's registers as Cafe OS starts them (the GQRs' fast-cast formats).
+void init_context(qilin::rt::Cpu& c);
 // The calling host thread becomes the main guest thread: core 1, priority 16.
 void adopt_main(qilin::rt::Cpu& c, uint32_t guest, uint32_t stack_low, uint32_t stack_high);
 
