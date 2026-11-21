@@ -93,7 +93,9 @@ std::vector<std::unique_ptr<Thread>> g_all;       // never freed: a thread outli
 std::unordered_map<uint32_t, Thread*> g_by_guest;  // the latest thread created at each OSThread
 uint64_t g_seq = 0;
 uint32_t g_next_id = 1;
-int g_timed = 0, g_sleepers = 0, g_external = 0;
+int g_timed = 0, g_sleepers = 0, g_external = 0, g_parked = 0;
+std::atomic<bool> g_pause{false};
+std::condition_variable g_resume;
 uint32_t g_sda2 = 0, g_sda = 0;
 thread_local Thread* tl_thread = nullptr;
 
@@ -163,7 +165,7 @@ std::string describe_locked();
 void check_hang() {
     for (const Thread* o : g_owner)
         if (o) return;
-    if (!g_ready.empty() || g_timed || g_sleepers || g_external) return;
+    if (!g_ready.empty() || g_timed || g_sleepers || g_external || g_parked) return;
     rt::fatal(nullptr, "every guest thread is waiting and nothing will wake one (the program would hang):\n%s",
               describe_locked().c_str());
 }
@@ -195,29 +197,24 @@ std::string describe_locked() {
 // the guest's own, so the host default (as little as 512 KiB) is not enough.
 constexpr size_t kHostStack = 16u << 20;
 
-void start_host_thread(void (*fn)(Thread*), Thread* t) {
-#if defined(_WIN32)
+void start_host_thread(void (*fn)(void*), void* arg) {
     struct Start {
-        void (*fn)(Thread*);
-        Thread* t;
+        void (*fn)(void*);
+        void* arg;
     };
-    auto* start = new Start{fn, t};
+    auto* start = new Start{fn, arg};
+#if defined(_WIN32)
     HANDLE h = CreateThread(
         nullptr, kHostStack,
         [](LPVOID p) -> DWORD {
             std::unique_ptr<Start> s(static_cast<Start*>(p));
-            s->fn(s->t);
+            s->fn(s->arg);
             return 0;
         },
         start, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (!h) rt::fatal(nullptr, "cannot start a host thread");
     CloseHandle(h);
 #else
-    struct Start {
-        void (*fn)(Thread*);
-        Thread* t;
-    };
-    auto* start = new Start{fn, t};
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, kHostStack);
@@ -227,7 +224,7 @@ void start_host_thread(void (*fn)(Thread*), Thread* t) {
         &id, &attr,
         [](void* p) -> void* {
             std::unique_ptr<Start> s(static_cast<Start*>(p));
-            s->fn(s->t);
+            s->fn(s->arg);
             return nullptr;
         },
         start);
@@ -269,7 +266,8 @@ void call_guest(rt::Cpu& c, uint32_t fn, uint32_t r3, uint32_t r4, uint32_t sp =
     c.r[1] = saved_sp;
 }
 
-void thread_main(Thread* t) {
+void thread_main(void* arg) {
+    Thread* t = static_cast<Thread*>(arg);
     rt::Cpu c = rt::new_cpu();
     rt::set_thread_cpu(&c);
     tl_thread = t;
@@ -721,9 +719,24 @@ unsigned wake_all(WaitQueue& q) {
 
 void expect_external(int delta) { g_external += delta; }
 
+// A switch point while the game is paused: the core is given up until it resumes.
+void park(Thread* t) {
+    auto lk = lock();
+    if (!g_pause.load() || t->core < 0) return;
+    const State before = t->state;
+    release(t);
+    ++g_parked;
+    g_resume.wait(lk, [] { return !g_pause.load(); });
+    --g_parked;
+    make_ready(t);
+    wait_granted(lk, t);
+    t->state = before;
+}
+
 void preempt(rt::Cpu&) {
-    if (g_ready_count.load(std::memory_order_relaxed) == 0) return;
     Thread* t = tl_thread;
+    if (g_pause.load(std::memory_order_relaxed) && t) park(t);
+    if (g_ready_count.load(std::memory_order_relaxed) == 0) return;
     if (!t || !t->interrupts) return;
     auto lk = lock();
     if (t->core < 0) return;
@@ -739,6 +752,7 @@ void preempt(rt::Cpu&) {
 
 void yield() {
     Thread* t = tl_thread;
+    if (t && g_pause.load(std::memory_order_relaxed)) park(t);
     if (!t || g_ready_count.load(std::memory_order_relaxed) == 0) return;
     auto lk = lock();
     for (const Thread* r : g_ready) {
@@ -830,6 +844,21 @@ Thread* create_system_thread(const char* name, int priority, uint32_t affinity, 
     start_host_thread(thread_main, t);
     return t;
 }
+
+void request_pause(bool on) {
+    auto lk = lock();
+    g_pause.store(on);
+    if (!on) g_resume.notify_all();
+}
+
+bool parked() {
+    auto lk = lock();
+    for (const Thread* o : g_owner)
+        if (o) return false;
+    return true;
+}
+
+void start_host(void (*fn)(void*), void* arg) { start_host_thread(fn, arg); }
 
 std::string describe_threads() {
     auto lk = lock();

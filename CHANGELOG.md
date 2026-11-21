@@ -2,6 +2,18 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [0.4.0] - 2026-11-21
+
+The window and the settings menu, the same as the other Qilin recomps'. The game draws nothing yet: the window is black until GX2 is in.
+
+### Added
+- The host layer from PunchOutWii-QilinRecomp (`host/`): the window and its events (SDL3), Vulkan through volk, the picture's presentation (fit, whole multiples, stretch; plain or CRT), full screen, frame times. Given this game's names and data folder (`qilin/windwakerhd`), and the left stick on its own (the GamePad's left stick isn't its D-pad).
+- The settings file, `windwakerhd.ini` (`windwaker/src/settings.*`), and the settings menu (`windwaker/src/menu.*`, Dear ImGui), as the other recomps have them: F1 or Esc (a controller: Back and Start together); Controls, Display and Game pages; Close and Quit top right; the game paused while it's open; saved on closing. The Controls page has the GamePad's buttons (by where they sit on it), and keys for its sticks; the Display page adds how the GamePad's own screen is to be shown; the Game page has the Wii U's language (the European release's five) and TV sound.
+- Pausing: the game's threads stop at their next switch point while the menu is open.
+- `windwakerhd` built with `-DQILIN_GAME=<your copy>` now opens the window and runs the program beside it; the log goes to `windwakerhd.log` in the data folder.
+- `Play Wind Waker HD.bat` and `Update Wind Waker HD.bat` (Windows), with `tools/build-windwakerhd.ps1`.
+- Tests: the settings file reads back what it writes and refuses bad lines by number; the frame-time statistics; the window's Vulkan side and a controller (both skip without a GPU or a display, as on CI). The windowed runtime is built on every CI platform.
+
 ## [0.3.0] - 2026-11-21
 
 Threads, synchronisation, alarms and heaps: the parts of `coreinit` a program's start-up needs first. Still nothing from the game itself.

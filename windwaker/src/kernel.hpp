@@ -97,6 +97,15 @@ void preempt(qilin::rt::Cpu& c);
 void yield();
 void sleep_until(Clock::time_point t);
 
+// Pausing the game (the settings menu): every guest thread stops at its next
+// switch point and waits there until the pause ends. parked() says when no
+// guest code runs any more (every core free).
+void request_pause(bool on);
+bool parked();
+
+// Starts a host thread with a stack large enough for lifted code (16 MB).
+void start_host(void (*fn)(void*), void* arg);
+
 // Interrupts: while a thread has them disabled, nothing preempts it.
 bool disable_interrupts();  // returns whether they were enabled
 void restore_interrupts(bool enabled);
