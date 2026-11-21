@@ -23,12 +23,28 @@ inline constexpr uint32_t kA = 0x8000, kB = 0x4000, kX = 0x2000, kY = 0x1000, kL
 // The bit a control sets (0 for the stick directions, which move a stick).
 uint32_t vpad_bit(Control c);
 
+// The GamePad's motion sensors, as VPADRead gives them. Its own axes: x to
+// the right of its screen, y up it, z out of it towards the player. The
+// world's: y up, the others as the GamePad's when it is held upright facing
+// the television (where it starts, and comes back to: recentre).
+struct MotionSensors {
+    float acc[3] = {0, -1, 0};  // the accelerometer, in g, along its axes: gravity, as it is held still
+    float gyro[3] = {};         // how fast it turns about its axes, revolutions a second
+    float angle[3] = {};        // how far it has turned about them, revolutions
+    float dir[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};  // its x, y and z axes in the world
+};
+// The GamePad turned at `rx`, `ry`, `rz` radians a second about its own axes
+// (anticlockwise looking down an axis is positive) for `dt` seconds.
+void turn(MotionSensors& m, float rx, float ry, float rz, float dt);
+void recentre(MotionSensors& m);
+
 struct GamePadInput {
     uint32_t hold = 0;              // VPAD button bits held
     float lx = 0, ly = 0;           // the sticks, -1 to 1 each way (y up)
     float rx = 0, ry = 0;
     bool touched = false;           // the touch screen
     float touch_x = 0, touch_y = 0; // where, 0 to 1 across and down the GamePad's screen
+    MotionSensors motion;
 };
 
 // The GamePad's state from the controls' bindings: `pad` the controller's

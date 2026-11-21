@@ -1,5 +1,7 @@
 // The settings file (settings.hpp): what's written reads back the same, and
 // a line that can't be read is refused with its number.
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -76,6 +78,37 @@ int main() {
         in = compose(d, qilin::host::kPadLeft | qilin::host::kPadClick, keys({}), 0.0f, 0.0f, 0.0f, 0.0f);
         check(in.hold == vpad::kLeft, "the D-pad; the mouse is bound to nothing by default");
         check(vpad_bit(kCtlStickL) == vpad::kStickL && vpad_bit(kCtlLeftUp) == 0, "bits");
+    }
+
+    // The GamePad's motion. A quarter turn left (about its y axis, a second
+    // in 100 steps): its x axis points away from the player (-z), a quarter
+    // revolution counted, gravity still straight down its y.
+    {
+        const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
+        MotionSensors m;
+        check(near(m.acc[1], -1) && near(m.dir[0][0], 1), "held upright at first");
+        for (int i = 0; i < 100; ++i) turn(m, 0, 1.5707963f, 0, 0.01f);
+        check(near(m.dir[0][0], 0) && near(m.dir[0][2], -1) && near(m.dir[2][0], 1), "a quarter turn left");
+        check(near(m.angle[1], 0.25f) && near(m.gyro[1], 0.25f) && near(m.angle[0], 0), "its angle and rate, in revolutions");
+        check(near(m.acc[0], 0) && near(m.acc[1], -1) && near(m.acc[2], 0), "turning about the vertical leaves gravity as it was");
+        // A quarter turn about its x the other way round: its top tips towards
+        // the player and its back points up, so its screen faces down and
+        // gravity runs out through it (along its +z).
+        recentre(m);
+        for (int i = 0; i < 100; ++i) turn(m, 1.5707963f, 0, 0, 0.01f);
+        check(near(m.dir[1][2], 1) && near(m.dir[2][1], -1), "tilted a quarter turn about x");
+        check(near(m.acc[0], 0) && near(m.acc[1], 0) && near(m.acc[2], 1), "gravity along its z");
+        // Still a rotation after many small mixed steps: unit axes, square to each other.
+        for (int i = 0; i < 100000; ++i) turn(m, 0.3f, -0.7f, 1.1f, 0.003f);
+        float worst = 0;
+        for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b) {
+                const float dot = m.dir[a][0] * m.dir[b][0] + m.dir[a][1] * m.dir[b][1] + m.dir[a][2] * m.dir[b][2];
+                worst = std::max(worst, std::fabs(dot - (a == b ? 1.0f : 0.0f)));
+            }
+        check(worst < 1e-5f, "the axes stay a rotation");
+        turn(m, 0, 0, 0, 0.01f);
+        check(m.gyro[0] == 0 && m.gyro[1] == 0 && m.gyro[2] == 0, "not turning: no rate");
     }
     if (failures) return 1;
     std::puts("settings_test: all passed");

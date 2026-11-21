@@ -1,9 +1,9 @@
 // vpad: the Wii U GamePad, read from input.hpp's state.
 //
-// The buttons, the sticks and the touch screen are the player's. The motion
-// sensors read as a GamePad held still: no rotation, gravity straight down
-// its Y axis, its orientation the reference one (aiming by motion is still to
-// design: docs/runtime.md). The touch screen's raw coordinates are 0 to 4095
+// The buttons, the sticks, the touch screen and the motion sensors are the
+// player's (input.hpp: the GamePad turned by a controller's gyroscope or the
+// mouse; the sensors' units and axes as docs/runtime.md has them, unconfirmed
+// against the console). The touch screen's raw coordinates are 0 to 4095
 // across its width and height; the calibration the system starts with maps
 // them to the screen's 854 x 480 pixels, and a program's own calibration
 // (VPADSetTPCalibrationParam) is applied as given.
@@ -87,20 +87,19 @@ void VPADRead(rt::Cpu& c) {
     put_float(out + field::left + 4, in.ly);
     put_float(out + field::right, in.rx);
     put_float(out + field::right + 4, in.ry);
-    put_vec3(out + field::acc, 0.0f, -1.0f, 0.0f);  // held still: gravity alone
-    put_float(out + field::acc_magnitude, 1.0f);
-    put_float(out + field::acc_variation, 0.0f);
-    put_float(out + field::acc_vertical, 0.0f);
-    put_float(out + field::acc_vertical + 4, -1.0f);
-    put_vec3(out + field::gyro, 0, 0, 0);
-    put_vec3(out + field::angle, 0, 0, 0);
+    const MotionSensors& m = in.motion;
+    put_vec3(out + field::acc, m.acc[0], m.acc[1], m.acc[2]);
+    put_float(out + field::acc_magnitude, std::sqrt(m.acc[0] * m.acc[0] + m.acc[1] * m.acc[1] + m.acc[2] * m.acc[2]));
+    put_float(out + field::acc_variation, 0.0f);  // turned, never shaken
+    put_float(out + field::acc_vertical, m.acc[0]);  // (unconfirmed: gravity's part across and up its screen)
+    put_float(out + field::acc_vertical + 4, m.acc[1]);
+    put_vec3(out + field::gyro, m.gyro[0], m.gyro[1], m.gyro[2]);
+    put_vec3(out + field::angle, m.angle[0], m.angle[1], m.angle[2]);
     rt::poke8(out + field::error, 0);
     put_touch(out + field::tp_normal, in);
     put_touch(out + field::tp_filtered1, in);
     put_touch(out + field::tp_filtered2, in);
-    put_vec3(out + field::direction, 1, 0, 0);  // the reference orientation
-    put_vec3(out + field::direction + 12, 0, 1, 0);
-    put_vec3(out + field::direction + 24, 0, 0, 1);
+    for (uint32_t i = 0; i < 3; ++i) put_vec3(out + field::direction + 12 * i, m.dir[i][0], m.dir[i][1], m.dir[i][2]);
     put_vec3(out + field::mag, 0, 0, 0);
     rt::poke8(out + field::slide_volume, 0x80);
     rt::poke8(out + field::battery, 6);  // full, on the console's 0-6 scale

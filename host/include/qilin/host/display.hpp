@@ -54,6 +54,19 @@ public:
     // If the mouse moved over the window since the last poll: where, over the
     // picture last presented, -1 to 1 each way (y up; beyond 1 off the picture).
     bool mouse_moved(float& x, float& y) const;
+    // The pad's gyroscope, as of the last poll: radians a second about its
+    // own axes (x to its right, y up, z towards the player; anticlockwise
+    // looking down an axis is positive), as SDL gives them. False (and 0s)
+    // without a pad that has one.
+    bool gyro(float& x, float& y, float& z) const;
+    bool has_gyro() const;
+    // How far the mouse moved over the window during the last poll (window
+    // pixels, y down), and whether its right button is held.
+    void mouse_delta(float& dx, float& dy) const;
+    bool mouse_right() const;
+    // The pointer hidden and held in the window, its movement still
+    // reported (for turning the GamePad with the mouse), or let go.
+    void capture_mouse(bool on);
     // Rumble on the first pad, on or off.
     void rumble(bool on);
     // Show a frame of RGBA8 pixels, at `aspect` (displayed width / height);

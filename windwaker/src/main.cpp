@@ -10,6 +10,7 @@
 // the window, the settings menu and the picture, and the program runs on a
 // thread of its own as the guest's main thread. Without (the runtime's test
 // programs), the program runs on this thread and there is no window.
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -106,6 +107,8 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     bool tab_was_down = false;
     int shown = -1;  // what was last presented: the mode, and whether swapped
     const int tab = display.key_code("Tab");
+    windwaker::MotionSensors motion;  // the GamePad's turning, from the gyroscope or the mouse
+    auto last_frame = std::chrono::steady_clock::now();
     Running running{&loaded};
     windwaker::kernel::start_host(program_thread, &running);
     bool rumbling = false;
@@ -123,9 +126,33 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         const bool on_pad = screen == GamePadScreen::inset ? display.mouse_on_inset(u, v)
                             : pad_in_front                 ? display.mouse_on_picture(u, v)
                                                            : false;
+        // Its motion: a controller's gyroscope, or the mouse moved with its
+        // right button held (0.1 degrees a pixel at 100%; right turns it
+        // right, up tilts it up). Still while the menu is open.
+        const auto now_time = std::chrono::steady_clock::now();
+        const float dt = std::clamp(std::chrono::duration<float>(now_time - last_frame).count(), 0.0005f, 0.1f);
+        last_frame = now_time;
+        const float speed = float(settings.motion_speed) / 100.0f;
+        float turn_x = 0, turn_y = 0, turn_z = 0;  // radians a second about the GamePad's axes
+        if (!menu.is_open() && settings.motion == windwaker::Motion::gyro) {
+            display.gyro(turn_x, turn_y, turn_z);
+            turn_x *= speed, turn_y *= speed, turn_z *= speed;
+        } else if (!menu.is_open() && settings.motion == windwaker::Motion::mouse && display.mouse_right()) {
+            float dx, dy;
+            display.mouse_delta(dx, dy);
+            constexpr float kRadiansPerPixel = 0.1f * 3.14159265f / 180.0f;
+            turn_y = -dx * kRadiansPerPixel * speed / dt;
+            turn_x = -dy * kRadiansPerPixel * speed / dt;
+        }
+        display.capture_mouse(!menu.is_open() && settings.motion == windwaker::Motion::mouse && display.mouse_right());
+        if (settings.motion == windwaker::Motion::off) windwaker::recentre(motion);
+        else windwaker::turn(motion, turn_x, turn_y, turn_z, dt);
         // The GamePad, from the controller and the keyboard; nothing while the menu has them.
         if (menu.is_open()) {
-            windwaker::set_gamepad({});
+            windwaker::GamePadInput still;
+            still.motion = motion;
+            still.motion.gyro[0] = still.motion.gyro[1] = still.motion.gyro[2] = 0;
+            windwaker::set_gamepad(still);
         } else {
             uint32_t buttons = display.buttons();
             const bool touching = on_pad && (buttons & host::kPadClick);
@@ -139,6 +166,7 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             in.touched = touching;
             in.touch_x = u;
             in.touch_y = v;
+            in.motion = motion;
             windwaker::set_gamepad(in);
         }
         const bool rumble = settings.rumble && windwaker::rumble_on() && !menu.is_open();

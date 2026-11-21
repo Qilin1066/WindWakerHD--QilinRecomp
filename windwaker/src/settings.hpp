@@ -39,6 +39,12 @@ const char* control_label(Control c);  // as the menu shows it: "ZL"
 enum class GamePadScreen : uint8_t { inset, window, swap, hidden };
 const char* gamepad_screen_name(GamePadScreen g);
 
+// What turns the GamePad (its motion sensors: the game aims with them): a
+// controller's gyroscope, the mouse while its right button is held, or
+// nothing (it is held still).
+enum class Motion : uint8_t { gyro, mouse, off };
+const char* motion_name(Motion m);
+
 // One input that presses a control.
 struct Binding {
     enum Kind { kPad, kKey, kMouse } kind = kPad;
@@ -76,6 +82,8 @@ struct Settings {
     unsigned gamepad_size = 30;       // inset: the GamePad's picture's width, as a percentage of the window's
     // [controls]
     bool rumble = true;  // the GamePad's rumble on the controller
+    Motion motion = Motion::gyro;
+    unsigned motion_speed = 100;  // the motion's speed, 25-400 (percent): gyro turns times it; the mouse 0.1 degrees a pixel at 100
     std::vector<Binding> controls[kControlCount];
     // [console]: what the game reads as the Wii U's own settings
     std::string language = "english";  // english, french, german, spanish, italian (the European release's)
