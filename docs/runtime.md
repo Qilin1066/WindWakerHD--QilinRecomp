@@ -26,6 +26,15 @@ The settings menu is the other recomps' (`menu.*`, `settings.*`; `docs/roadmap-a
 
 Checked by hand (not in CI, which has no display): on a virtual X display with Mesa's software Vulkan, the window opens, the hint shows, F1 opens the menu over a running test program whose frame count stops while it's open and goes on after, and the three pages draw. The PowerShell build script has not been run.
 
+### The GamePad
+
+`vpad.cpp` provides what a game reads the GamePad with. The window's thread builds the GamePad's state each frame (`input.*`): each button from its bindings in the settings (a controller's button, a key, the mouse's left button), the sticks from the controller's sticks, and keys bound to a stick's directions pushing it all the way (two at once clamped to the circle). Nothing is held while the settings menu is open. `VPADRead` (channel 0, the GamePad; the others are invalid, as there is one GamePad) returns that state as one sample, with `trigger` and `release` against the sample before.
+
+- The touch screen's raw coordinates are 0–4095 across and down; the system's calibration maps them to 854 × 480, and a program's own (`VPADSetTPCalibrationParam`) is applied as given. Nothing touches it yet: the mouse over the GamePad's picture will, once the picture is drawn.
+- The motion sensors read as a GamePad held still: no rotation, gravity along −Y, the reference orientation. Whether those axes are the console's is unconfirmed, and aiming by motion (a controller's gyroscope, or the mouse) is still to design.
+- The rumble is on while a pattern is given (`VPADControlMotor`), on the controller, if the settings allow it; the pattern's own on and off isn't followed yet.
+- The battery reads full, the volume slider in the middle, no headphones and no microphone.
+
 ### Memory
 
 | Range | What |
@@ -55,6 +64,7 @@ Each guest thread is a host thread with a 16 MB stack (lifted code nests as deep
 
 | Library | Provided |
 |---|---|
+| `vpad` | `VPADRead`, the touch calibration (get, set, calibrated points), rumble, the screen mode, and the power and TV-menu buttons (there are none) |
 | `coreinit` | debug output (`OSReport`, `OSVReport`, `OSPanic`, `OSFatal`), clocks (`OSGetTime`, `OSGetSystemTime`, `OSGetTick`, `OSGetSystemTick`; 62,156,250 Hz, a quarter of the 248.625 MHz bus clock; the calendar from 2000), 32 thread functions, 44 for synchronisation, 10 for alarms, 55 for memory, heaps and caches (each file's table lists them) |
 
 ## Checks

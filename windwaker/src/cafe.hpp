@@ -20,6 +20,7 @@ void provide_cafe();
 void provide_sync();
 void provide_alarms();
 void provide_memory();
+void provide_vpad();
 
 // The clocks, in timer ticks: since start-up, and since 2000-01-01 (OSGetTime's).
 uint64_t system_ticks();
