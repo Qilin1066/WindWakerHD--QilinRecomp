@@ -1,0 +1,181 @@
+#include "texture.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+
+namespace windwaker::texture {
+
+namespace {
+
+constexpr uint32_t kPipes = 2, kBanks = 4, kGroupBytes = 256;
+
+uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
+
+// An element's index within its 8x8 micro tile (thin, not depth): the bits
+// of x and y interleaved as the element size has them.
+uint32_t pixel_index(uint32_t x, uint32_t y, uint32_t bits) {
+    const uint32_t x0 = x & 1, x1 = (x >> 1) & 1, x2 = (x >> 2) & 1, y0 = y & 1, y1 = (y >> 1) & 1, y2 = (y >> 2) & 1;
+    switch (bits) {
+    case 8: return x0 | x1 << 1 | x2 << 2 | y1 << 3 | y0 << 4 | y2 << 5;
+    case 16: return x0 | x1 << 1 | x2 << 2 | y0 << 3 | y1 << 4 | y2 << 5;
+    case 64: return x0 | y0 << 1 | x1 << 2 | x2 << 3 | y1 << 4 | y2 << 5;
+    case 128: return y0 | x0 << 1 | x1 << 2 | x2 << 3 | y1 << 4 | y2 << 5;
+    default: return x0 | x1 << 1 | y0 << 2 | x2 << 3 | y1 << 4 | y2 << 5;  // 32
+    }
+}
+
+// 1D tiling: micro tiles in rows of the pitch, slice after slice.
+uint32_t address_1d(uint32_t x, uint32_t y, uint32_t slice, uint32_t bytes, uint32_t pitch, uint32_t height) {
+    const uint32_t tile_bytes = 64 * bytes;
+    const uint32_t slice_bytes = pitch * height * bytes;
+    const uint32_t tile = (y / 8) * (pitch / 8) + x / 8;
+    return slice * slice_bytes + tile * tile_bytes + pixel_index(x, y, bytes * 8) * bytes;
+}
+
+// 2D tiling (thin, one sample): the micro tile's bank and pipe from its
+// coordinates, rotated by slice and swizzled, then the address split
+// around the 256-byte group: [high offset][bank][pipe][low 8 bits].
+uint32_t address_2d(uint32_t x, uint32_t y, uint32_t slice, uint32_t bytes, uint32_t pitch, uint32_t height, uint32_t pipe_swizzle,
+                    uint32_t bank_swizzle) {
+    const uint32_t element = pixel_index(x, y, bytes * 8) * bytes;
+    uint32_t pipe = ((y >> 3) ^ (x >> 3)) & 1;
+    const uint32_t bank0 = ((y / (16 * kPipes)) ^ (x >> 3)) & 1, bank1 = ((y / (8 * kPipes)) ^ (x >> 4)) & 1;
+    uint32_t bank = bank0 | bank1 << 1;
+    const uint32_t rotation = kPipes * ((kBanks >> 1) - 1);
+    const uint32_t swizzle = pipe_swizzle + kPipes * bank_swizzle;
+    uint32_t bank_pipe = (pipe + kPipes * bank) ^ (swizzle + slice * rotation);
+    bank_pipe %= kPipes * kBanks;
+    pipe = bank_pipe % kPipes;
+    bank = bank_pipe / kPipes;
+    const uint32_t slice_bytes = pitch * height * bytes;
+    const uint32_t macro_pitch = 8 * kBanks, macro_height = 8 * kPipes;
+    const uint32_t macro_bytes = macro_pitch * macro_height * bytes;
+    const uint32_t macro = (y / macro_height) * (pitch / macro_pitch) + x / macro_pitch;
+    const uint32_t total = element + ((macro * macro_bytes + slice * slice_bytes) >> 3);  // over banks x pipes
+    const uint32_t high = (total & ~(kGroupBytes - 1)) << 3, low = total & (kGroupBytes - 1);
+    return high | bank << 9 | pipe << 8 | low;
+}
+
+void expand(uint32_t v, uint32_t bits, uint8_t& out) {
+    const uint32_t max = (1u << bits) - 1;
+    out = static_cast<uint8_t>((v & max) * 255 / max);
+}
+
+}  // namespace
+
+std::optional<Format> format_of(uint32_t f) {
+    const uint32_t kind = f & 0xF00, fmt = f & 0x3F;
+    const bool srgb = kind == 0x400, snorm = kind == 0x200, uint_ = kind == 0x100, sint = kind == 0x300, flt = kind == 0x800;
+    auto pick = [&](VkFormat unorm, VkFormat s, VkFormat u, VkFormat i, VkFormat fl, VkFormat sr) {
+        return srgb ? sr : snorm ? s : uint_ ? u : sint ? i : flt ? fl : unorm;
+    };
+    Format r;
+    switch (fmt) {
+    case 0x01: r = {pick(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SNORM, VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT, VK_FORMAT_UNDEFINED, VK_FORMAT_R8_SRGB), 1}; break;
+    case 0x02: r = {VK_FORMAT_R8G8B8A8_UNORM, 1, 1, true}; break;  // R4G4
+    case 0x05: r = {pick(VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM, VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_UNDEFINED), 2}; break;
+    case 0x06: r = {VK_FORMAT_R16_SFLOAT, 2}; break;
+    case 0x07: r = {pick(VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8_SINT, VK_FORMAT_UNDEFINED, VK_FORMAT_R8G8_SRGB), 2}; break;
+    case 0x08: case 0x0A: case 0x0B: case 0x0C: r = {VK_FORMAT_R8G8B8A8_UNORM, 2, 1, true}; break;  // 16-bit packed colour
+    case 0x0D: r = {pick(VK_FORMAT_R32_UINT, VK_FORMAT_UNDEFINED, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_UNDEFINED), 4}; break;
+    case 0x0E: r = {VK_FORMAT_R32_SFLOAT, 4}; break;
+    case 0x0F: r = {pick(VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_UNDEFINED), 4}; break;
+    case 0x10: r = {VK_FORMAT_R16G16_SFLOAT, 4}; break;
+    case 0x16: r = {VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4}; break;
+    case 0x19: r = {pick(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_SNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32,
+                         VK_FORMAT_A2B10G10R10_SINT_PACK32, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED), 4}; break;
+    case 0x1A: r = {pick(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT, VK_FORMAT_UNDEFINED, VK_FORMAT_R8G8B8A8_SRGB), 4}; break;
+    case 0x1D: r = {pick(VK_FORMAT_R32G32_UINT, VK_FORMAT_UNDEFINED, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SINT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_UNDEFINED), 8}; break;
+    case 0x1E: r = {VK_FORMAT_R32G32_SFLOAT, 8}; break;
+    case 0x1F: r = {pick(VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SINT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_UNDEFINED), 8}; break;
+    case 0x20: r = {VK_FORMAT_R16G16B16A16_SFLOAT, 8}; break;
+    case 0x22: r = {pick(VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_UNDEFINED, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_UNDEFINED), 16}; break;
+    case 0x23: r = {VK_FORMAT_R32G32B32A32_SFLOAT, 16}; break;
+    case 0x31: r = {srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 8, 4, false, true}; break;
+    case 0x32: r = {srgb ? VK_FORMAT_BC2_SRGB_BLOCK : VK_FORMAT_BC2_UNORM_BLOCK, 16, 4, false, true}; break;
+    case 0x33: r = {srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK, 16, 4, false, true}; break;
+    case 0x34: r = {snorm ? VK_FORMAT_BC4_SNORM_BLOCK : VK_FORMAT_BC4_UNORM_BLOCK, 8, 4, false, true}; break;
+    case 0x35: r = {snorm ? VK_FORMAT_BC5_SNORM_BLOCK : VK_FORMAT_BC5_UNORM_BLOCK, 16, 4, false, true}; break;
+    default: return std::nullopt;
+    }
+    if (r.vk == VK_FORMAT_UNDEFINED) return std::nullopt;
+    return r;
+}
+
+std::optional<Level> read_level(const Surface& s, uint32_t level, const Format& f,
+                                const uint8_t* (*memory)(uint32_t address, uint32_t size), std::string& error) {
+    // The level's size, as GX2CalcSurfaceSizeAndAlignment lays it out:
+    // levels after the first padded to powers of two, 1D-tiled when
+    // smaller than a macro tile.
+    uint32_t w = std::max<uint32_t>(s.width >> level, 1), h = std::max<uint32_t>(s.height >> level, 1);
+    uint32_t slices = s.dim == 2 ? std::max<uint32_t>(s.depth >> level, 1) : (s.dim == 1 ? 1 : std::max<uint32_t>(s.depth, 1));
+    const uint32_t tw = w, th = h, ts = slices;  // the texels Vulkan gets
+    if (level > 0) w = std::bit_ceil(w), h = std::bit_ceil(h), slices = s.dim == 2 ? std::bit_ceil(slices) : slices;
+    const uint32_t ew = (w + f.block - 1) / f.block, eh = (h + f.block - 1) / f.block;
+    const bool linear = s.tile == 1 || s.tile == 16;
+    if (!linear && s.tile != 2 && s.tile != 4) {
+        error = "tile mode " + std::to_string(s.tile);
+        return std::nullopt;
+    }
+    const bool two_d = s.tile == 4 && ew >= 32 && eh >= 16;
+    uint32_t pitch, rows;
+    if (linear) {
+        pitch = align_up(ew, std::max<uint32_t>(64, 256 / f.bytes)), rows = eh;
+    } else if (two_d) {
+        pitch = align_up(ew, 32), rows = align_up(eh, 16);
+    } else {
+        pitch = align_up(ew, std::max<uint32_t>(8, 256 / (8 * f.bytes))), rows = align_up(eh, 8);
+    }
+    if (level == 0 && s.pitch) pitch = s.pitch;  // the surface's own (from the game's files)
+    const uint32_t base = level == 0 ? s.image : level == 1 ? s.mipmaps : s.mipmaps + (level - 1 < 13 ? s.mip_offsets[level - 1] : 0);
+    const uint64_t span = uint64_t(pitch) * rows * f.bytes * slices;
+    if (span > 0x10000000u) {
+        error = "a level of over 256 MB";
+        return std::nullopt;
+    }
+    const uint8_t* src = memory(base, static_cast<uint32_t>(span));
+    if (!src) {
+        error = "a level outside memory (" + std::to_string(span) + " bytes)";
+        return std::nullopt;
+    }
+    const uint32_t pipe_swizzle = (s.swizzle >> 8) & 1, bank_swizzle = (s.swizzle >> 9) & 3;
+    // The elements, linear, then converted if the format needs it.
+    const uint32_t tew = (tw + f.block - 1) / f.block, teh = (th + f.block - 1) / f.block;
+    std::vector<uint8_t> out(size_t(tew) * teh * ts * f.bytes);
+    for (uint32_t z = 0; z < ts; ++z)
+        for (uint32_t y = 0; y < teh; ++y)
+            for (uint32_t x = 0; x < tew; ++x) {
+                const uint32_t at = linear ? (z * rows + y) * pitch * f.bytes + x * f.bytes
+                                    : two_d ? address_2d(x, y, z, f.bytes, pitch, rows, pipe_swizzle, bank_swizzle)
+                                            : address_1d(x, y, z, f.bytes, pitch, rows);
+                if (at + f.bytes > span) {
+                    error = "an element outside its level";
+                    return std::nullopt;
+                }
+                std::memcpy(&out[((size_t(z) * teh + y) * tew + x) * f.bytes], src + at, f.bytes);
+            }
+    if (f.convert) {
+        const uint32_t fmt = s.format & 0x3F;
+        std::vector<uint8_t> rgba(size_t(tw) * th * ts * 4);
+        for (size_t i = 0; i < size_t(tw) * th * ts; ++i) {
+            uint8_t* o = &rgba[i * 4];
+            if (fmt == 0x02) {  // R4G4: R in the low bits
+                const uint32_t v = out[i];
+                expand(v, 4, o[0]), expand(v >> 4, 4, o[1]), o[2] = 0, o[3] = 255;
+                continue;
+            }
+            const uint32_t v = uint32_t(out[i * 2]) | uint32_t(out[i * 2 + 1]) << 8;  // little-endian, as the GPU reads it
+            switch (fmt) {
+            case 0x08: expand(v, 5, o[0]), expand(v >> 5, 6, o[1]), expand(v >> 11, 5, o[2]), o[3] = 255; break;      // R5G6B5
+            case 0x0A: expand(v, 5, o[0]), expand(v >> 5, 5, o[1]), expand(v >> 10, 5, o[2]), expand(v >> 15, 1, o[3]); break;  // R5G5B5A1
+            case 0x0B: expand(v, 4, o[0]), expand(v >> 4, 4, o[1]), expand(v >> 8, 4, o[2]), expand(v >> 12, 4, o[3]); break;  // R4G4B4A4
+            default: expand(v >> 11, 5, o[0]), expand(v >> 6, 5, o[1]), expand(v >> 1, 5, o[2]), expand(v, 1, o[3]); break;   // A1B5G5R5
+            }
+        }
+        out = std::move(rgba);
+    }
+    return Level{tw, th, ts, std::move(out)};
+}
+
+}  // namespace windwaker::texture
