@@ -77,6 +77,12 @@ The allocators a program sets (`OSDynLoad_SetAllocator`, `SetTLSAllocator`) are 
 
 `offline.cpp` answers as a console with no network, no Nintendo Network ID, no Wii Remote and nothing in the GamePad's headphone socket would: the connection fails (`nn::ac::Connect`), SpotPass tasks can't register, Miiverse doesn't start (so the Tingle Bottles can't be sent or found), `WPADProbe` finds no remote on any channel, and the system's own applications don't open. Each failure is an `nn::Result` the game already handles, and the ones a player would notice are logged.
 
+### Sound
+
+`ax.cpp` provides AX (`snd_core`): 96 voices, acquired by priority (a lower-priority voice is taken from its owner, whose callback says so), playing 16-bit or 8-bit PCM or DSP ADPCM from guest memory, looped or not, at a pitch (linear resampling), with a volume and its ramp, mixed every 3 ms at 48 kHz into stereo for the television: each voice's main bus of the front channels, the surround and centre folded in. The game's frame callbacks run before each mix on the runtime's AX thread (priority 0, the highest), as on the console. The mix goes to the host's audio (`set_audio_sink`; the settings' TV sound "mono" folds it to one channel). The voices' state and offsets are written back to their `AXVoice` structures, where a program reads them.
+
+Not yet, each logged once when the game first asks: the aux buses and their callbacks (the game's reverb and echo), final-mix callbacks, the voices' filters (low-pass, biquad), the GamePad's own mix and virtual surround, and the Wii Remote's speaker (there is none). With no sound device the window's build stops at start, as the other recomps do (`SDL_AUDIODRIVER=dummy` runs it silent).
+
 ### Memory
 
 | Range | What |
@@ -121,6 +127,7 @@ All in CI on the six configurations:
 - `qilin_cprog_fs_folder`, `qilin_cprog_fs_wua`: the file system on a small test title (`windwaker/tests/fs-title` with the program as its `code/`), once as a dump's folder and once packed as a `.wua` by `pack_wua` (ours, for the tests: every block stored uncompressed, which the format allows). Names in any case, reading across the archive's 64 KiB blocks, positions, folders listed, writing refused on the title's volumes; writing, appending, renaming and removing in the save folder, current folders; both ways of being told an asynchronous call's result.
 - `qilin_cprog_fs_*` also check `nn_save`: an account's folder, the common one, the paths as the file system sees them, an asynchronous open.
 - `qilin_cprog_dynload`: libraries by name in any spelling, an unknown one not found, a function the program doesn't import called through its pointer, a variable found being the program's own, one the runtime lacks still found, the allocators. `qilin_cprog_dynmissing`: calling that last one stops the program naming it.
+- `qilin_cprog_ax`: two voices, PCM at twice the pitch ending on its own and ADPCM looping, and the frame callback every 3 ms (about 66 in 200 ms).
 - `qilin_cprog_procui`: a main loop in the foreground until closed, then told it is exiting, its exit callbacks run once in priority order.
 - `windwaker_format_test`: the formatter's argument passing.
 

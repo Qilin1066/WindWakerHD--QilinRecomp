@@ -7,7 +7,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(WindWakerHDQilinRecomp VERSION 0.12.0 LANGUAGES C CXX)
+project(WindWakerHDQilinRecomp VERSION 0.13.0 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -248,7 +248,7 @@ set(windwaker_warnings "$<IF:$<CXX_COMPILER_ID:MSVC>,/W4;/permissive-;/utf-8;$<$
 add_library(windwaker_cafe STATIC windwaker/src/boot.cpp windwaker/src/coreinit.cpp
     windwaker/src/guest_format.cpp windwaker/src/kernel.cpp windwaker/src/sync.cpp windwaker/src/alarm.cpp
     windwaker/src/memory.cpp windwaker/src/input.cpp windwaker/src/vpad.cpp windwaker/src/fs.cpp windwaker/src/dynload.cpp windwaker/src/procui.cpp
-    windwaker/src/crt.cpp windwaker/src/offline.cpp windwaker/src/gx2.cpp)
+    windwaker/src/crt.cpp windwaker/src/offline.cpp windwaker/src/gx2.cpp windwaker/src/ax.cpp)
 target_include_directories(windwaker_cafe PUBLIC windwaker/src host/include)
 target_link_libraries(windwaker_cafe PUBLIC qilin_rt qilin_game)
 target_compile_options(windwaker_cafe PRIVATE ${windwaker_warnings})
@@ -325,7 +325,7 @@ set_tests_properties(qilin_program_missing PROPERTIES TIMEOUT 30
 # C programs compiled for the Wii U's CPU (tools/testprog: sources, and how
 # the RPX files were made), each checking a part of Cafe OS as the runtime
 # provides it. Each prints "<name>: all passed", or a FAIL line per check.
-foreach(name threads heaps preinit vpad dynload procui)
+foreach(name threads heaps preinit vpad dynload procui ax)
     qilin_add_program(qilin_cprog_${name} ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/${name}.rpx 1)
     add_test(NAME qilin_cprog_${name} COMMAND qilin_cprog_${name} ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/${name}.rpx)
     set_tests_properties(qilin_cprog_${name} PROPERTIES TIMEOUT 60

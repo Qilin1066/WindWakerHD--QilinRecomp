@@ -3,6 +3,7 @@
 // naming itself (qilin::rt::fatal): nothing is stubbed to return a guess.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -28,6 +29,11 @@ void provide_procui();
 void provide_crt();
 void provide_offline();
 void provide_gx2();
+void provide_ax();
+
+// Where AX's mix goes: interleaved 16-bit stereo frames at `rate` Hz, from
+// the AX thread (the window's build sets the host's audio; without, it's dropped).
+void set_audio_sink(void (*sink)(const int16_t* left_right, size_t frames, unsigned rate));
 
 // The console's own language, as the settings choose it (english, french,
 // german, spanish, italian): what UCReadSysConfig gives.

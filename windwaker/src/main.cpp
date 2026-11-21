@@ -39,6 +39,7 @@
 #include "input.hpp"
 #include "kernel.hpp"
 #include "menu.hpp"
+#include "qilin/host/audio.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/pad.hpp"
 #include "qilin/host/paths.hpp"
@@ -95,6 +96,21 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     host::Display display(o);
     qilin::rt::log("graphics device: %s", display.device_name().c_str());
     windwaker::Menu menu(display, settings, folder);
+    // The game's sound (AX's mix), to the default playback device; mono if
+    // the settings' TV sound says so.
+    static host::AudioOut audio;
+    static const windwaker::Settings* sound_settings = &settings;
+    windwaker::set_audio_sink([](const int16_t* lr, size_t frames, unsigned rate) {
+        if (sound_settings->tv_sound == "mono") {
+            static std::vector<int16_t> mono;
+            mono.assign(lr, lr + 2 * frames);
+            for (size_t k = 0; k < frames; ++k)
+                mono[2 * k] = mono[2 * k + 1] = static_cast<int16_t>((int32_t{lr[2 * k]} + lr[2 * k + 1]) / 2);
+            audio.push(mono.data(), frames, rate);
+        } else {
+            audio.push(lr, frames, rate);
+        }
+    });
     // The two pictures: the television's, and the GamePad's in a corner, or
     // swapped in by Tab, or hidden (the settings' "The GamePad's screen").
     // Blank until the game draws them (GX2 is the next part:
