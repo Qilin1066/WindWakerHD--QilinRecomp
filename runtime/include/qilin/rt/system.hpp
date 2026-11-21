@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 
 #include "qilin/rt/cpu.hpp"
 
@@ -73,12 +74,25 @@ bool provide_data_u32(const char* library, const char* name, uint32_t value);
 // The data imports with no value yet: before the program starts, any is an error.
 unsigned unprovided_data(void (*each)(const ImportEntry&));
 
+// What a program can find at run time (OSDynLoad_FindExport) as well as
+// import: any native function provided, imported or not (nullptr if none),
+// and the address of a variable provided with provide_data: its import's slot
+// if the program imports it (so both ways reach one variable), else a cell
+// made with `alloc` the first time it is asked for (0 if nothing provided
+// one by that name).
+Native find_native(const char* library, const char* name);
+uint32_t data_export(const char* library, const char* name, uint32_t (*alloc)(uint32_t size));
+
 // A guest address that, called, runs a native function: for function pointers
 // the runtime gives the program (the default heap's allocator in a variable
 // it imports, say). Such addresses lie in [kNativeBase, kNativeEnd), where
 // nothing else is; at most 4096 of them.
 inline constexpr uint32_t kNativeBase = 0x01FF0000u, kNativeEnd = 0x01FF8000u;
 uint32_t native_address(Native fn, const char* name);
+// An address in that range for a function the runtime has no code for (one a
+// program found by name at run time): calling it stops the runtime, naming
+// `what`. One address per `what`.
+uint32_t missing_native_address(const std::string& what);
 
 // Called before and after every native function the program imports, on the
 // calling thread (a scheduler's preemption point).

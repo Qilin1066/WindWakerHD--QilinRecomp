@@ -8,6 +8,8 @@ SECTIONS
     .text : { *(.text .text.*) }
     .fimport_coreinit ALIGN(32) : { KEEP(*(.fimport_coreinit)) }
     .fimport_vpad ALIGN(32) : { KEEP(*(.fimport_vpad)) }
+    .fimport_nn_save ALIGN(32) : { KEEP(*(.fimport_nn_save)) }
+    .fimport_proc_ui ALIGN(32) : { KEEP(*(.fimport_proc_ui)) }
     . = 0x10000000;
     .rodata : { *(.rodata .rodata.*) }
     .data : { *(.data .data.* .sdata .sdata.* .sdata2 .sdata2.*) }

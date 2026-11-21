@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -61,6 +62,14 @@ struct State {
     Program program;
     std::vector<Native> natives;  // one per import; nullptr: not provided
     std::vector<bool> data_provided;  // one per import
+    std::vector<NativeEntry> all_natives;  // everything provided, imported or not
+    struct Data {
+        std::string library, name;
+        std::vector<uint8_t> value;
+        uint32_t cell = 0;  // where it lives when it isn't imported (0: not made yet)
+    };
+    std::vector<Data> all_data;
+    std::mutex exports_mutex;  // all_data's cells
     std::vector<Range> ranges;    // what map() has backed, sorted, merged
     std::mutex ranges_mutex;
     bool trace = false;           // QILIN_TRACE=1: log every call into a native function
@@ -89,6 +98,9 @@ struct NativeSlot {
 NativeSlot g_native_slots[(kNativeEnd - kNativeBase) / 8];
 std::atomic<uint32_t> g_native_count{0};
 std::mutex g_native_mutex;
+std::deque<std::string> g_missing_names;  // the names of missing_native_address's slots
+// Stands for a function the runtime lacks (never called: the caller stops first).
+void missing_native(Cpu&) {}
 
 void call_native_address(Cpu& c, uint32_t address) {
     const uint32_t i = (address - kNativeBase) / 8;
@@ -96,6 +108,7 @@ void call_native_address(Cpu& c, uint32_t address) {
                           ? g_native_slots[i].fn.load(std::memory_order_acquire)
                           : nullptr;
     if (!fn) fatal(&c, "call to %08X, in the runtime's native range but not one of its functions (from %08X)", address, c.lr);
+    if (fn == missing_native) fatal(&c, "no native code yet for %s, called from %08X", g_native_slots[i].name, c.lr);
     if (g_before) g_before(c);
     fn(c);
     if (g_after) g_after(c);
@@ -204,6 +217,7 @@ bool mapped(uint32_t address, uint32_t size) {
 void provide(std::span<const NativeEntry> natives) {
     const auto& imp = g->program.imports;
     for (const NativeEntry& n : natives) {
+        g->all_natives.push_back(n);
         for (size_t i = 0; i < imp.size(); ++i) {
             if (std::strcmp(imp[i].name, n.name) != 0 || std::strcmp(imp[i].library, n.library) != 0) continue;
             if (imp[i].data) fatal(nullptr, "%s (%s) is imported as data, and was provided as a function", n.name, n.library);
@@ -232,6 +246,7 @@ void set_native_hooks(NativeHook before, NativeHook after) {
 
 bool provide_data(const char* library, const char* name, std::span<const uint8_t> value) {
     if (value.size() > 8) fatal(nullptr, "data import %s (%s): %zu bytes, more than an import's slot holds", name, library, value.size());
+    g->all_data.push_back({library, name, {value.begin(), value.end()}, 0});
     const auto& imp = g->program.imports;
     for (size_t i = 0; i < imp.size(); ++i) {
         if (std::strcmp(imp[i].name, name) != 0 || std::strcmp(imp[i].library, library) != 0) continue;
@@ -262,6 +277,27 @@ unsigned unprovided_data(void (*each)(const ImportEntry&)) {
     return count;
 }
 
+Native find_native(const char* library, const char* name) {
+    for (const NativeEntry& n : g->all_natives)
+        if (std::strcmp(n.name, name) == 0 && std::strcmp(n.library, library) == 0) return n.fn;
+    return nullptr;
+}
+
+uint32_t data_export(const char* library, const char* name, uint32_t (*alloc)(uint32_t size)) {
+    for (const ImportEntry& e : g->program.imports)
+        if (e.data && std::strcmp(e.name, name) == 0 && std::strcmp(e.library, library) == 0) return e.address;
+    const std::lock_guard lock(g->exports_mutex);
+    for (State::Data& d : g->all_data) {
+        if (d.name != name || d.library != library) continue;
+        if (!d.cell) {
+            d.cell = alloc(8);
+            std::memcpy(guest_ptr(d.cell), d.value.data(), d.value.size());
+        }
+        return d.cell;
+    }
+    return 0;
+}
+
 uint32_t native_address(Native fn, const char* name) {
     const std::lock_guard lock(g_native_mutex);
     const uint32_t n = g_native_count.load(std::memory_order_relaxed);
@@ -270,6 +306,19 @@ uint32_t native_address(Native fn, const char* name) {
     if (n == std::size(g_native_slots)) fatal(nullptr, "more than %zu native function addresses", std::size(g_native_slots));
     g_native_slots[n].name = name;
     g_native_slots[n].fn.store(fn, std::memory_order_release);
+    g_native_count.store(n + 1, std::memory_order_release);
+    return kNativeBase + 8 * n;
+}
+
+uint32_t missing_native_address(const std::string& what) {
+    const std::lock_guard lock(g_native_mutex);
+    const uint32_t n = g_native_count.load(std::memory_order_relaxed);
+    for (uint32_t i = 0; i < n; ++i)
+        if (g_native_slots[i].fn.load(std::memory_order_relaxed) == missing_native && what == g_native_slots[i].name)
+            return kNativeBase + 8 * i;
+    if (n == std::size(g_native_slots)) fatal(nullptr, "more than %zu native function addresses", std::size(g_native_slots));
+    g_native_slots[n].name = g_missing_names.emplace_back(what).c_str();
+    g_native_slots[n].fn.store(missing_native, std::memory_order_release);
     g_native_count.store(n + 1, std::memory_order_release);
     return kNativeBase + 8 * n;
 }

@@ -61,6 +61,19 @@ int32_t FSOpenFileAsync(FSClient *, FSCmdBlock *, const char *path, const char *
 int32_t FSGetStatAsync(FSClient *, FSCmdBlock *, const char *path, FSStat *stat, uint32_t mask, const FSAsyncData *data);
 FSAsyncResult *FSGetAsyncResult(OSMessage *message);
 
+int32_t SAVEInit(void);
+int32_t SAVEInitSaveDir(uint8_t account);
+int32_t SAVEGetSharePath(uint8_t account, char *out, uint32_t size);
+int32_t SAVEOpenFile(FSClient *, FSCmdBlock *, uint8_t account, const char *path, const char *mode, int32_t *handle,
+                     uint32_t mask);
+int32_t SAVEGetStat(FSClient *, FSCmdBlock *, uint8_t account, const char *path, FSStat *stat, uint32_t mask);
+int32_t SAVERemove(FSClient *, FSCmdBlock *, uint8_t account, const char *path, uint32_t mask);
+int32_t SAVERename(FSClient *, FSCmdBlock *, uint8_t account, const char *from, const char *to, uint32_t mask);
+int32_t SAVEGetFreeSpaceSize(FSClient *, FSCmdBlock *, uint8_t account, uint64_t *free, uint32_t mask);
+int32_t SAVEFlushQuota(FSClient *, FSCmdBlock *, uint8_t account, uint32_t mask);
+int32_t SAVEOpenFileAsync(FSClient *, FSCmdBlock *, uint8_t account, const char *path, const char *mode,
+                          int32_t *handle, uint32_t mask, const FSAsyncData *data);
+
 static FSClient client;
 static FSCmdBlock block;
 static uint8_t buffer[1024];
@@ -192,6 +205,45 @@ static void test_async(void) {
     CHECK_EQ(r->status, NOT_FOUND);
 }
 
+static void test_nn_save(void) {
+    char path[64];
+    CHECK_EQ(SAVEInit(), 0);
+    CHECK_EQ(SAVEInitSaveDir(1), 0);
+    CHECK_EQ(SAVEGetSharePath(0xFF, path, sizeof path), 0);
+    CHECK(same(path, "/vol/save/common"));
+
+    int32_t h = -1;
+    FSStat st;
+    SAVERemove(&client, &block, 1, "slot.dat", ALL);
+    SAVERemove(&client, &block, 1, "slot2.dat", ALL);
+    CHECK_EQ(SAVEOpenFile(&client, &block, 1, "slot.dat", "w", &h, ALL), 0);
+    CHECK_EQ(FSWriteFile(&client, &block, "zelda", 1, 5, h, 0, ALL), 5);
+    FSCloseFile(&client, &block, h, ALL);
+    /* The same file through the file system: the account's own folder. */
+    CHECK_EQ(FSGetStat(&client, &block, "/vol/save/80000001/slot.dat", &st, ALL), 0);
+    CHECK_EQ(st.size, 5);
+    CHECK_EQ(SAVEGetStat(&client, &block, 1, "/slot.dat", &st, ALL), 0);
+    CHECK_EQ(SAVERename(&client, &block, 1, "slot.dat", "slot2.dat", ALL), 0);
+    CHECK_EQ(SAVEGetStat(&client, &block, 1, "slot.dat", &st, ALL), NOT_FOUND);
+    CHECK_EQ(SAVEGetStat(&client, &block, 0xFF, "slot2.dat", &st, ALL), NOT_FOUND); /* not in common */
+
+    OSInitEvent(&done, 0, OS_EVENT_MODE_AUTO);
+    FSAsyncData data = {finished, 7, 0};
+    async_status = 99;
+    CHECK_EQ(SAVEOpenFileAsync(&client, &block, 1, "slot2.dat", "r", &h, ALL, &data), 0);
+    OSWaitEvent(&done);
+    CHECK_EQ(async_status, 0);
+    CHECK_EQ(FSReadFile(&client, &block, buffer, 1, 16, h, 0, ALL), 5);
+    CHECK(memcmp(buffer, "zelda", 5) == 0);
+    FSCloseFile(&client, &block, h, ALL);
+    CHECK_EQ(SAVERemove(&client, &block, 1, "slot2.dat", ALL), 0);
+
+    uint64_t free = 0;
+    CHECK_EQ(SAVEGetFreeSpaceSize(&client, &block, 1, &free, ALL), 0);
+    CHECK(free > 0);
+    CHECK_EQ(SAVEFlushQuota(&client, &block, 1, ALL), 0);
+}
+
 void qilin_test(void) {
     FSInit();
     CHECK_EQ(FSAddClient(&client, ALL), 0);
@@ -199,4 +251,5 @@ void qilin_test(void) {
     test_content();
     test_saves();
     test_async();
+    test_nn_save();
 }

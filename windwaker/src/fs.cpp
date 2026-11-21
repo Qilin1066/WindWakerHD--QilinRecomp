@@ -17,6 +17,7 @@
 #include "fs.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -397,7 +398,16 @@ bool split(const std::string& cwd, const std::string& given, Volume*& volume, st
     return true;
 }
 
+// nn_save's calls name a file within an account's save folder: the path the
+// file system is to use is made on the host and passed in place of a guest
+// address as one of these (never an address: the top of the address space
+// isn't memory a program can have).
+constexpr uint32_t kHostPath[2] = {0xFFFFFF00u, 0xFFFFFF10u};
+thread_local std::string g_host_path[2];
+
 std::string path_arg(rt::Cpu& c, uint32_t a) {
+    for (int i = 0; i < 2; ++i)
+        if (a == kHostPath[i]) return g_host_path[i];
     std::string s;
     for (uint32_t i = 0; i < kMaxPath; ++i) {
         if (!rt::mapped(a + i, 1)) rt::fatal(&c, "a file path at %08X that runs out of memory", a);
@@ -605,6 +615,15 @@ int32_t cmd_free_space(rt::Cpu& c, Client& client, const Args& a) {
     return kOk;
 }
 
+// (path): the console commits a save folder's changes here; the host's
+// files are written as they go.
+int32_t cmd_flush_quota(rt::Cpu& c, Client& client, const Args& a) {
+    Volume* v = nullptr;
+    std::string rel;
+    if (!split(client.cwd, path_arg(c, a[0]), v, rel)) return kNotFound;
+    return v->writable() ? kOk : kPermissionError;
+}
+
 // ---------------------------------------------------------------- calls
 
 // The asynchronous results, delivered by the app I/O thread.
@@ -638,16 +657,22 @@ void check_mask(rt::Cpu& c, const char* name, int32_t status, uint32_t mask, con
     if (status >= 0 || status == kEnd) return;
     if (flag_of(status) & mask) return;
     std::string detail;
-    if (!a.empty() && rt::mapped(a[0], 1) && rt::peek8(a[0]) == '/') detail = " (" + path_arg(c, a[0]) + ")";
+    if (!a.empty() && (a[0] == kHostPath[0] || (rt::mapped(a[0], 1) && rt::peek8(a[0]) == '/')))
+        detail = " (" + path_arg(c, a[0]) + ")";
     rt::fatal(&c, "%s%s: %s (status %d), which the program doesn't handle (error mask %08X): the console would stop here too",
               name, detail.c_str(), status_name(status), status, mask);
 }
 
 // A synchronous call: `n` arguments after the client and block, the error mask last.
-int32_t run(rt::Cpu& c, const char* name, Command cmd, unsigned n, Args& args) {
-    const uint32_t client = c.r[3];
-    args.clear();
+// The arguments after the client and the block.
+Args fs_args(rt::Cpu& c, unsigned n) {
+    Args args;
     for (unsigned i = 0; i < n; ++i) args.push_back(arg(c, 2 + i));
+    return args;
+}
+
+int32_t run(rt::Cpu& c, const char* name, Command cmd, const Args& args) {
+    const uint32_t client = c.r[3];
     const std::lock_guard g(g_mutex);
     const auto it = g_clients.find(client);
     if (it == g_clients.end()) rt::fatal(&c, "%s with client %08X, which FSAddClient never added", name, client);
@@ -656,23 +681,10 @@ int32_t run(rt::Cpu& c, const char* name, Command cmd, unsigned n, Args& args) {
     return status;
 }
 
-template <const char* Name, Command Cmd, unsigned N>
-void sync_call(rt::Cpu& c) {
-    Args args;
-    const int32_t status = run(c, Name, Cmd, N, args);
-    check_mask(c, Name, status, arg(c, 2 + N), args);
-    c.r[3] = static_cast<uint32_t>(status);
-}
-
-// The same, ...Async: the FSAsyncData after the error mask. The result is
-// delivered after the call returns.
-template <const char* Name, Command Cmd, unsigned N>
-void async_call(rt::Cpu& c) {
-    Args args;
+// A call's result once its command has run: returned (synchronous) or
+// reported after the call returns (asynchronous, `data` its FSAsyncData).
+void finish_async(rt::Cpu& c, const char* name, int32_t status, uint32_t data) {
     const uint32_t client = c.r[3], block = c.r[4];
-    const uint32_t mask = arg(c, 2 + N), data = arg(c, 3 + N);
-    const int32_t status = run(c, Name, Cmd, N, args);
-    check_mask(c, Name, status, mask, args);
     const uint32_t result = block + kResultInBlock;
     const uint32_t callback = rt::peek32(data), param = rt::peek32(data + 4), queue = rt::peek32(data + 8);
     std::memset(rt::guest_ptr(result), 0, 0x28);
@@ -690,11 +702,80 @@ void async_call(rt::Cpu& c) {
         g_pending.push_back({client, block, result, status});
         kernel::wake_one(g_io_wait);
     } else if (queue) {
-        if (!post_message(queue, result + 0x0C)) rt::fatal(&c, "%s: its message queue %08X is full", Name, queue);
+        if (!post_message(queue, result + 0x0C)) rt::fatal(&c, "%s: its message queue %08X is full", name, queue);
     } else {
-        rt::fatal(&c, "%s with neither a callback nor a message queue for its result", Name);
+        rt::fatal(&c, "%s with neither a callback nor a message queue for its result", name);
     }
     c.r[3] = kOk;
+}
+
+// FS<call>(client, block, N arguments, mask) and FS<call>Async(..., mask, data).
+template <const char* Name, Command Cmd, unsigned N>
+void sync_call(rt::Cpu& c) {
+    const Args args = fs_args(c, N);
+    const int32_t status = run(c, Name, Cmd, args);
+    check_mask(c, Name, status, arg(c, 2 + N), args);
+    c.r[3] = static_cast<uint32_t>(status);
+}
+template <const char* Name, Command Cmd, unsigned N>
+void async_call(rt::Cpu& c) {
+    const Args args = fs_args(c, N);
+    const int32_t status = run(c, Name, Cmd, args);
+    check_mask(c, Name, status, arg(c, 2 + N), args);
+    finish_async(c, Name, status, arg(c, 3 + N));
+}
+
+// ---------------------------------------------------------------- nn_save
+// SAVE<call>(client, block, account, ...) is FS<call> with the paths (the
+// first P arguments after the account; P = 0: one, the account's folder
+// itself, is put before them) within the account's save folder:
+// /vol/save/<the account's persistent ID> (accounts 1-12), or
+// /vol/save/common (0xFF, the title's shared saves).
+
+std::string account_folder(rt::Cpu& c, uint32_t account) {
+    if (account == 0xFF) return "/vol/save/common";
+    if (account < 1 || account > 12) rt::fatal(&c, "a save call for account slot %u, which isn't one (1-12, or 0xFF)", account);
+    char id[32];
+    std::snprintf(id, sizeof id, "/vol/save/%08x", 0x80000000u + account);
+    return id;
+}
+
+template <unsigned N, unsigned P>
+Args save_args(rt::Cpu& c) {
+    const std::string folder = account_folder(c, arg(c, 2));
+    Args args;
+    if (P == 0) {
+        g_host_path[0] = folder;
+        args.push_back(kHostPath[0]);
+    }
+    for (unsigned i = 0; args.size() < N; ++i) {
+        uint32_t a = arg(c, 3 + i);
+        if (i < P) {
+            const std::string given = path_arg(c, a);
+            g_host_path[i] = folder + (given.starts_with("/") ? "" : "/") + given;
+            a = kHostPath[i];
+        }
+        args.push_back(a);
+    }
+    return args;
+}
+// The mask comes after the account and the call's own arguments.
+template <unsigned N, unsigned P>
+constexpr unsigned save_mask_at = 3 + (P == 0 ? N - 1 : N);
+
+template <const char* Name, Command Cmd, unsigned N, unsigned P>
+void save_sync(rt::Cpu& c) {
+    const Args args = save_args<N, P>(c);
+    const int32_t status = run(c, Name, Cmd, args);
+    check_mask(c, Name, status, arg(c, save_mask_at<N, P>), args);
+    c.r[3] = static_cast<uint32_t>(status);
+}
+template <const char* Name, Command Cmd, unsigned N, unsigned P>
+void save_async(rt::Cpu& c) {
+    const Args args = save_args<N, P>(c);
+    const int32_t status = run(c, Name, Cmd, args);
+    check_mask(c, Name, status, arg(c, save_mask_at<N, P>), args);
+    finish_async(c, Name, status, arg(c, save_mask_at<N, P> + 1));
 }
 
 #define FS_CALLS(X)                                     \
@@ -719,12 +800,28 @@ void async_call(rt::Cpu& c) {
     X(FSRemove, cmd_remove, 1)                          \
     X(FSRename, cmd_rename, 2)                          \
     X(FSChangeDir, cmd_change_dir, 1)                   \
-    X(FSGetFreeSpaceSize, cmd_free_space, 2)
+    X(FSGetFreeSpaceSize, cmd_free_space, 2)            \
+    X(FSFlushQuota, cmd_flush_quota, 1)
 
 #define DECLARE_NAMES(name, cmd, n)            \
     constexpr char k_##name[] = #name;         \
     constexpr char k_##name##Async[] = #name "Async";
 FS_CALLS(DECLARE_NAMES)
+
+// nn_save's: the name, the FS command, its argument count, the paths among them.
+#define SAVE_CALLS(X)                                   \
+    X(SAVEOpenFile, cmd_open_file, 3, 1)                \
+    X(SAVEGetStat, cmd_stat, 2, 1)                      \
+    X(SAVEOpenDir, cmd_open_dir, 2, 1)                  \
+    X(SAVEMakeDir, cmd_make_dir, 1, 1)                  \
+    X(SAVERemove, cmd_remove, 1, 1)                     \
+    X(SAVERename, cmd_rename, 2, 2)                     \
+    X(SAVEChangeDir, cmd_change_dir, 1, 1)              \
+    X(SAVEGetFreeSpaceSize, cmd_free_space, 2, 0)       \
+    X(SAVEFlushQuota, cmd_flush_quota, 1, 0)
+#define DECLARE_SAVE_NAMES(name, cmd, n, p) DECLARE_NAMES(name, cmd, n)
+SAVE_CALLS(DECLARE_SAVE_NAMES)
+#undef DECLARE_SAVE_NAMES
 #undef DECLARE_NAMES
 
 void FSInit(rt::Cpu&) {}
@@ -770,6 +867,34 @@ void FSGetLastError(rt::Cpu& c) {
 }
 void FSSetStateChangeNotification(rt::Cpu&) {}  // the volumes never change state
 
+// SAVEStatus SAVEInit(void), SAVEShutdown: the save volume is always there.
+void SAVEInit(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    std::error_code ec;
+    fs::create_directories(g_save_folder / "common", ec);
+    c.r[3] = kOk;
+}
+void SAVEShutdown(rt::Cpu&) {}
+// SAVEStatus SAVEInitSaveDir(uint8_t account): makes the account's folder.
+void SAVEInitSaveDir(rt::Cpu& c) {
+    const std::string folder = account_folder(c, c.r[3] & 0xFF);
+    const std::lock_guard g(g_mutex);
+    std::error_code ec;
+    fs::create_directories(g_save_folder / folder.substr(std::string_view("/vol/save/").size()), ec);
+    c.r[3] = static_cast<uint32_t>(ec ? kAccessError : kOk);
+}
+// SAVEStatus SAVEGetSharePath(uint8_t account, char* out, uint32_t size)
+void SAVEGetSharePath(rt::Cpu& c) {
+    const std::string folder = account_folder(c, c.r[3] & 0xFF);
+    const uint32_t out = c.r[4], size = c.r[5];
+    if (size <= folder.size()) {
+        c.r[3] = static_cast<uint32_t>(kMax);
+        return;
+    }
+    std::memcpy(rt::guest_ptr(out), folder.c_str(), folder.size() + 1);
+    c.r[3] = kOk;
+}
+
 const rt::NativeEntry kFs[] = {
 #define ENTRIES(name, cmd, n)                                    \
     {"coreinit", #name, sync_call<k_##name, cmd, n>},           \
@@ -789,6 +914,15 @@ const rt::NativeEntry kFs[] = {
     {"coreinit", "FSGetVolumeState", FSGetVolumeState},
     {"coreinit", "FSGetLastError", FSGetLastError},
     {"coreinit", "FSSetStateChangeNotification", FSSetStateChangeNotification},
+#define SAVE_ENTRIES(name, cmd, n, p)                              \
+    {"nn_save", #name, save_sync<k_##name, cmd, n, p>},             \
+    {"nn_save", #name "Async", save_async<k_##name##Async, cmd, n, p>},
+    SAVE_CALLS(SAVE_ENTRIES)
+#undef SAVE_ENTRIES
+    {"nn_save", "SAVEInit", SAVEInit},
+    {"nn_save", "SAVEShutdown", SAVEShutdown},
+    {"nn_save", "SAVEInitSaveDir", SAVEInitSaveDir},
+    {"nn_save", "SAVEGetSharePath", SAVEGetSharePath},
 };
 
 }  // namespace

@@ -36,13 +36,16 @@ PROGRAMS = {
     "idle": {"sources": ["idle.c"], "exports": [], "stack": 0x20000},
     "vpad": {"sources": ["vpad.c"], "exports": [], "stack": 0x20000},
     "fs": {"sources": ["fs.c"], "exports": [], "stack": 0x20000},
+    "dynload": {"sources": ["dynload.c"], "exports": [], "stack": 0x20000},
+    "dynmissing": {"sources": ["dynmissing.c"], "exports": [], "stack": 0x20000},
+    "procui": {"sources": ["procui.c"], "exports": [], "stack": 0x20000},
 }
 
 # Imports that are variables rather than functions.
 DATA_IMPORTS = {"MEMAllocFromDefaultHeap", "MEMAllocFromDefaultHeapEx", "MEMFreeToDefaultHeap"}
 # The library an import comes from, by its name's prefix (coreinit otherwise).
 # link.ld has a section for each.
-LIBRARIES = [("VPAD", "vpad")]
+LIBRARIES = [("VPAD", "vpad"), ("SAVE", "nn_save"), ("ProcUI", "proc_ui")]
 
 
 def library_of(name):
