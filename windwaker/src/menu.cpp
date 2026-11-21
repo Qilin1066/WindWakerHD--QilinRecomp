@@ -506,7 +506,9 @@ void Menu::display_page() {
     int screen = int(s_.gamepad_screen);
     ImGui::RadioButton("In a corner", &screen, int(GamePadScreen::inset));
     ImGui::SameLine();
-    ImGui::RadioButton("A window of its own", &screen, int(GamePadScreen::window));
+    ImGui::BeginDisabled();  // a second window isn't made yet
+    ImGui::RadioButton("A window of its own (not yet)", &screen, int(GamePadScreen::window));
+    ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::RadioButton("Swapped in (Tab)", &screen, int(GamePadScreen::swap));
     ImGui::SameLine();
@@ -516,7 +518,8 @@ void Menu::display_page() {
         int size = int(s_.gamepad_size);
         if (ImGui::SliderInt("Its size", &size, 10, 50, "%d%% of the width", ImGuiSliderFlags_AlwaysClamp)) s_.gamepad_size = unsigned(size);
     }
-    ImGui::TextDisabled("The map, the items and the menus the game puts on the GamePad. (Not drawn yet: the graphics come next.)");
+    ImGui::TextDisabled("The map, the items and the menus the game puts on the GamePad: click or drag on it to touch it.");
+    ImGui::TextDisabled("(Its picture is blank until the graphics are in.)");
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();
     ImGui::TextDisabled("(any key or button comes back)");

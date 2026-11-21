@@ -24,7 +24,11 @@ With the window (the game's build: `QILIN_WINDOW`), the host's main thread keeps
 
 The settings menu is the other recomps' (`menu.*`, `settings.*`; `docs/roadmap-and-design-targets.md` lists its pages). Opening it pauses the game: every guest thread stops at its next switch point (`kernel::request_pause`), and the menu opens once no guest code runs, or after a second if a thread doesn't reach one (logged). Closing it saves `windwakerhd.ini` and lets the threads go on.
 
-Checked by hand (not in CI, which has no display): on a virtual X display with Mesa's software Vulkan, the window opens, the hint shows, F1 opens the menu over a running test program whose frame count stops while it's open and goes on after, and the three pages draw. The PowerShell build script has not been run.
+The GamePad's picture is shown as the settings say (`gamepad_screen`): in the window's bottom-right corner over the television's (the default; `gamepad_size`% of the window's width, never over half its height, a margin of 1.5% of the smaller side: `host/include/qilin/host/layout.hpp`), swapped in with Tab (one picture at a time, filling the window), or hidden. A window of its own is offered greyed out: not made yet. The host draws the second picture with the plain look, always smooth (`Display::present_pair` for uploaded pictures, `present_images` for ones drawn on its GPU, which GX2's will be). Until GX2 is in, the television's picture is black and the GamePad's dark grey, so its place shows.
+
+The touch screen is the mouse on the GamePad's picture, wherever it is shown: the left button held there is a touch, where the pointer is (0 to 1 across and down, which `vpad.cpp` turns into the GamePad's raw coordinates). A click there is a touch only, not also the GamePad button bound to the mouse, if one is.
+
+Checked by hand (not in CI, which has no display): on a virtual X display with Mesa's software Vulkan, the window opens, the hint shows, F1 opens the menu over a running test program whose frame count stops while it's open and goes on after, and the three pages draw. For the GamePad's picture: a click on the corner picture a quarter of the way across and down reaches the program as a touch at 213, 119 of 854 × 480, a drag to its middle at 426, 239, and a release as one; in the swapped mode a click is no touch until Tab brings the GamePad's picture forward, then 427, 240 at the window's middle. The PowerShell build script has not been run.
 
 ### The GamePad
 
