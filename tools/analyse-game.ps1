@@ -1,6 +1,6 @@
 # Builds the qilin tool and runs the first analysis on your copy of the game.
 #
-#   powershell -ExecutionPolicy Bypass -File tools\analyse-game.ps1 [-Game <path>] [-ChooseGame] [-Pull]
+#   powershell -ExecutionPolicy Bypass -File tools\analyse-game.ps1 [-Game <path>] [-ChooseGame] [-Pull] [-Content]
 #
 # On Windows, "Analyse game.bat" in the project's folder runs it for you:
 # double-click it. It needs Visual Studio 2022 17.10 or newer (with "Desktop
@@ -10,13 +10,15 @@
 # (build\game-path.txt), else asks with a file picker. Everything it writes
 # goes to analysis-out\ (never committed): the executable's summary, the
 # libraries and functions it imports, its symbols, its instruction profile,
-# and the game's code and meta folders if your copy is a .wua.
+# and the game's code and meta folders if your copy is a .wua (with -Content,
+# its content folder too, and content-list.txt: "Extract content.bat").
 #
 # Keep this file ASCII-only and Windows PowerShell 5.1-compatible.
 param(
     [string]$Game = "",
     [switch]$ChooseGame,
-    [switch]$Pull
+    [switch]$Pull,
+    [switch]$Content
 )
 $ErrorActionPreference = "Stop"
 trap {   # any failure: say what in one red line, and end with an error code
@@ -106,6 +108,19 @@ if ($Game -match '\.wua$') {
     $titles = Get-Content (Join-Path $out "wua.txt") | ForEach-Object { if ($_ -match '\s(\S+)/(code|meta)$') { $Matches[1] + "/" + $Matches[2] } }
     foreach ($t in $titles) {
         Invoke-Step "Extracting $t" $qilin @("extract", $Game, "-o", (Join-Path $out "extracted"), "--only", $t)
+    }
+    # -Content: the game's content folder too (about 1.8 GB), and a list of
+    # its files with their sizes, so a session can ask for the ones it needs.
+    if ($Content) {
+        $contents = Get-Content (Join-Path $out "wua.txt") | ForEach-Object { if ($_ -match '\s(\S+)/content$') { $Matches[1] + "/content" } }
+        foreach ($t in $contents) {
+            Invoke-Step "Extracting $t (about 1.8 GB: a few minutes)" $qilin @("extract", $Game, "-o", (Join-Path $out "extracted"), "--only", $t)
+        }
+        $root = Join-Path $out "extracted"
+        Write-Host "== Listing the content" -ForegroundColor Cyan
+        Get-ChildItem -Path $root -Recurse -File | Where-Object { $_.FullName -match '[\\/]content[\\/]' } |
+            ForEach-Object { "{0,12} {1}" -f $_.Length, $_.FullName.Substring($root.Length + 1).Replace('\', '/') } |
+            Set-Content -Path (Join-Path $out "content-list.txt") -Encoding UTF8
     }
 }
 Invoke-Step "The executable" $qilin @("info", $Game, "--json", (Join-Path $out "info.json"))

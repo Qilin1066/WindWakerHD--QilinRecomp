@@ -2,6 +2,11 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/). While the recompiler is being built, a minor bump (0.**x**) marks a milestone and a patch bump (0.x.**y**) a fix. 1.0.0 will be the first build that plays the game. Past entries are never rewritten.
 
+## [Unreleased]
+
+### Added
+- `Extract content.bat` (and `-Content` for `tools/analyse-game.ps1`): the analysis, plus the game's `content/` folder written out and listed with its files' sizes (`analysis-out/content-list.txt`), so a session can ask for the files it needs.
+
 ## [0.11.0] - 2026-11-21
 
 The game runs its start-up, up to its first graphics call (`GX2Init`).
