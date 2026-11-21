@@ -368,7 +368,10 @@ int cmd_lift(const Args& a) {
                                      m.data ? "true" : "false");
         if (m.data) continue;
         ++import_functions;
-        header += std::format("void {}(::qilin::rt::Cpu& c);  // {} ({})\n", fn_name(m.address), m.name, m.library);
+        // The import's name and library are in table.cpp, not here: every
+        // lifted file includes this header, so it holds only what they need
+        // (a change elsewhere doesn't rebuild the whole game).
+        header += std::format("void {}(::qilin::rt::Cpu& c);\n", fn_name(m.address));
         thunks += std::format("void {}(Cpu& c) {{ c.hooks->replaced(c, 0x{:08X}u); }}  // {}\n", fn_name(m.address), m.address,
                               m.name);
         table[m.address] = fn_name(m.address);

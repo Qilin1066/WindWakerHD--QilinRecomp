@@ -1,0 +1,620 @@
+// GX2, the Wii U's graphics library: what a game draws with.
+//
+// The plan (docs/graphics.md): GX2 is provided at its API, each call turned
+// into the renderer's own commands on Vulkan 1.3, with the game's shaders
+// translated at build time. This file has the first part: initialisation,
+// the television's and the GamePad's scan buffers, the swap and its pacing
+// (60 swaps a second at most, as the console's display), the GPU's clocks,
+// and the drawing calls recorded (with display lists), counted and logged,
+// but not yet drawn. A call that isn't in either part stops the program,
+// naming it, as every import nothing provides does.
+//
+// Names, enum values and structure layouts are from wut's headers (zlib licence).
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "cafe.hpp"
+#include "kernel.hpp"
+#include "qilin/rt/system.hpp"
+
+namespace windwaker {
+
+using namespace qilin;
+
+namespace {
+
+// ---------------------------------------------------------------- state
+
+struct ScanBuffer {
+    uint32_t address = 0, size = 0, mode = 0, format = 0, buffering = 0;
+    bool enabled = false;
+    uint32_t scale_x = 0, scale_y = 0;
+};
+
+std::mutex g_mutex;
+bool g_initialised = false;
+int g_main_core = -1;
+uint32_t g_command_base = 0, g_command_size = 0;  // the command buffer pool the program gave GX2Init
+ScanBuffer g_tv, g_drc;
+uint32_t g_swap_interval = 1;
+std::atomic<uint32_t> g_swaps{0}, g_flips{0};
+std::atomic<uint64_t> g_last_flip{0}, g_last_vsync{0};
+kernel::Clock::time_point g_next_vsync{};
+
+// ---------------------------------------------------------------- sizes
+
+struct Dims {
+    uint32_t w, h;
+};
+// GX2TVRenderMode: 1 480p 4:3, 2 480p 16:9, 3 720p, 5 1080p (4 is unused).
+std::optional<Dims> tv_dims(uint32_t mode) {
+    switch (mode) {
+    case 1: return Dims{640, 480};
+    case 2: return Dims{854, 480};
+    case 3: return Dims{1280, 720};
+    case 5: return Dims{1920, 1080};
+    default: return std::nullopt;
+    }
+}
+uint32_t bytes_per_pixel(rt::Cpu& c, uint32_t format, const char* call) {
+    switch (format) {
+    case 0x01A: case 0x41A: case 0x019: return 4;  // R8G8B8A8 (UNORM, SRGB), R10G10B10A2
+    default: rt::fatal(&c, "%s with scan buffer format %03X, which isn't handled yet", call, format);
+    }
+}
+uint32_t buffers(rt::Cpu& c, uint32_t mode, const char* call) {
+    if (mode < 1 || mode > 3) rt::fatal(&c, "%s with buffering mode %u, which isn't one", call, mode);
+    return mode;  // single 1, double 2, triple 3
+}
+
+// ---------------------------------------------------------------- initialisation
+
+// void GX2Init(uint32_t* attributes): (attribute, value) pairs, ended by 0.
+void GX2Init(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    if (g_initialised) rt::fatal(&c, "GX2Init twice");
+    for (uint32_t at = c.r[3]; at;) {
+        const uint32_t attribute = rt::peek32(at);
+        if (attribute == 0) break;
+        const uint32_t value = rt::peek32(at + 4);
+        switch (attribute) {
+        case 1: g_command_base = value; break;  // GX2_INIT_CMD_BUF_BASE
+        case 2: g_command_size = value; break;  // GX2_INIT_CMD_BUF_POOL_SIZE
+        case 7: case 8: case 9: case 10: case 11: break;  // argc, argv, profiling, toss stage, the I/O thread's stack: nothing here
+        default: rt::fatal(&c, "GX2Init with attribute %u, which isn't known", attribute);
+        }
+        at += 8;
+    }
+    g_main_core = kernel::core_of(kernel::current());
+    g_initialised = true;
+    g_next_vsync = kernel::Clock::now();
+    rt::log("GX2: initialised on core %d (command buffer pool %08X, %u bytes)", g_main_core, g_command_base, g_command_size);
+}
+void GX2Shutdown(rt::Cpu&) {
+    const std::lock_guard g(g_mutex);
+    g_initialised = false;
+}
+// The commands run as they're given: nothing waits in a queue.
+void GX2Flush(rt::Cpu&) {}
+void GX2DrawDone(rt::Cpu& c) { c.r[3] = 1; }
+
+// uint32_t GX2TempGetGPUVersion(void): the Wii U's GPU (Latte) is version 2.
+void GX2TempGetGPUVersion(rt::Cpu& c) { c.r[3] = 2; }
+
+// ---------------------------------------------------------------- scan buffers
+
+// void GX2CalcTVSize(GX2TVRenderMode, GX2SurfaceFormat, GX2BufferingMode, uint32_t* size, uint32_t* scaleNeeded)
+void GX2CalcTVSize(rt::Cpu& c) {
+    const auto d = tv_dims(c.r[3]);
+    if (!d) rt::fatal(&c, "GX2CalcTVSize with render mode %u, which isn't one", c.r[3]);
+    const uint32_t size = d->w * d->h * bytes_per_pixel(c, c.r[4], "GX2CalcTVSize") * buffers(c, c.r[5], "GX2CalcTVSize");
+    if (c.r[6]) rt::poke32(c.r[6], size);
+    if (c.r[7]) rt::poke32(c.r[7], 0);
+}
+// void GX2CalcDRCSize(GX2DrcRenderMode, GX2SurfaceFormat, GX2BufferingMode, uint32_t* size, uint32_t* unk)
+void GX2CalcDRCSize(rt::Cpu& c) {
+    if (c.r[3] != 1 && c.r[3] != 2) rt::fatal(&c, "GX2CalcDRCSize with render mode %u, which isn't one", c.r[3]);
+    const uint32_t size = 854 * 480 * bytes_per_pixel(c, c.r[4], "GX2CalcDRCSize") * buffers(c, c.r[5], "GX2CalcDRCSize");
+    if (c.r[6]) rt::poke32(c.r[6], size);
+    if (c.r[7]) rt::poke32(c.r[7], 0);
+}
+// void GX2SetTVBuffer(void*, uint32_t size, GX2TVRenderMode, GX2SurfaceFormat, GX2BufferingMode), and DRC's.
+void set_scan_buffer(rt::Cpu& c, ScanBuffer& s, const char* call) {
+    if (!rt::mapped(c.r[3], c.r[4])) rt::fatal(&c, "%s with %u bytes at %08X, which isn't all memory", call, c.r[4], c.r[3]);
+    const std::lock_guard g(g_mutex);
+    s.address = c.r[3], s.size = c.r[4], s.mode = c.r[5], s.format = c.r[6], s.buffering = c.r[7];
+}
+void GX2SetTVBuffer(rt::Cpu& c) {
+    if (!tv_dims(c.r[5])) rt::fatal(&c, "GX2SetTVBuffer with render mode %u, which isn't one", c.r[5]);
+    set_scan_buffer(c, g_tv, "GX2SetTVBuffer");
+    rt::log("GX2: the television's picture %ux%u (mode %u), format %03X, %u buffers", tv_dims(c.r[5])->w, tv_dims(c.r[5])->h,
+            c.r[5], c.r[6], c.r[7]);
+}
+void GX2SetDRCBuffer(rt::Cpu& c) {
+    set_scan_buffer(c, g_drc, "GX2SetDRCBuffer");
+    rt::log("GX2: the GamePad's picture 854x480, format %03X, %u buffers", c.r[6], c.r[7]);
+}
+void GX2SetTVEnable(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    g_tv.enabled = c.r[3] != 0;
+}
+void GX2SetDRCEnable(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    g_drc.enabled = c.r[3] != 0;
+}
+void GX2SetTVScale(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    g_tv.scale_x = c.r[3], g_tv.scale_y = c.r[4];
+}
+void GX2SetDRCScale(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    g_drc.scale_x = c.r[3], g_drc.scale_y = c.r[4];
+}
+
+// ---------------------------------------------------------------- swapping and pacing
+
+void GX2SetSwapInterval(rt::Cpu& c) { g_swap_interval = std::max<uint32_t>(c.r[3], 1); }
+
+// void GX2WaitForVsync(void): until the display's next refresh, at 60 Hz.
+void GX2WaitForVsync(rt::Cpu&) {
+    using namespace std::chrono;
+    constexpr auto kPeriod = duration_cast<kernel::Clock::duration>(duration<double>(1.0 / 60.0));
+    auto now = kernel::Clock::now();
+    kernel::Clock::time_point next;
+    {
+        const std::lock_guard g(g_mutex);
+        if (g_next_vsync <= now) g_next_vsync += kPeriod * ((now - g_next_vsync) / kPeriod + 1);
+        next = g_next_vsync;
+    }
+    kernel::sleep_until(next);
+    g_last_vsync = calendar_ticks();
+}
+
+// void GX2SwapScanBuffers(void): the scan buffers go to the screens. Paced
+// to the swap interval (two refreshes for a 30 frames a second game).
+void end_frame();
+void GX2SwapScanBuffers(rt::Cpu& c) {
+    end_frame();
+    for (uint32_t k = 0; k < g_swap_interval; ++k) GX2WaitForVsync(c);
+    ++g_swaps;
+    ++g_flips;
+    g_last_flip = calendar_ticks();
+}
+
+// void GX2GetSwapStatus(uint32_t* swaps, uint32_t* flips, OSTime* lastFlip, OSTime* lastVsync)
+void GX2GetSwapStatus(rt::Cpu& c) {
+    auto put64 = [](uint32_t a, uint64_t v) {
+        if (!a) return;
+        rt::poke32(a, static_cast<uint32_t>(v >> 32));
+        rt::poke32(a + 4, static_cast<uint32_t>(v));
+    };
+    if (c.r[3]) rt::poke32(c.r[3], g_swaps);
+    if (c.r[4]) rt::poke32(c.r[4], g_flips);
+    put64(c.r[5], g_last_flip);
+    put64(c.r[6], g_last_vsync);
+}
+
+// ---------------------------------------------------------------- the GPU's clock
+
+// void GX2SampleTopGPUCycle(uint64_t*), GX2SampleBottomGPUCycle(uint64_t*):
+// when the GPU reaches the command; here, now. In the CPU's ticks, which
+// GX2GPUTimeToCPUTime then gives back as they are.
+void sample_gpu_cycle(rt::Cpu& c) {
+    const uint64_t t = system_ticks();
+    rt::poke32(c.r[3], static_cast<uint32_t>(t >> 32));
+    rt::poke32(c.r[3] + 4, static_cast<uint32_t>(t));
+}
+void GX2GPUTimeToCPUTime(rt::Cpu&) {}  // uint64_t in r3:r4 to OSTime in r3:r4: the same
+
+// ---------------------------------------------------------------- recording
+
+// Every drawing call is recorded as a command: its name and arguments, into
+// the frame being built, or into a display list between
+// GX2BeginDisplayListEx and GX2EndDisplayList. A display list called later
+// is replayed into wherever recording goes then. Nothing is drawn from the
+// commands yet: the renderer is the next part (docs/graphics.md). Until
+// then each frame's commands are counted, and the counts logged once a
+// second, so what the game does is visible.
+struct Command {
+    const char* name;
+    uint32_t r[8];   // r3-r10
+    double f[4];     // f1-f4
+};
+struct Recording {
+    std::vector<Command> commands;
+};
+
+std::map<uint32_t, Recording> g_lists;  // display lists, by the buffer the game gave
+uint32_t g_open_list = 0;                // the buffer being recorded into (0: the frame)
+std::vector<Command> g_frame;
+uint64_t g_frames = 0;
+kernel::Clock::time_point g_last_report{};
+
+std::vector<Command>& target() { return g_open_list ? g_lists[g_open_list].commands : g_frame; }
+
+void record(rt::Cpu& c, const char* name) {
+    Command k{name, {}, {}};
+    std::memcpy(k.r, &c.r[3], sizeof k.r);
+    for (int i = 0; i < 4; ++i) k.f[i] = c.ps0[1 + i];
+    const std::lock_guard g(g_mutex);
+    target().push_back(k);
+}
+
+// A drawing call recorded as it is (the renderer will carry it out).
+template <const char* Name>
+void recorded(rt::Cpu& c) { record(c, Name); }
+
+// void GX2BeginDisplayListEx(void* list, uint32_t bytes, BOOL profiling)
+void GX2BeginDisplayListEx(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    if (g_open_list) rt::fatal(&c, "GX2BeginDisplayListEx at %08X while %08X is being recorded", c.r[3], g_open_list);
+    g_open_list = c.r[3];
+    g_lists[g_open_list].commands.clear();
+}
+// uint32_t GX2EndDisplayList(void* list): the bytes used. The list is the
+// runtime's, not command packets: a size of 4 bytes a command, as close to
+// the console's count as matters (a program only uses it to call the list).
+void GX2EndDisplayList(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    if (g_open_list != c.r[3]) rt::fatal(&c, "GX2EndDisplayList(%08X) while %08X is being recorded", c.r[3], g_open_list);
+    const uint32_t used = static_cast<uint32_t>(std::max<size_t>(g_lists[g_open_list].commands.size(), 1) * 4);
+    g_open_list = 0;
+    c.r[3] = used;
+}
+// void GX2CallDisplayList(const void* list, uint32_t bytes), and Direct.
+void GX2CallDisplayList(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    const auto it = g_lists.find(c.r[3]);
+    if (it == g_lists.end())
+        rt::fatal(&c, "GX2CallDisplayList(%08X): nothing was recorded there (a list made some other way isn't handled)", c.r[3]);
+    const std::vector<Command> copy = it->second.commands;  // a list may be called into itself's target
+    auto& t = target();
+    t.insert(t.end(), copy.begin(), copy.end());
+}
+// void GX2GetCurrentDisplayList(void** list, uint32_t* bytes)
+void GX2GetCurrentDisplayList(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    if (c.r[3]) rt::poke32(c.r[3], g_open_list);
+    if (c.r[4]) rt::poke32(c.r[4], g_open_list ? static_cast<uint32_t>(g_lists[g_open_list].commands.size() * 4) : 0);
+}
+
+// void GX2SetupContextStateEx(GX2ContextState*, BOOL profiling): the state
+// starts as GX2's defaults and becomes the current one. Recorded (the
+// renderer keeps each state's values by its address).
+constexpr char kSetupContextState[] = "GX2SetupContextStateEx";
+void GX2SetupContextStateEx(rt::Cpu& c) { record(c, kSetupContextState); }
+// void GX2GetContextStateDisplayList(const GX2ContextState*, void** list, uint32_t* bytes):
+// a display list that makes the state current: recorded as that, keyed by
+// the state's own address.
+constexpr char kSetContextState[] = "GX2SetContextState";
+void GX2GetContextStateDisplayList(rt::Cpu& c) {
+    const uint32_t state = c.r[3];
+    {
+        const std::lock_guard g(g_mutex);
+        Command k{kSetContextState, {}, {}};
+        k.r[0] = state;
+        g_lists[state].commands = {k};
+    }
+    if (c.r[4]) rt::poke32(c.r[4], state);
+    if (c.r[5]) rt::poke32(c.r[5], 4);
+}
+
+// ---------------------------------------------------------------- shaders
+
+// The fetch shader: on the console, code GX2 writes to fetch the vertex
+// attributes. Here the program holds the attribute streams themselves (a
+// 16-byte header, "QFS1" and the count, then the GX2AttribStreams as given),
+// which the renderer reads; the size is what that needs.
+constexpr uint32_t kAttribStream = 0x20, kFetchHeader = 16, kFetchMagic = 0x51465331;  // "QFS1"
+uint32_t fetch_size(uint32_t attribs) { return (kFetchHeader + kAttribStream * attribs + 255) & ~255u; }
+
+// uint32_t GX2CalcFetchShaderSizeEx(uint32_t attribs, GX2FetchShaderType, GX2TessellationMode)
+void GX2CalcFetchShaderSizeEx(rt::Cpu& c) {
+    if (c.r[3] > 32) rt::fatal(&c, "GX2CalcFetchShaderSizeEx for %u attributes, more than GX2's 32", c.r[3]);
+    c.r[3] = fetch_size(c.r[3]);
+}
+// void GX2InitFetchShaderEx(GX2FetchShader*, uint8_t* buffer, uint32_t count,
+//                           const GX2AttribStream*, GX2FetchShaderType, GX2TessellationMode)
+void GX2InitFetchShaderEx(rt::Cpu& c) {
+    const uint32_t fs = c.r[3], buffer = c.r[4], count = c.r[5], attribs = c.r[6];
+    if (count > 32) rt::fatal(&c, "GX2InitFetchShaderEx with %u attributes, more than GX2's 32", count);
+    if (!rt::mapped(buffer, fetch_size(count)) || !rt::mapped(attribs, kAttribStream * count))
+        rt::fatal(&c, "GX2InitFetchShaderEx with a buffer (%08X) or attributes (%08X) that aren't memory", buffer, attribs);
+    rt::poke32(buffer, kFetchMagic);
+    rt::poke32(buffer + 4, count);
+    rt::poke32(buffer + 8, c.r[7]);
+    rt::poke32(buffer + 12, c.r[8]);
+    std::memcpy(rt::guest_ptr(buffer + kFetchHeader), rt::guest_ptr(attribs), kAttribStream * count);
+    // Divisors: the instanced streams' (above 1), at most two distinct.
+    uint32_t divisors[2] = {0, 0}, n = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t d = rt::peek32(attribs + kAttribStream * i + 0x14);
+        if (d <= 1 || (n > 0 && divisors[0] == d) || (n > 1 && divisors[1] == d)) continue;
+        if (n == 2) rt::fatal(&c, "GX2InitFetchShaderEx with more than two instance divisors");
+        divisors[n++] = d;
+    }
+    rt::poke32(fs + 0x00, c.r[7]);  // type
+    rt::poke32(fs + 0x04, 0);       // sq_pgm_resources_fs
+    rt::poke32(fs + 0x08, fetch_size(count));
+    rt::poke32(fs + 0x0C, buffer);
+    rt::poke32(fs + 0x10, count);
+    rt::poke32(fs + 0x14, n);
+    rt::poke32(fs + 0x18, divisors[0]);
+    rt::poke32(fs + 0x1C, divisors[1]);
+}
+
+// The registers each shader structure starts with: sq_pgm_resources_*, whose
+// low byte is the GPRs the shader uses and the next its stack entries.
+void GX2GetShaderGPRs(rt::Cpu& c) { c.r[3] = rt::peek32(c.r[3]) & 0xFF; }
+void GX2GetShaderStackEntries(rt::Cpu& c) { c.r[3] = (rt::peek32(c.r[3]) >> 8) & 0xFF; }
+
+// uint32_t GX2CalcGeometryShaderInputRingBufferSize(uint32_t itemSize), and Output's:
+// memory the console's geometry shaders pass vertices through. The renderer
+// doesn't use the game's; the size is a generous one of the runtime's.
+void GX2CalcRingBufferSize(rt::Cpu& c) { c.r[3] = std::max<uint32_t>(c.r[3], 1) * 4 * 1024; }
+
+// ---------------------------------------------------------------- surfaces
+
+// GX2Surface: dim 0x00, width 0x04, height 0x08, depth 0x0C, mipLevels 0x10,
+// format 0x14, aa 0x18, use 0x1C, imageSize 0x20, image 0x24, mipmapSize
+// 0x28, mipmaps 0x2C, tileMode 0x30, swizzle 0x34, alignment 0x38, pitch
+// 0x3C, mipLevelOffset[13] 0x40.
+namespace surface {
+constexpr uint32_t dim = 0x00, width = 0x04, height = 0x08, depth = 0x0C, mips = 0x10, format = 0x14, aa = 0x18,
+                   image_size = 0x20, mipmap_size = 0x28, tile_mode = 0x30, swizzle = 0x34, alignment = 0x38, pitch = 0x3C,
+                   mip_offsets = 0x40;
+}
+
+struct Element {
+    uint32_t bytes;  // per element: a pixel, or a 4x4 block of a compressed format
+    uint32_t block;  // 1, or 4
+};
+std::optional<Element> element_of(uint32_t format) {
+    switch (format & 0x3F) {
+    case 0x01: case 0x02: return Element{1, 1};                                    // R8, R4G4
+    case 0x05: case 0x06: case 0x07: case 0x08: case 0x0A: case 0x0B: case 0x0C:
+        return Element{2, 1};                                                       // 16-bit
+    case 0x0D: case 0x0E: case 0x0F: case 0x10: case 0x11: case 0x16: case 0x19: case 0x1A: case 0x1B:
+        return Element{4, 1};                                                       // 32-bit (and D24S8, R11G11B10)
+    case 0x1C: case 0x1D: case 0x1E: case 0x1F: case 0x20: return Element{8, 1};   // 64-bit
+    case 0x22: case 0x23: return Element{16, 1};                                    // 128-bit
+    case 0x31: case 0x34: return Element{8, 4};                                     // BC1, BC4
+    case 0x32: case 0x33: case 0x35: return Element{16, 4};                         // BC2, BC3, BC5
+    default: return std::nullopt;
+    }
+}
+uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
+
+// void GX2CalcSurfaceSizeAndAlignment(GX2Surface*): the sizes, pitch,
+// alignment and mip offsets for a surface's description.
+//
+// **Conservative, not yet the console's**: each level is laid out with its
+// pitch a multiple of 64 elements and its height of 32 (16 and 8 for the
+// 1D tile modes, 1 for linear), at an alignment of 2,048 bytes (or 256),
+// which is at least what Latte's tiling needs. A surface the game makes
+// and fills itself gets room enough; the exact figures come from Latte's
+// tiling, to be matched against the sizes the game's own texture files
+// record (docs/graphics.md).
+void GX2CalcSurfaceSizeAndAlignment(rt::Cpu& c) {
+    using namespace surface;
+    const uint32_t a = c.r[3];
+    const uint32_t fmt = rt::peek32(a + format);
+    const auto e = element_of(fmt);
+    if (!e) rt::fatal(&c, "GX2CalcSurfaceSizeAndAlignment with surface format %03X, which isn't handled yet", fmt);
+    uint32_t tile = rt::peek32(a + tile_mode);
+    if (tile == 0) tile = 4;  // the default: 2D-tiled, as GX2 picks for most surfaces
+    if (tile > 16) rt::fatal(&c, "GX2CalcSurfaceSizeAndAlignment with tile mode %u, which isn't one", tile);
+    const bool linear = tile == 1 || tile == 16, one_d = tile == 2 || tile == 3;
+    const bool thick = tile == 3 || tile == 7 || tile == 11 || tile == 13 || tile == 15;
+    const uint32_t pitch_align = linear ? std::max<uint32_t>(64, 256 / e->bytes) : one_d ? 16 : 64;
+    const uint32_t height_align = linear ? 1 : one_d ? 8 : 32;
+    const uint32_t base_align = linear || one_d ? 256 : 2048;
+    const uint32_t samples = 1u << std::min<uint32_t>(rt::peek32(a + aa), 3);
+    const uint32_t d = rt::peek32(a + dim);
+    const uint32_t levels = std::clamp<uint32_t>(rt::peek32(a + mips), 1, 14);
+    const uint32_t w0 = std::max<uint32_t>(rt::peek32(a + width), 1), h0 = std::max<uint32_t>(rt::peek32(a + height), 1);
+    const uint32_t depth0 = std::max<uint32_t>(rt::peek32(a + depth), 1);
+    const bool volume = d == 2;  // 3D: depth shrinks with the level; arrays and cubes keep their slices
+    uint32_t image = 0, mipmaps = 0, pitch0 = 0;
+    for (uint32_t l = 0; l < levels; ++l) {
+        const uint32_t w = std::max<uint32_t>(w0 >> l, 1), h = std::max<uint32_t>(h0 >> l, 1);
+        const uint32_t slices = volume ? align_up(std::max<uint32_t>(depth0 >> l, 1), thick ? 4 : 1) : depth0;
+        const uint32_t pw = align_up((w + e->block - 1) / e->block, pitch_align);
+        const uint32_t ph = align_up((h + e->block - 1) / e->block, height_align);
+        const uint64_t bytes = uint64_t{pw} * ph * e->bytes * slices * samples;
+        if (bytes > 0x40000000u) rt::fatal(&c, "GX2CalcSurfaceSizeAndAlignment: a surface of over 1 GB (%ux%u)", w0, h0);
+        if (l == 0) {
+            pitch0 = pw;
+            image = align_up(static_cast<uint32_t>(bytes), base_align);
+        } else {
+            // mipLevelOffset[l - 1]: where level l starts, from the mipmaps' base (level 1 at 0).
+            if (l - 1 < 13) rt::poke32(a + mip_offsets + 4 * (l - 1), mipmaps);
+            mipmaps = align_up(mipmaps + static_cast<uint32_t>(bytes), base_align);
+        }
+    }
+    for (uint32_t l = levels; l < 14; ++l)
+        if (l - 1 < 13 && l >= 1) rt::poke32(a + mip_offsets + 4 * (l - 1), 0);
+    rt::poke32(a + tile_mode, tile);
+    rt::poke32(a + image_size, image);
+    rt::poke32(a + mipmap_size, mipmaps);
+    rt::poke32(a + alignment, base_align);
+    rt::poke32(a + pitch, pitch0);
+}
+
+// The register words GX2 keeps in colour buffers, depth buffers and
+// textures: this renderer reads the structures' own fields, never these.
+void GX2InitRegs(rt::Cpu&) {}
+void GX2InitDepthBufferHiZEnable(rt::Cpu&) {}
+
+// void GX2CalcColorBufferAuxInfo(GX2ColorBuffer*, uint32_t* size, uint32_t* alignment):
+// the multisampled buffer's extra data; GX2CalcDepthBufferHiZInfo, the
+// depth buffer's hierarchical Z. Neither is used by this renderer; the
+// sizes are generous ones of its own (an eighth of a pixel's worth).
+void aux_info(rt::Cpu& c) {
+    const uint32_t w = rt::peek32(c.r[3] + surface::width), h = rt::peek32(c.r[3] + surface::height);
+    const uint32_t size = align_up(std::max<uint32_t>((w + 7) / 8 * ((h + 7) / 8) * 4, 2048), 2048);
+    if (c.r[4]) rt::poke32(c.r[4], size);
+    if (c.r[5]) rt::poke32(c.r[5], 2048);
+}
+
+// void GX2SetSurfaceSwizzle(GX2Surface*, uint32_t): bits 8-10 of the swizzle word.
+void GX2SetSurfaceSwizzle(rt::Cpu& c) {
+    const uint32_t at = c.r[3] + surface::swizzle;
+    rt::poke32(at, (rt::peek32(at) & ~0x700u) | ((c.r[4] & 7) << 8));
+}
+
+// ---------------------------------------------------------------- samplers
+
+// GX2Sampler is three words: the GPU's SQ_TEX_SAMPLER_WORD0-2. The fields are
+// laid out as R6xx's register reference has them (the game's model files
+// carry samplers already encoded, so the renderer reads this one encoding):
+//   word0: clamp x 0-2, y 3-5, z 6-8; mag filter 9-11, min filter 12-14,
+//          z filter 15-16, mip filter 17-18, max anisotropy 19-21,
+//          border colour type 22-23, depth compare 26-28
+//   word1: min LOD 0-9, max LOD 10-19 (unsigned 4.6), LOD bias 20-31 (signed 6.6)
+// To check against the samplers in the game's model files.
+void set_field(uint32_t a, unsigned lo, unsigned bits, uint32_t v) {
+    const uint32_t mask = ((1u << bits) - 1) << lo;
+    rt::poke32(a, (rt::peek32(a) & ~mask) | ((v << lo) & mask));
+}
+uint32_t lod(double v, double lo, double hi, double scale) { return static_cast<uint32_t>(std::lround(std::clamp(v, lo, hi) * scale)); }
+
+// void GX2InitSampler(GX2Sampler*, GX2TexClampMode, GX2TexXYFilterMode)
+void GX2InitSampler(rt::Cpu& c) {
+    const uint32_t s = c.r[3], clamp = c.r[4] & 7, filter = c.r[5] & 7;
+    rt::poke32(s, clamp | clamp << 3 | clamp << 6 | filter << 9 | filter << 12);
+    rt::poke32(s + 4, lod(15.0, 0, 15.984375, 64) << 10);  // every level
+    rt::poke32(s + 8, 0);
+}
+void GX2InitSamplerClamping(rt::Cpu& c) {
+    set_field(c.r[3], 0, 3, c.r[4]);
+    set_field(c.r[3], 3, 3, c.r[5]);
+    set_field(c.r[3], 6, 3, c.r[6]);
+}
+// void GX2InitSamplerXYFilter(GX2Sampler*, mag, min, GX2TexAnisoRatio)
+void GX2InitSamplerXYFilter(rt::Cpu& c) {
+    set_field(c.r[3], 9, 3, c.r[4]);
+    set_field(c.r[3], 12, 3, c.r[5]);
+    set_field(c.r[3], 19, 3, c.r[6]);
+}
+// void GX2InitSamplerZMFilter(GX2Sampler*, GX2TexZFilterMode, GX2TexMipFilterMode)
+void GX2InitSamplerZMFilter(rt::Cpu& c) {
+    set_field(c.r[3], 15, 2, c.r[4]);
+    set_field(c.r[3], 17, 2, c.r[5]);
+}
+void GX2InitSamplerBorderType(rt::Cpu& c) { set_field(c.r[3], 22, 2, c.r[4]); }
+void GX2InitSamplerDepthCompare(rt::Cpu& c) { set_field(c.r[3], 26, 3, c.r[4]); }
+// void GX2InitSamplerLOD(GX2Sampler*, float min, float max, float bias)
+void GX2InitSamplerLOD(rt::Cpu& c) {
+    const int32_t bias = static_cast<int32_t>(std::lround(std::clamp(c.ps0[3], -32.0, 31.984375) * 64));
+    rt::poke32(c.r[3] + 4, lod(c.ps0[1], 0, 15.984375, 64) | lod(c.ps0[2], 0, 15.984375, 64) << 10 |
+                               (static_cast<uint32_t>(bias) & 0xFFF) << 20);
+}
+
+// The frame's end: counted, reported once a second, and cleared.
+void end_frame() {
+    const std::lock_guard g(g_mutex);
+    ++g_frames;
+    const auto now = kernel::Clock::now();
+    if (now - g_last_report >= std::chrono::seconds(1)) {
+        g_last_report = now;
+        std::map<std::string, unsigned> counts;
+        for (const Command& k : g_frame) ++counts[k.name];
+        std::string line;
+        for (const auto& [name, n] : counts) line += " " + name + " " + std::to_string(n);
+        rt::log("GX2: frame %llu: %zu commands (not drawn yet):%s", static_cast<unsigned long long>(g_frames), g_frame.size(),
+                line.c_str());
+    }
+    g_frame.clear();
+}
+
+#define GX2_RECORDED(X)                                                                                                  \
+    X(GX2SetAlphaTest) X(GX2SetAlphaTestReg) X(GX2SetAlphaToMask) X(GX2SetAttribBuffer) X(GX2SetBlendConstantColor)       \
+    X(GX2SetBlendConstantColorReg) X(GX2SetBlendControl) X(GX2SetBlendControlReg) X(GX2SetClearDepthStencil)               \
+    X(GX2SetColorBuffer) X(GX2SetColorControl) X(GX2SetColorControlReg) X(GX2SetDepthBuffer)                              \
+    X(GX2SetDepthStencilControl) X(GX2SetDepthStencilControlReg) X(GX2SetFetchShader) X(GX2SetGeometrySampler)            \
+    X(GX2SetGeometrySamplerBorderColor) X(GX2SetGeometryShader) X(GX2SetGeometryShaderInputRingBuffer)                    \
+    X(GX2SetGeometryShaderOutputRingBuffer) X(GX2SetGeometryTexture) X(GX2SetGeometryUniformBlock) X(GX2SetLineWidth)     \
+    X(GX2SetPixelSampler) X(GX2SetPixelSamplerBorderColor) X(GX2SetPixelShader) X(GX2SetPixelTexture)                     \
+    X(GX2SetPixelUniformBlock) X(GX2SetPixelUniformReg) X(GX2SetPointSize) X(GX2SetPolygonControl)                        \
+    X(GX2SetPolygonControlReg) X(GX2SetPolygonOffsetReg) X(GX2SetRasterizerClipControl) X(GX2SetScissor)                  \
+    X(GX2SetShaderModeEx) X(GX2SetStencilMask) X(GX2SetTargetChannelMasks) X(GX2SetVertexSampler)                        \
+    X(GX2SetVertexSamplerBorderColor) X(GX2SetVertexShader) X(GX2SetVertexTexture) X(GX2SetVertexUniformBlock)            \
+    X(GX2SetVertexUniformReg) X(GX2SetViewport) X(GX2Invalidate) X(GX2DrawEx) X(GX2DrawIndexedEx) X(GX2ClearColor)        \
+    X(GX2ClearBuffersEx) X(GX2ClearDepthStencilEx) X(GX2CopySurface) X(GX2ExpandAAColorBuffer) X(GX2ExpandDepthBuffer)    \
+    X(GX2CopyColorBufferToScanBuffer) X(GX2SetContextState)
+#define GX2_NAME(name) constexpr char k_##name[] = #name;
+GX2_RECORDED(GX2_NAME)
+#undef GX2_NAME
+
+const rt::NativeEntry kGx2[] = {
+#define GX2_ENTRY(name) {"gx2", #name, recorded<k_##name>},
+    GX2_RECORDED(GX2_ENTRY)
+#undef GX2_ENTRY
+    {"gx2", "GX2BeginDisplayListEx", GX2BeginDisplayListEx},
+    {"gx2", "GX2EndDisplayList", GX2EndDisplayList},
+    {"gx2", "GX2CallDisplayList", GX2CallDisplayList},
+    {"gx2", "GX2DirectCallDisplayList", GX2CallDisplayList},
+    {"gx2", "GX2GetCurrentDisplayList", GX2GetCurrentDisplayList},
+    {"gx2", "GX2SetupContextStateEx", GX2SetupContextStateEx},
+    {"gx2", "GX2CalcFetchShaderSizeEx", GX2CalcFetchShaderSizeEx},
+    {"gx2", "GX2CalcSurfaceSizeAndAlignment", GX2CalcSurfaceSizeAndAlignment},
+    {"gx2", "GX2InitColorBufferRegs", GX2InitRegs},
+    {"gx2", "GX2InitDepthBufferRegs", GX2InitRegs},
+    {"gx2", "GX2InitTextureRegs", GX2InitRegs},
+    {"gx2", "GX2InitDepthBufferHiZEnable", GX2InitDepthBufferHiZEnable},
+    {"gx2", "GX2CalcColorBufferAuxInfo", aux_info},
+    {"gx2", "GX2CalcDepthBufferHiZInfo", aux_info},
+    {"gx2", "GX2SetSurfaceSwizzle", GX2SetSurfaceSwizzle},
+    {"gx2", "GX2InitSampler", GX2InitSampler},
+    {"gx2", "GX2InitSamplerClamping", GX2InitSamplerClamping},
+    {"gx2", "GX2InitSamplerXYFilter", GX2InitSamplerXYFilter},
+    {"gx2", "GX2InitSamplerZMFilter", GX2InitSamplerZMFilter},
+    {"gx2", "GX2InitSamplerBorderType", GX2InitSamplerBorderType},
+    {"gx2", "GX2InitSamplerDepthCompare", GX2InitSamplerDepthCompare},
+    {"gx2", "GX2InitSamplerLOD", GX2InitSamplerLOD},
+    {"gx2", "GX2InitFetchShaderEx", GX2InitFetchShaderEx},
+    {"gx2", "GX2GetVertexShaderGPRs", GX2GetShaderGPRs},
+    {"gx2", "GX2GetPixelShaderGPRs", GX2GetShaderGPRs},
+    {"gx2", "GX2GetGeometryShaderGPRs", GX2GetShaderGPRs},
+    {"gx2", "GX2GetVertexShaderStackEntries", GX2GetShaderStackEntries},
+    {"gx2", "GX2GetPixelShaderStackEntries", GX2GetShaderStackEntries},
+    {"gx2", "GX2GetGeometryShaderStackEntries", GX2GetShaderStackEntries},
+    {"gx2", "GX2CalcGeometryShaderInputRingBufferSize", GX2CalcRingBufferSize},
+    {"gx2", "GX2CalcGeometryShaderOutputRingBufferSize", GX2CalcRingBufferSize},
+    {"gx2", "GX2GetContextStateDisplayList", GX2GetContextStateDisplayList},
+    {"gx2", "GX2Init", GX2Init},
+    {"gx2", "GX2Shutdown", GX2Shutdown},
+    {"gx2", "GX2Flush", GX2Flush},
+    {"gx2", "GX2DrawDone", GX2DrawDone},
+    {"gx2", "GX2TempGetGPUVersion", GX2TempGetGPUVersion},
+    {"gx2", "GX2CalcTVSize", GX2CalcTVSize},
+    {"gx2", "GX2CalcDRCSize", GX2CalcDRCSize},
+    {"gx2", "GX2SetTVBuffer", GX2SetTVBuffer},
+    {"gx2", "GX2SetDRCBuffer", GX2SetDRCBuffer},
+    {"gx2", "GX2SetTVEnable", GX2SetTVEnable},
+    {"gx2", "GX2SetDRCEnable", GX2SetDRCEnable},
+    {"gx2", "GX2SetTVScale", GX2SetTVScale},
+    {"gx2", "GX2SetDRCScale", GX2SetDRCScale},
+    {"gx2", "GX2SetSwapInterval", GX2SetSwapInterval},
+    {"gx2", "GX2WaitForVsync", GX2WaitForVsync},
+    {"gx2", "GX2SwapScanBuffers", GX2SwapScanBuffers},
+    {"gx2", "GX2GetSwapStatus", GX2GetSwapStatus},
+    {"gx2", "GX2SampleTopGPUCycle", sample_gpu_cycle},
+    {"gx2", "GX2SampleBottomGPUCycle", sample_gpu_cycle},
+    {"gx2", "GX2GPUTimeToCPUTime", GX2GPUTimeToCPUTime},
+};
+
+}  // namespace
+
+void provide_gx2() { rt::provide(kGx2); }
+
+}  // namespace windwaker
