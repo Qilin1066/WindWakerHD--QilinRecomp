@@ -1075,7 +1075,7 @@ struct Renderer::Impl {
 
     // The stage's record (shader_abi.hpp): constants, uniform blocks, flags,
     // and a vertex shader's attributes.
-    VkDeviceAddress record(Stage& sg, bool pixel, uint32_t cubes) {
+    VkDeviceAddress record(Stage& sg, bool pixel, uint32_t cubes, uint32_t volumes) {
         if (sg.consts_frame != frame || sg.consts_dirty) {
             const Upload u = upload(sizeof sg.consts);
             std::memcpy(u.p, sg.consts.data(), sizeof sg.consts);
@@ -1094,6 +1094,7 @@ struct Renderer::Impl {
         std::memset(w, 0, 4 * n);
         w[abi::kConstFile] = uint32_t(sg.consts_at), w[abi::kConstFile + 1] = uint32_t(sg.consts_at >> 32);
         w[abi::kCubes] = cubes;
+        w[abi::kVolumes] = volumes;
         for (uint32_t b = 0; b < 16; ++b) {
             const auto [address, size] = sg.blocks[b];
             const VkDeviceAddress at = address && size ? guest_words(address, size) : zeros;
@@ -1255,7 +1256,7 @@ struct Renderer::Impl {
     }
     VkImageView texture_view(const Words& t, VkFormat* format = nullptr) {
         const texture::Surface s = texture_surface(t.data());
-        if (s.dim == 2) note("volume textures: sampled as arrays of their slices");
+        if (s.dim == 2) note("volume textures: sampled at the nearest slice (no blending between slices)");
         const std::vector<uint32_t> key(t.begin(), t.begin() + 0x74 / 4);  // the surface as described
         auto it = textures_.find(key);
         if (it != textures_.end() && it->second.stale) {
@@ -1426,8 +1427,8 @@ struct Renderer::Impl {
     }
 
     // One stage's textures and samplers, written to a new descriptor set.
-    VkDescriptorSet textures(Stage& sg, uint32_t& cubes) {
-        cubes = 0;
+    VkDescriptorSet textures(Stage& sg, uint32_t& cubes, uint32_t& volumes) {
+        cubes = volumes = 0;
         std::array<VkDescriptorImageInfo, 32> info{};
         std::array<VkWriteDescriptorSet, 32> writes{};
         for (uint32_t i = 0; i < 16; ++i) {
@@ -1440,6 +1441,7 @@ struct Renderer::Impl {
                 const uint32_t first = t[0x74 / 4], mips = std::max<uint32_t>(t[0x78 / 4], 1);
                 const uint32_t slice = t[0x7C / 4], slices = std::max<uint32_t>(t[0x80 / 4], 1);
                 if (s.dim == 3) cubes |= 1u << i;
+                if (s.dim == 2) volumes |= 1u << i;
                 bool found = false;
                 for (auto& [key, target] : targets) {
                     if (target.address != s.image || target.width != s.width || target.height != s.height) continue;
@@ -1564,9 +1566,9 @@ struct Renderer::Impl {
             return;  // nothing it could change
         }
         // Records, textures (before rendering begins: they can make images).
-        uint32_t vs_cubes = 0, ps_cubes = 0;
-        const VkDescriptorSet sets[2] = {textures(st->vs, vs_cubes), textures(st->ps, ps_cubes)};
-        const VkDeviceAddress records[2] = {record(st->vs, false, vs_cubes), record(st->ps, true, ps_cubes)};
+        uint32_t vs_cubes = 0, ps_cubes = 0, vs_volumes = 0, ps_volumes = 0;
+        const VkDescriptorSet sets[2] = {textures(st->vs, vs_cubes, vs_volumes), textures(st->ps, ps_cubes, ps_volumes)};
+        const VkDeviceAddress records[2] = {record(st->vs, false, vs_cubes, vs_volumes), record(st->ps, true, ps_cubes, ps_volumes)};
         // Begin rendering, unless what's under way has these attachments.
         if (!pass.active || pass.colour != views || pass.depth != depth_view || pass.width != width || pass.height != height) {
             end_pass();
