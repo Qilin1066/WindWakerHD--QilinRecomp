@@ -26,7 +26,16 @@
 //   53     the texture units that hold volume (3D) textures: their slices
 //          are the array's layers, and the coordinate's z (0 to 1 across the
 //          depth) is made the nearest slice (no blending between slices)
-//   54-    vertex: one attribute for each input register (R1 up, in the
+//   54     the internal resolution's scale (a float's bits: render targets are
+//          drawn at their size times it)
+//   55     the texture units that are render targets (so drawn at the
+//          scale): LD's texel coordinates are multiplied by the scale and
+//          RESINFO's sizes divided by it there, so a shader sees the game's
+//          own sizes; a pixel shader's position (POSITION_ENA) is divided by it
+//   56     pixel: a scale for its colour outputs' red, green and blue (a
+//          float's bits; 1 but where the renderer changes an effect's
+//          strength: the bloom's composite)
+//   57-    vertex: one attribute for each input register (R1 up, in the
 //          order of the shader's sq_vtx_semantic), kAttribWords each:
 //            0-1  its buffer's address        2  the buffer's size in bytes
 //            3    stride   4  offset   5  format (GX2AttribFormat)
@@ -51,7 +60,7 @@
 
 namespace qilin::shader_abi {
 
-constexpr uint32_t kConstFile = 0, kBanks = 2, kBankSizes = 34, kFlags = 50, kAlphaRef = 51, kCubes = 52, kVolumes = 53, kAttribs = 54;
+constexpr uint32_t kConstFile = 0, kBanks = 2, kBankSizes = 34, kFlags = 50, kAlphaRef = 51, kCubes = 52, kVolumes = 53, kScale = 54, kScaledUnits = 55, kColourScale = 56, kAttribs = 57;
 constexpr uint32_t kPointSize = 51;  // the vertex record's use of the word
 constexpr uint32_t kAttribWords = 10;
 constexpr uint32_t kBufferPadding = 32;
@@ -65,7 +74,9 @@ constexpr uint32_t record_words(uint32_t inputs) { return kAttribs + kAttribWord
 // shader's parameter semantics (spi_vs_out_id, at 0x10) and input
 // semantics (num_sq_vtx_semantic at 0x40, sq_vtx_semantic at 0x44), a pixel
 // shader's input semantics (num_spi_ps_input_cntl at 0x10,
-// spi_ps_input_cntls at 0x14; their low bytes). `word(offset)` reads the
+// spi_ps_input_cntls at 0x14; their low bytes) and whether it takes its
+// pixel's position, in which register (spi_ps_in_control_0 at 0x08:
+// POSITION_ENA bit 8, POSITION_ADDR bits 10-14). `word(offset)` reads the
 // structure's word at a byte offset (from a file, either byte order, or
 // guest memory).
 struct Interface {
@@ -73,6 +84,7 @@ struct Interface {
     std::array<uint8_t, 32> params{};  // vertex: each exported parameter's semantic
     uint32_t inputs = 0;               // how many of `semantics` there are
     std::array<uint8_t, 32> semantics{};  // vertex: each input register's (R1 up); pixel: each input's (R0 up)
+    uint8_t position = 0xFF;              // pixel: the register its position goes to (0xFF: none)
 };
 template <class Word>
 Interface interface_of(bool pixel, Word word) {
@@ -85,6 +97,8 @@ Interface interface_of(bool pixel, Word word) {
     } else {
         f.inputs = word(0x10) < 32 ? word(0x10) : 32;
         for (uint32_t i = 0; i < f.inputs; ++i) f.semantics[i] = static_cast<uint8_t>(word(0x14 + 4 * i));
+        const uint32_t control = word(0x08);
+        if (control & 0x100) f.position = static_cast<uint8_t>((control >> 10) & 31);
     }
     return f;
 }
@@ -100,6 +114,7 @@ inline uint64_t key(const uint8_t* program, size_t size, const Interface& f) {
         for (uint8_t b : f.params) mix(b);
     mix(static_cast<uint8_t>(f.inputs));
     for (uint32_t i = 0; i < f.inputs; ++i) mix(f.semantics[i]);
+    if (f.position != 0xFF) mix(static_cast<uint8_t>(0x80 | f.position));  // (keys without it unchanged)
     return h;
 }
 

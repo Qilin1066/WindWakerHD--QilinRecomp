@@ -26,6 +26,21 @@ public:
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
+    // The enhancements, from the settings (any thread; taken up as the next
+    // frame starts). A new scale or MSAA remakes the render targets (their
+    // contents start again, as after a load).
+    struct Options {
+        float scale = 1.0f;     // the internal resolution: the game's own times this (0.5-4)
+        uint32_t msaa = 1;      // samples a pixel: 1, 2, 4 or 8 (fewer where the GPU can't)
+        uint32_t anisotropy = 1;  // texture filtering's least: 1 (the game's own), 2, 4, 8, 16
+        float shadow = 1.0f;      // the shadow maps' size, times the game's (on its own, not times `scale`)
+        float light = 1.0f;       // the light and ambient-occlusion buffers', times `scale`
+        float lod_bias = 0.0f;    // added to the game's compressed textures' LOD bias
+        float bloom = 1.0f;       // the bloom's strength, times the game's
+        bool operator==(const Options&) const = default;
+    };
+    void set_options(const Options& o);
+
     // Carry out a frame (on the program's thread).
     void render(const gx2::Frame& frame);
 

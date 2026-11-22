@@ -145,13 +145,24 @@ struct Renderer::Impl {
 
     // The game's colour and depth buffers as images, by the memory they
     // stand for and their shape. Kept in GENERAL layout between uses.
+    // The images are the game's size times the internal scale (ew, eh);
+    // width and height stay the game's, which is how they're found. A target
+    // drawn into with MSAA on also has a multisampled image the draws go to,
+    // resolved into `image` as each pass ends, so all else reads `image`.
     struct Target {
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         Format format{};
         uint32_t address = 0, width = 0, height = 0, levels = 1, layers = 1;
+        uint32_t ew = 0, eh = 0;  // the images' extent
+        float factor = 1.0f;      // ew / width: the internal scale, or the shadows' or lights' own
         VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
         std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>, VkImageView> views;
+        VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+        VkImage ms_image = VK_NULL_HANDLE;
+        VkDeviceMemory ms_memory = VK_NULL_HANDLE;
+        std::map<std::pair<uint32_t, uint32_t>, VkImageView> ms_views;  // by level, layer
+        bool single_only = false;  // copied into: drawn with one sample from then on
     };
     using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;  // image, format, w, h, layers, levels
     std::map<Key, Target> targets;
@@ -192,6 +203,17 @@ struct Renderer::Impl {
     Slot* slot = nullptr;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     uint64_t frame = 0;
+
+    // The enhancements (Renderer::Options): the ones in use this frame, and
+    // the ones the window last asked for, taken up as a frame starts.
+    Renderer::Options options, wanted;
+    std::mutex options_mutex;
+    float scale = 1.0f;
+    VkSampleCountFlagBits msaa = VK_SAMPLE_COUNT_1_BIT;
+    uint32_t scaled(uint32_t v) const { return std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(double(v) * scale))); }
+    float draw_scale = 1.0f;  // the scale of the targets the current draw goes to
+    uint32_t scaled_floor(uint32_t v) const { return static_cast<uint32_t>(std::min(double(v) * draw_scale, 65535.0)); }  // a scissor's edges
+    std::map<std::pair<VkFormat, bool>, VkSampleCountFlags> sample_counts;  // what the GPU can multisample, by format
 
     // Pipelines and what they're made of.
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
@@ -240,9 +262,10 @@ struct Renderer::Impl {
         std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, VkImageView> views;  // by first level, levels, slice, component select
     };
     std::map<std::vector<uint32_t>, Texture> textures_;
-    std::map<std::array<uint32_t, 8>, VkSampler> samplers_;
+    std::map<std::array<uint32_t, 10>, VkSampler> samplers_;
     struct Retired {
         std::vector<std::pair<std::vector<uint32_t>, Texture>> keyed;
+        std::vector<Target> targets;  // whole, or only a multisampled image (demoted)
     };
     std::array<Retired, kSlots> retired{};
 
@@ -455,7 +478,9 @@ struct Renderer::Impl {
     // ------------------------------------------------------------ render targets
 
     // The image a colour (or depth) buffer stands for, made on first use.
-    Target& target(const Surface& s, bool depth) {
+    // `drawn`: it may be drawn into (so multisampled, with MSAA on); a copy's
+    // destination isn't.
+    Target& target(const Surface& s, bool depth, bool drawn = true) {
         if (s.dim != 1 && s.dim != 5 && s.dim != 6)  // 2D, 2D array, 2D multisampled
             rt::fatal(nullptr, "renderer: a %s buffer of dimension %u, which isn't handled yet", depth ? "depth" : "colour", s.dim);
         if (s.aa) note("multisampled buffers are drawn with one sample");
@@ -468,13 +493,16 @@ struct Renderer::Impl {
         Target t;
         t.format = format(s.format, depth);
         t.address = s.image, t.width = s.width, t.height = s.height, t.levels = s.levels, t.layers = layers;
+        t.factor = factor_for(s, depth);
+        t.ew = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(double(s.width) * t.factor)));
+        t.eh = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(double(s.height) * t.factor)));
         t.aspect = t.format.kind == Kind::DepthStencil ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
                    : t.format.kind == Kind::Depth      ? VK_IMAGE_ASPECT_DEPTH_BIT
                                                        : VK_IMAGE_ASPECT_COLOR_BIT;
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ici.imageType = VK_IMAGE_TYPE_2D;
         ici.format = t.format.vk;
-        ici.extent = {s.width, s.height, 1};
+        ici.extent = {t.ew, t.eh, 1};
         ici.mipLevels = s.levels;
         ici.arrayLayers = layers;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -488,9 +516,89 @@ struct Renderer::Impl {
         t.memory = bind_memory(t.image);
         end_pass();
         layout(t.image, t.aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-        rt::log("renderer: %s buffer at %08X: %ux%u, GX2 format %03X, %u levels, %u layers", depth ? "depth" : "colour", s.image,
-                s.width, s.height, s.format, s.levels, layers);
+        // Multisampled: one level, one layer, a format the GPU multisamples.
+        const VkSampleCountFlagBits samples = drawn && layers == 1 && s.levels == 1 ? samples_for(t.format.vk, depth) : VK_SAMPLE_COUNT_1_BIT;
+        if (samples != VK_SAMPLE_COUNT_1_BIT) {
+            ici.samples = samples;
+            ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+            if (vkCreateImage(gpu.device, &ici, nullptr, &t.ms_image) == VK_SUCCESS) {
+                t.ms_memory = bind_memory(t.ms_image);
+                t.samples = samples;
+                layout(t.ms_image, t.aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            } else {
+                note("a multisampled image the GPU wouldn't make: drawn with one sample");
+            }
+        }
+        rt::log("renderer: %s buffer at %08X: %ux%u (%ux%u drawn, %u samples), GX2 format %03X, %u levels, %u layers",
+                depth ? "depth" : "colour", s.image, s.width, s.height, t.ew, t.eh, uint32_t(t.samples), s.format, s.levels, layers);
         return targets.emplace(key, t).first->second;
+    }
+    // A target's scale. The shadow maps (1024x1024, 16-bit depth) at the
+    // shadows' own; the light and ambient-occlusion buffers at the internal
+    // scale times the lights' (their sizes and formats from the CC0 graphic
+    // pack's rules: docs/prior-art.md); everything else at the internal scale.
+    float factor_for(const Surface& s, bool depth) const {
+        if (depth && s.format == 0x005 && s.width == 1024 && s.height == 1024) return options.shadow;
+        const uint32_t f = s.format;
+        const bool light = (s.width == 1024 && s.height == 544 && f == 0x001) ||
+                           (s.width == 960 && (s.height == 544 || s.height == 540) &&
+                            (f == 0x816 || f == 0x806 || f == 0x019 || f == 0x01A || f == 0x001 || f == 0x80E)) ||
+                           (s.width == 512 && s.height == 512 && (f == 0x019 || f == 0x01A));
+        return light ? scale * options.light : scale;  // (their depth buffers too: 0x80E is also GX2's 32-bit depth)
+    }
+    // The most samples up to MSAA's setting that the GPU multisamples this format with.
+    VkSampleCountFlagBits samples_for(VkFormat f, bool depth) {
+        if (msaa == VK_SAMPLE_COUNT_1_BIT) return VK_SAMPLE_COUNT_1_BIT;
+        auto it = sample_counts.find({f, depth});
+        if (it == sample_counts.end()) {
+            VkImageFormatProperties p{};
+            const VkImageUsageFlags usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            const VkSampleCountFlags limit = depth ? gpu.properties.limits.framebufferDepthSampleCounts
+                                                   : gpu.properties.limits.framebufferColorSampleCounts;
+            VkSampleCountFlags counts = 0;
+            if (vkGetPhysicalDeviceImageFormatProperties(gpu.physical, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                         usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &p) == VK_SUCCESS)
+                counts = p.sampleCounts & limit;
+            it = sample_counts.emplace(std::pair{f, depth}, counts).first;
+        }
+        for (uint32_t n = msaa; n > 1; n >>= 1)
+            if (it->second & n) return VkSampleCountFlagBits(n);
+        return VK_SAMPLE_COUNT_1_BIT;
+    }
+    // The multisampled image's view of a level and layer, to draw to.
+    VkImageView ms_view(Target& t, uint32_t level, uint32_t layer, VkImageAspectFlags aspect) {
+        const auto key = std::pair{level, layer};
+        if (auto it = t.ms_views.find(key); it != t.ms_views.end()) return it->second;
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = t.ms_image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = t.format.vk;
+        vci.subresourceRange = {aspect, level, 1, layer, 1};
+        VkImageView v;
+        check(vkCreateImageView(gpu.device, &vci, nullptr, &v), "vkCreateImageView");
+        return t.ms_views[key] = v;
+    }
+    // Back to one sample for good (written outside a pass, or drawn with a
+    // target that has one): its multisampled image goes once this frame is done.
+    void demote(Target& t, const char* why) {
+        if (t.samples == VK_SAMPLE_COUNT_1_BIT) return;
+        end_pass();
+        Target old;
+        old.ms_image = t.ms_image, old.ms_memory = t.ms_memory, old.ms_views = std::move(t.ms_views);
+        retired[frame % kSlots].targets.push_back(std::move(old));
+        t.ms_image = VK_NULL_HANDLE, t.ms_memory = VK_NULL_HANDLE, t.ms_views.clear();
+        t.samples = VK_SAMPLE_COUNT_1_BIT;
+        note(std::string("a render target drawn with one sample from now on: ") + why);
+    }
+    void destroy_target(Target& t) {
+        for (auto& [k, v] : t.views) vkDestroyImageView(gpu.device, v, nullptr);
+        for (auto& [k, v] : t.ms_views) vkDestroyImageView(gpu.device, v, nullptr);
+        if (t.image) vkDestroyImage(gpu.device, t.image, nullptr);
+        if (t.memory) vkFreeMemory(gpu.device, t.memory, nullptr);
+        if (t.ms_image) vkDestroyImage(gpu.device, t.ms_image, nullptr);
+        if (t.ms_memory) vkFreeMemory(gpu.device, t.ms_memory, nullptr);
+        t = Target{};
     }
     // A view of a target: 2D to render to, a 2D array to sample (the shaders' type).
     VkImageView view(Target& t, uint32_t level, uint32_t levels, uint32_t layer, uint32_t layers, VkImageAspectFlags aspect,
@@ -532,6 +640,7 @@ struct Renderer::Impl {
         const VkImageSubresourceRange r = view_range(t, s);
         end_pass();
         vkCmdClearColorImage(cmd, t.image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+        if (t.ms_image) vkCmdClearColorImage(cmd, t.ms_image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
         barrier();
     }
     // flags: GX2_CLEAR_FLAGS_DEPTH 1, _STENCIL 2.
@@ -546,6 +655,7 @@ struct Renderer::Impl {
         const VkClearDepthStencilValue v{static_cast<float>(std::clamp(depth, 0.0, 1.0)), stencil & 0xFF};
         end_pass();
         vkCmdClearDepthStencilImage(cmd, t.image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+        if (t.ms_image) vkCmdClearDepthStencilImage(cmd, t.ms_image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
         barrier();
     }
 
@@ -563,7 +673,7 @@ struct Renderer::Impl {
         if (a && !b && (dst.dim == 1 || dst.dim == 5)) {
             const bool depth = a->aspect != VK_IMAGE_ASPECT_COLOR_BIT;
             if (texture::format_of(dst.format) || depth) {
-                b = &target(dst, depth);
+                b = &target(dst, depth, false);
                 a = find(src);  // target() may have moved nothing, but look again to be sure
             }
         }
@@ -598,11 +708,12 @@ struct Renderer::Impl {
         if (sm >= a->levels || dm >= b->levels || ss >= a->layers || ds >= b->layers)
             rt::fatal(nullptr, "renderer: GX2CopySurface outside its surfaces (level %u slice %u to level %u slice %u)", sm, ss, dm, ds);
         if (a->aspect != b->aspect) rt::fatal(nullptr, "renderer: GX2CopySurface between a colour and a depth surface");
+        demote(*b, "copied into (GX2CopySurface)");
         VkImageBlit2 region{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
         region.srcSubresource = {a->aspect, sm, ss, 1};
         region.dstSubresource = {b->aspect, dm, ds, 1};
-        region.srcOffsets[1] = {int32_t(std::max(a->width >> sm, 1u)), int32_t(std::max(a->height >> sm, 1u)), 1};
-        region.dstOffsets[1] = {int32_t(std::max(b->width >> dm, 1u)), int32_t(std::max(b->height >> dm, 1u)), 1};
+        region.srcOffsets[1] = {int32_t(std::max(a->ew >> sm, 1u)), int32_t(std::max(a->eh >> sm, 1u)), 1};
+        region.dstOffsets[1] = {int32_t(std::max(b->ew >> dm, 1u)), int32_t(std::max(b->eh >> dm, 1u)), 1};
         end_pass();
         if (a->format.vk == b->format.vk && region.srcOffsets[1].x == region.dstOffsets[1].x &&
             region.srcOffsets[1].y == region.dstOffsets[1].y) {
@@ -675,12 +786,13 @@ struct Renderer::Impl {
         end_pass();
         for (const bool to_tv : {true, false}) {
             if (!(k.r[1] & (to_tv ? 1u : 4u))) continue;
-            Picture& p = to_tv ? picture(tv, index, f.tv_width, f.tv_height, pf) : picture(drc, index, 854, 480, pf);
+            // At the internal resolution: the window scales it (or FSR does).
+            Picture& p = to_tv ? picture(tv, index, scaled(f.tv_width), scaled(f.tv_height), pf) : picture(drc, index, scaled(854), scaled(480), pf);
             (to_tv ? tv_new : drc_new) = true;
             VkImageBlit2 region{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
             region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, s.view_mip, s.view_slice, 1};
             region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.srcOffsets[1] = {int32_t(std::max(t.width >> s.view_mip, 1u)), int32_t(std::max(t.height >> s.view_mip, 1u)), 1};
+            region.srcOffsets[1] = {int32_t(std::max(t.ew >> s.view_mip, 1u)), int32_t(std::max(t.eh >> s.view_mip, 1u)), 1};
             region.dstOffsets[1] = {int32_t(p.width), int32_t(p.height), 1};
             VkBlitImageInfo2 bi{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
             bi.srcImage = t.image, bi.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -940,7 +1052,8 @@ struct Renderer::Impl {
     }
 
     VkPipeline pipeline(const Module& vsm, const Module& psm, uint32_t topology_class, const std::vector<VkFormat>& colour,
-                        const std::vector<uint32_t>& targets_used, VkFormat depth, bool stencil) {
+                        const std::vector<uint32_t>& targets_used, VkFormat depth, bool stencil,
+                        VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
         const Registers& r = st->reg;
         const bool writes_off = ((r.cb_color_control >> 4) & 7) == 1;  // SPECIAL_OP "disable": no colour writes
         std::vector<uint32_t> key;
@@ -950,6 +1063,7 @@ struct Renderer::Impl {
         key.push_back((r.cb_color_control >> 16) & 0xFF);  // the logic operation
         key.push_back(!r.z_clip && gpu.depth_clamp);
         key.push_back(r.alpha_to_mask);
+        key.push_back(uint32_t(samples));
         for (size_t i = 0; i < colour.size(); ++i) {
             const uint32_t t = targets_used[i];
             const bool blend = (r.cb_color_control >> (8 + t)) & 1;
@@ -998,7 +1112,7 @@ struct Renderer::Impl {
         rs.lineWidth = 1.0f;
         rs.depthClampEnable = !r.z_clip && gpu.depth_clamp;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.rasterizationSamples = samples;
         ms.alphaToCoverageEnable = r.alpha_to_mask;
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         std::vector<VkPipelineColorBlendAttachmentState> att(colour.size());
@@ -1075,7 +1189,11 @@ struct Renderer::Impl {
 
     // The stage's record (shader_abi.hpp): constants, uniform blocks, flags,
     // and a vertex shader's attributes.
-    VkDeviceAddress record(Stage& sg, bool pixel, uint32_t cubes, uint32_t volumes) {
+    // What a stage's texture units hold, for its record.
+    struct Units {
+        uint32_t cubes = 0, volumes = 0, targets = 0;
+    };
+    VkDeviceAddress record(Stage& sg, bool pixel, const Units& units) {
         if (sg.consts_frame != frame || sg.consts_dirty) {
             const Upload u = upload(sizeof sg.consts);
             std::memcpy(u.p, sg.consts.data(), sizeof sg.consts);
@@ -1093,8 +1211,10 @@ struct Renderer::Impl {
         auto* w = reinterpret_cast<uint32_t*>(u.p);
         std::memset(w, 0, 4 * n);
         w[abi::kConstFile] = uint32_t(sg.consts_at), w[abi::kConstFile + 1] = uint32_t(sg.consts_at >> 32);
-        w[abi::kCubes] = cubes;
-        w[abi::kVolumes] = volumes;
+        w[abi::kCubes] = units.cubes;
+        w[abi::kVolumes] = units.volumes;
+        w[abi::kScale] = std::bit_cast<uint32_t>(draw_scale);
+        w[abi::kScaledUnits] = units.targets;
         for (uint32_t b = 0; b < 16; ++b) {
             const auto [address, size] = sg.blocks[b];
             const VkDeviceAddress at = address && size ? guest_words(address, size) : zeros;
@@ -1112,12 +1232,19 @@ struct Renderer::Impl {
                 }
         const Registers& r = st->reg;
         if (pixel) {
+            // The bloom's composite, scaled by the settings' bloom: a "screen"
+            // blend onto the picture (source times one minus the destination,
+            // plus the destination: blend control 0x..09 0x..01, add), as
+            // this game puts its bloom on (seen in a frame dump of the title).
+            const uint32_t b0 = r.cb_blend_control[0];
+            const bool screen = ((r.cb_color_control >> 8) & 1) && (b0 & 31) == 9 && ((b0 >> 5) & 7) == 0 && ((b0 >> 8) & 31) == 1;
+            w[abi::kColourScale] = std::bit_cast<uint32_t>(screen ? options.bloom : 1.0f);
             w[abi::kFlags] = (r.sx_alpha_test_control & 7) | ((r.sx_alpha_test_control >> 3) & 1 ? abi::kFlagAlphaTest : 0);
             w[abi::kAlphaRef] = r.sx_alpha_ref;
             return u.address;
         }
         w[abi::kFlags] = 0;  // clip-space z from -w to w (the game doesn't import GX2's half-z setting)
-        w[abi::kPointSize] = std::bit_cast<uint32_t>(r.point_size);
+        w[abi::kPointSize] = std::bit_cast<uint32_t>(std::min(r.point_size * draw_scale, gpu.large_points ? gpu.max_point_size : 1.0f));
         // Each input register's attribute: the fetch shader's stream with its semantic.
         if (st->fetch.empty()) rt::fatal(nullptr, "renderer: a draw with no fetch shader");
         const uint32_t program = st->fetch[0xC / 4];
@@ -1366,11 +1493,15 @@ struct Renderer::Impl {
     // A GX2Sampler (SQ_TEX_SAMPLER_WORD0-2, gx2.cpp has the fields) as Vulkan's,
     // with its unit's border colour (used when its border is "from the register")
     // and the format sampled through it (a custom border colour needs it).
-    VkSampler sampler_of(const Words& w, bool compare, const std::array<float, 4>& colour, VkFormat format) {
+    // `compressed`: the texture is one of the game's BC ones, which the
+    // settings' texture LOD bias applies to.
+    VkSampler sampler_of(const Words& w, bool compare, const std::array<float, 4>& colour, VkFormat format, bool compressed = false) {
         if (w.empty()) return compare ? compare_sampler : sampler;
         const uint32_t border = (w[0] >> 22) & 3;
         const bool custom = border == 3 && gpu.custom_border;
-        std::array<uint32_t, 8> key{w[0], w[1], compare ? w[2] | 0x80000000u : w[2] & 0x7FFFFFFFu, 0, 0, 0, 0, 0};
+        const float lod_bias = compressed ? options.lod_bias : 0.0f;
+        std::array<uint32_t, 10> key{w[0], w[1], compare ? w[2] | 0x80000000u : w[2] & 0x7FFFFFFFu, 0, 0, 0, 0, 0, options.anisotropy,
+                                     std::bit_cast<uint32_t>(lod_bias)};
         if (custom) {
             for (int i = 0; i < 4; ++i) key[size_t(3 + i)] = std::bit_cast<uint32_t>(colour[size_t(i)]);
             key[7] = uint32_t(format);
@@ -1394,8 +1525,11 @@ struct Renderer::Impl {
         sci.mipmapMode = mip == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
         sci.minLod = float(w1 & 0x3FF) / 64.0f;
         sci.maxLod = mip == 0 ? sci.minLod + 0.25f : float((w1 >> 10) & 0x3FF) / 64.0f;
-        sci.mipLodBias = float(int32_t(w1) >> 20) / 64.0f;
-        const uint32_t aniso = (w0 >> 19) & 7;
+        sci.mipLodBias = std::clamp(float(int32_t(w1) >> 20) / 64.0f + lod_bias, -gpu.properties.limits.maxSamplerLodBias,
+                                    gpu.properties.limits.maxSamplerLodBias);
+        // The game's own, or more where the settings ask (anisotropy's least).
+        uint32_t aniso = (w0 >> 19) & 7;
+        for (uint32_t want = options.anisotropy, log2 = 0; want > 1; want >>= 1) aniso = std::max(aniso, ++log2);
         if (aniso && gpu.max_anisotropy > 1.0f) {
             sci.anisotropyEnable = VK_TRUE;
             sci.maxAnisotropy = std::min(float(1u << aniso), gpu.max_anisotropy);
@@ -1427,8 +1561,10 @@ struct Renderer::Impl {
     }
 
     // One stage's textures and samplers, written to a new descriptor set.
-    VkDescriptorSet textures(Stage& sg, uint32_t& cubes, uint32_t& volumes) {
-        cubes = volumes = 0;
+    VkDescriptorSet textures(Stage& sg, Units& units) {
+        units = {};
+        uint32_t& cubes = units.cubes;
+        uint32_t& volumes = units.volumes;
         std::array<VkDescriptorImageInfo, 32> info{};
         std::array<VkWriteDescriptorSet, 32> writes{};
         for (uint32_t i = 0; i < 16; ++i) {
@@ -1448,6 +1584,7 @@ struct Renderer::Impl {
                     if (first + mips > target.levels || slice >= target.layers) continue;
                     const VkImageAspectFlags aspect = target.aspect & ~VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT);
                     const VkImageView v = view(target, first, mips, slice, std::min(slices, target.layers - slice), aspect, true);
+                    if (std::fabs(target.factor - draw_scale) < 1e-4f) units.targets |= 1u << i;  // drawn at this draw's scale
                     if (target.aspect == VK_IMAGE_ASPECT_COLOR_BIT) colour = v, colour_format = target.format.vk;
                     else colour = depth = v, colour_format = depth_format = target.format.vk;
                     found = true;
@@ -1461,7 +1598,9 @@ struct Renderer::Impl {
                     draw_log += line;
                 }
             }
-            info[i] = {sampler_of(sg.samplers[i], false, sg.borders[i], colour_format), colour, VK_IMAGE_LAYOUT_GENERAL};
+            const uint32_t fmt = t.empty() ? 0 : t[0x14 / 4] & 0x3F;
+            const bool compressed = fmt >= 0x31 && fmt <= 0x35;  // BC1-5
+            info[i] = {sampler_of(sg.samplers[i], false, sg.borders[i], colour_format, compressed), colour, VK_IMAGE_LAYOUT_GENERAL};
             info[16 + i] = {sampler_of(sg.samplers[i], true, sg.borders[i], depth_format), depth, VK_IMAGE_LAYOUT_GENERAL};
         }
         // The same textures and samplers as an earlier draw this frame: its set.
@@ -1534,41 +1673,90 @@ struct Renderer::Impl {
         // The attachments: the colour buffers whose channels are written, and the depth buffer.
         std::vector<VkFormat> formats;
         std::vector<uint32_t> used;
-        std::vector<VkImageView> views;
+        std::vector<VkImageView> views, resolves;  // with MSAA: the multisampled images', and the targets' own to resolve into
+        std::vector<VkResolveModeFlagBits> modes;
         uint32_t width = 8192, height = 8192;
         const Module vs = shader(st->vs.shader, false), ps = shader(st->ps.shader, true);
+        // The pass's targets; all must have the same samples, so where they
+        // differ, the multisampled ones go back to one.
+        struct Bound {
+            Target* t;
+            Surface s;
+        };
+        std::vector<Bound> bound_colour;
         for (uint32_t t = 0; t < 8; ++t) {
             // Only the targets the pixel shader writes: the game leaves others bound from earlier passes.
             if (st->colour[t].empty() || !((r.cb_target_mask >> (4 * t)) & 15) || !((ps.outputs >> t) & 1)) continue;
             const Surface s = buffer_of(st->colour[t].data());
-            Target& tg = target(s, false);
-            views.push_back(view(tg, s.view_mip, 1, s.view_slice, 1, VK_IMAGE_ASPECT_COLOR_BIT));
-            formats.push_back(tg.format.vk);
+            bound_colour.push_back({&target(s, false), s});
             used.push_back(t);
-            width = std::min(width, std::max(tg.width >> s.view_mip, 1u));
-            height = std::min(height, std::max(tg.height >> s.view_mip, 1u));
         }
-        VkImageView depth_view = VK_NULL_HANDLE;
-        VkFormat depth_format = VK_FORMAT_UNDEFINED;
-        bool stencil = false;
+        std::optional<Bound> bound_depth;
         const bool depth_used = (r.db_depth_control & 7) != 0;  // stencil, depth test or depth write
         if (!st->depth.empty() && depth_used) {
             const Surface s = buffer_of(st->depth.data());
-            Target& tg = target(s, true);
+            bound_depth = Bound{&target(s, true), s};
+        }
+        {
+            bool single = false, multi = false;
+            auto look = [&](const Bound& b) {
+                const bool m = b.t->samples != VK_SAMPLE_COUNT_1_BIT && b.s.view_mip == 0 && b.s.view_slice == 0;
+                (m ? multi : single) = true;
+            };
+            for (const Bound& b : bound_colour) look(b);
+            if (bound_depth) look(*bound_depth);
+            if (single && multi) {
+                for (const Bound& b : bound_colour) demote(*b.t, "drawn with a target that has one");
+                if (bound_depth) demote(*bound_depth->t, "drawn with a target that has one");
+            }
+        }
+        VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+        for (const Bound& b : bound_colour) {
+            Target& tg = *b.t;
+            const Surface& s = b.s;
+            samples = tg.samples;
+            if (tg.samples != VK_SAMPLE_COUNT_1_BIT) {
+                views.push_back(ms_view(tg, 0, 0, VK_IMAGE_ASPECT_COLOR_BIT));
+                resolves.push_back(view(tg, 0, 1, 0, 1, VK_IMAGE_ASPECT_COLOR_BIT));
+                modes.push_back(tg.format.kind == Kind::Uint || tg.format.kind == Kind::Sint ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+                                                                                           : VK_RESOLVE_MODE_AVERAGE_BIT);
+            } else {
+                views.push_back(view(tg, s.view_mip, 1, s.view_slice, 1, VK_IMAGE_ASPECT_COLOR_BIT));
+                resolves.push_back(VK_NULL_HANDLE);
+                modes.push_back(VK_RESOLVE_MODE_NONE);
+            }
+            formats.push_back(tg.format.vk);
+            width = std::min(width, std::max(tg.ew >> s.view_mip, 1u));
+            height = std::min(height, std::max(tg.eh >> s.view_mip, 1u));
+        }
+        VkImageView depth_view = VK_NULL_HANDLE, depth_resolve = VK_NULL_HANDLE;
+        VkFormat depth_format = VK_FORMAT_UNDEFINED;
+        bool stencil = false;
+        if (bound_depth) {
+            Target& tg = *bound_depth->t;
+            const Surface& s = bound_depth->s;
             stencil = tg.format.kind == Kind::DepthStencil;
-            depth_view = view(tg, s.view_mip, 1, s.view_slice, 1, tg.aspect);
+            samples = tg.samples;
+            if (tg.samples != VK_SAMPLE_COUNT_1_BIT) {
+                depth_view = ms_view(tg, 0, 0, tg.aspect);
+                depth_resolve = view(tg, 0, 1, 0, 1, tg.aspect);
+            } else {
+                depth_view = view(tg, s.view_mip, 1, s.view_slice, 1, tg.aspect);
+            }
             depth_format = tg.format.vk;
-            width = std::min(width, std::max(tg.width >> s.view_mip, 1u));
-            height = std::min(height, std::max(tg.height >> s.view_mip, 1u));
+            width = std::min(width, std::max(tg.ew >> s.view_mip, 1u));
+            height = std::min(height, std::max(tg.eh >> s.view_mip, 1u));
         }
         if (views.empty() && !depth_view) {
             ++skipped;
             return;  // nothing it could change
         }
         // Records, textures (before rendering begins: they can make images).
-        uint32_t vs_cubes = 0, ps_cubes = 0, vs_volumes = 0, ps_volumes = 0;
-        const VkDescriptorSet sets[2] = {textures(st->vs, vs_cubes, vs_volumes), textures(st->ps, ps_cubes, ps_volumes)};
-        const VkDeviceAddress records[2] = {record(st->vs, false, vs_cubes, vs_volumes), record(st->ps, true, ps_cubes, ps_volumes)};
+        // The scale these targets are drawn at (all of a pass's share it, as they share a size).
+        draw_scale = !bound_colour.empty() ? bound_colour[0].t->factor : bound_depth ? bound_depth->t->factor : scale;
+        Units vs_units, ps_units;
+        const VkDescriptorSet sets[2] = {textures(st->vs, vs_units), textures(st->ps, ps_units)};
+        const VkDeviceAddress records[2] = {record(st->vs, false, vs_units), record(st->ps, true, ps_units)};
         // Begin rendering, unless what's under way has these attachments.
         if (!pass.active || pass.colour != views || pass.depth != depth_view || pass.width != width || pass.height != height) {
             end_pass();
@@ -1579,12 +1767,22 @@ struct Renderer::Impl {
                 ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
                 ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                if (resolves[i]) {  // the multisampled image into the target's own, as the pass ends
+                    ca[i].resolveMode = modes[i];
+                    ca[i].resolveImageView = resolves[i];
+                    ca[i].resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                }
             }
             VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             da.imageView = depth_view;
             da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            if (depth_resolve) {  // depth and stencil: the first sample (always supported)
+                da.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                da.resolveImageView = depth_resolve;
+                da.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            }
             VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
             ri.renderArea = {{0, 0}, {width, height}};
             ri.layerCount = 1;
@@ -1595,18 +1793,21 @@ struct Renderer::Impl {
             vkCmdBeginRendering(cmd, &ri);
             pass = {true, views, depth_view, stencil, width, height};
         }
-        const VkPipeline p = pipeline(vs, ps, topology_class, formats, used, depth_format, stencil);
+        const VkPipeline p = pipeline(vs, ps, topology_class, formats, used, depth_format, stencil, samples);
         if (p != bound) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
             bound = p;
         }
         // Dynamic state. GX2's viewport has y down from the top with clip
         // space's y up: a negative height flips it.
-        const VkViewport vp{r.viewport[0], r.viewport[1] + r.viewport[3], r.viewport[2], -r.viewport[3],
+        // Both in the game's pixels: times the internal scale.
+        const float ks = draw_scale;
+        const VkViewport vp{r.viewport[0] * ks, (r.viewport[1] + r.viewport[3]) * ks, r.viewport[2] * ks, -r.viewport[3] * ks,
                             std::clamp(r.viewport[4], 0.0f, 1.0f), std::clamp(r.viewport[5], 0.0f, 1.0f)};
         vkCmdSetViewport(cmd, 0, 1, &vp);
-        const uint32_t sx = std::min(r.scissor[0], width), sy = std::min(r.scissor[1], height);
-        const VkRect2D sc{{int32_t(sx), int32_t(sy)}, {std::min(r.scissor[2], width - sx), std::min(r.scissor[3], height - sy)}};
+        const uint32_t sx = std::min(scaled_floor(r.scissor[0]), width), sy = std::min(scaled_floor(r.scissor[1]), height);
+        const uint32_t ex = std::min(scaled_floor(r.scissor[0] + r.scissor[2]), width), ey = std::min(scaled_floor(r.scissor[1] + r.scissor[3]), height);
+        const VkRect2D sc{{int32_t(sx), int32_t(sy)}, {ex > sx ? ex - sx : 0, ey > sy ? ey - sy : 0}};
         vkCmdSetScissor(cmd, 0, 1, &sc);
         // QILIN_RENDER_DEBUG: "nodepth" (no depth tests), "nocull" (no culling): for finding what hides a draw.
         static const std::string debug = [] {
@@ -1621,7 +1822,7 @@ struct Renderer::Impl {
         vkCmdSetPrimitiveTopology(cmd, topology);
         vkCmdSetPrimitiveRestartEnable(cmd, VK_FALSE);
         vkCmdSetRasterizerDiscardEnable(cmd, r.rasteriser ? VK_FALSE : VK_TRUE);
-        vkCmdSetLineWidth(cmd, r.line_width);
+        vkCmdSetLineWidth(cmd, std::clamp(r.line_width * draw_scale, 1.0f, gpu.wide_lines ? gpu.max_line_width : 1.0f));
         const uint32_t dc = r.db_depth_control;
         vkCmdSetDepthTestEnable(cmd, depth_view && ((dc >> 1) & 1) && debug.find("nodepth") == std::string::npos);
         vkCmdSetDepthWriteEnable(cmd, depth_view && ((dc >> 2) & 1));
@@ -1791,7 +1992,7 @@ struct Renderer::Impl {
             if (t.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
                 char name[96];
                 std::snprintf(name, sizeof name, "%08X_%ux%u_%u", t.address, t.width, t.height, uint32_t(t.format.vk));
-                items.push_back({t.image, t.width, t.height, VK_IMAGE_LAYOUT_GENERAL, name});
+                items.push_back({t.image, t.ew, t.eh, VK_IMAGE_LAYOUT_GENERAL, name});
             }
         const uint32_t index = uint32_t(number % kSlots);
         if (tv[index].image) items.push_back({tv[index].image, tv[index].width, tv[index].height, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, "tv"});
@@ -1855,6 +2056,35 @@ struct Renderer::Impl {
         rt::log("renderer: frame %llu's %zu pictures written to %s", static_cast<unsigned long long>(number), items.size(), dir.c_str());
     }
 
+    // The options the window asked for. A new scale or MSAA: every render
+    // target is made again (at the new size and samples), the old ones going
+    // once the frames using them are done.
+    void take_options(uint32_t index) {
+        Renderer::Options o;
+        {
+            const std::lock_guard g(options_mutex);
+            o = wanted;
+        }
+        o.scale = std::clamp(o.scale, 0.25f, 4.0f);
+        o.shadow = std::clamp(o.shadow, 0.25f, 4.0f);
+        o.light = std::clamp(o.light, 1.0f, 2.0f);
+        o.lod_bias = std::clamp(o.lod_bias, -4.0f, 4.0f);
+        o.bloom = std::clamp(o.bloom, 0.0f, 2.0f);
+        uint32_t n = 1;
+        while (n * 2 <= o.msaa && n < 8) n *= 2;
+        o.msaa = n;
+        if (o == options && frame > 1) return;
+        const bool remake = o.scale != options.scale || o.msaa != options.msaa || o.shadow != options.shadow || o.light != options.light;
+        options = o;
+        scale = o.scale;
+        msaa = VkSampleCountFlagBits(o.msaa);
+        if (remake && !targets.empty()) {
+            for (auto& [k, t] : targets) retired[index].targets.push_back(std::move(t));
+            targets.clear();
+            rt::log("renderer: render targets made again: %.0f%% of the game's resolution, MSAA %ux", double(scale) * 100.0, o.msaa);
+        }
+    }
+
     void render(const gx2::Frame& f) {
         const uint32_t index = static_cast<uint32_t>(f.number % kSlots);
         slot = &slots[index];
@@ -1865,6 +2095,9 @@ struct Renderer::Impl {
         check(vkResetDescriptorPool(gpu.device, slot->descriptors, 0), "vkResetDescriptorPool");
         for (auto& [k, x] : retired[index].keyed) destroy(x);
         retired[index].keyed.clear();
+        for (Target& t : retired[index].targets) destroy_target(t);
+        retired[index].targets.clear();
+        take_options(index);
         for (Block& b : slot->blocks) b.used = 0;
         slot->block = 0;
         uploaded.clear();
@@ -1942,7 +2175,7 @@ struct Renderer::Impl {
         const std::lock_guard g(published_mutex);
         if (tv_new) {
             const Picture& p = tv[index];
-            published.tv = {p.image, p.view, p.width, p.height, 16.0f / 9.0f, p.height};
+            published.tv = {p.image, p.view, p.width, p.height, 16.0f / 9.0f, f.tv_height};  // lines: the game's own
         }
         if (drc_new) {
             const Picture& p = drc[index];
@@ -2053,11 +2286,9 @@ Renderer::~Renderer() {
         vkDeviceWaitIdle(d.gpu.device);
     }
     VkDevice dev = d.gpu.device;
-    for (auto& [key, t] : d.targets) {
-        for (auto& [vk, v] : t.views) vkDestroyImageView(dev, v, nullptr);
-        vkDestroyImage(dev, t.image, nullptr);
-        vkFreeMemory(dev, t.memory, nullptr);
-    }
+    for (auto& [key, t] : d.targets) d.destroy_target(t);
+    for (auto& r : d.retired)
+        for (Impl::Target& t : r.targets) d.destroy_target(t);
     for (auto* ring : {&d.tv, &d.drc})
         for (Impl::Picture& p : *ring)
             if (p.image) {
@@ -2094,6 +2325,11 @@ Renderer::~Renderer() {
 }
 
 void Renderer::render(const gx2::Frame& frame) { impl_->render(frame); }
+
+void Renderer::set_options(const Options& o) {
+    const std::lock_guard g(impl_->options_mutex);
+    impl_->wanted = o;
+}
 
 Renderer::Pictures Renderer::latest() const {
     const std::lock_guard g(impl_->published_mutex);

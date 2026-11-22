@@ -96,6 +96,18 @@ public:
         uint32_t lines = 0;
     };
     void present_images(const Drawn& main, const Drawn& second);
+    // Post-processing of the main picture (from the next present): FXAA at
+    // its own size, and FSR 1 (AMD's EASU upscale and RCAS sharpening, with
+    // the plain look and when the picture is drawn larger than it is;
+    // sharpness in stops off the most, 0 to 2).
+    struct PostOptions {
+        bool fxaa = false;
+        bool fsr = false;
+        float sharpness = 0.2f;
+    };
+    void set_post(const PostOptions& p);
+    // The window's size in pixels (the headless target's, headless).
+    void window_pixels(uint32_t& w, uint32_t& h) const;
     // The second picture's width, as a fraction of the window's (clamped to
     // 0.05-0.5; 0: not shown), from the next present.
     void set_inset(float fraction);

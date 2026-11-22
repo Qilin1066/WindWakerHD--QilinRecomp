@@ -1,6 +1,9 @@
 #include "settings.hpp"
 
 #include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <system_error>
@@ -167,6 +170,13 @@ Settings default_settings() {
     return s;
 }
 
+// A LOD bias in quarters as the file writes it: "-0.5", "0", "1.25".
+static std::string lod_text(int quarters) {
+    char text[16];
+    std::snprintf(text, sizeof text, "%g", quarters / 4.0);
+    return text;
+}
+
 const char* controller_name(Controller c) { return c == Controller::pro ? "pro" : "gamepad"; }
 
 const char* motion_name(Motion m) {
@@ -189,12 +199,16 @@ const char* gamepad_screen_name(GamePadScreen g) {
 }
 
 bool apply_preset(Settings& s, const std::string& name) {
-    if (name == "original") {  // the console's picture: 1x, its filtering
-        s.scale = 1, s.anisotropy = 1, s.vsync = true;
-    } else if (name == "low-end") {  // a Raspberry Pi 4-class board: 1x, the console's filtering (and lower, when there is a lower)
-        s.scale = 1, s.anisotropy = 1, s.vsync = true;
-    } else if (name == "desktop") {  // a desktop GPU: the screen's resolution or more, 16x anisotropic
-        s.scale = 0, s.anisotropy = 16, s.vsync = true;  // scale: auto (the screen's height)
+    // (The bloom is taste, not performance: no preset changes it.)
+    if (name == "original") {  // the console's picture: its resolution, filtering, shadows, no AA
+        s.scale = 100, s.anisotropy = 1, s.vsync = true, s.msaa = 1, s.fxaa = false, s.fsr = false;
+        s.shadow_resolution = 100, s.light_resolution = 100, s.lod_bias = 0;
+    } else if (name == "low-end") {  // a Raspberry Pi 4-class board: 75%, FSR back up to the screen, smaller shadows
+        s.scale = 75, s.anisotropy = 1, s.vsync = true, s.msaa = 1, s.fxaa = false, s.fsr = true;
+        s.shadow_resolution = 50, s.light_resolution = 100, s.lod_bias = 0;
+    } else if (name == "desktop") {  // a desktop GPU: the screen's resolution, 4x MSAA, 16x anisotropic, sharper shadows
+        s.scale = 0, s.anisotropy = 16, s.vsync = true, s.msaa = 4, s.fxaa = false, s.fsr = true;  // scale: auto (the screen's height)
+        s.shadow_resolution = 200, s.light_resolution = 150, s.lod_bias = 0;
     } else {
         return false;
     }
@@ -278,8 +292,42 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             } else if (name == "mask") {
                 if (!number(s.mask, 0, 100)) return false;
             } else if (name == "internal_scale") {
-                if (value == "auto" || value == "0") s.scale = 0;  // auto
-                else if (!number(s.scale, 1, 4)) return false;
+                // auto, a percentage (50% to 400%), or a multiple (1 to 4, as the other Qilin recomps write it)
+                if (v == "auto" || v == "0") {
+                    s.scale = 0;
+                } else if (!v.empty() && v.back() == '%') {
+                    unsigned pc = 0;
+                    bool digits = v.size() > 1 && v.size() <= 4;
+                    for (size_t i = 0; i + 1 < v.size(); ++i)
+                        digits = digits && std::isdigit(static_cast<unsigned char>(v[i])), pc = pc * 10 + unsigned(v[i] - '0');
+                    if (!digits || pc < 50 || pc > 400) return fail("internal_scale is auto, 50% to 400%, or 1 to 4");
+                    s.scale = pc;
+                } else {
+                    if (!number(s.scale, 1, 4)) return false;
+                    s.scale *= 100;
+                }
+            } else if (name == "msaa") {
+                if (!number(s.msaa, 1, 8)) return false;
+                if (s.msaa & (s.msaa - 1)) return fail("msaa is 1, 2, 4 or 8");
+            } else if (name == "fxaa") {
+                if (!boolean(s.fxaa)) return false;
+            } else if (name == "fsr") {
+                if (!boolean(s.fsr)) return false;
+            } else if (name == "fsr_sharpness") {
+                if (!number(s.fsr_sharpness, 0, 100)) return false;
+            } else if (name == "shadow_resolution") {
+                if (!number(s.shadow_resolution, 50, 400)) return false;
+            } else if (name == "light_resolution") {
+                if (!number(s.light_resolution, 100, 200)) return false;
+            } else if (name == "bloom") {
+                if (!number(s.bloom, 0, 150)) return false;
+            } else if (name == "texture_lod_bias") {
+                // A decimal in quarters, -2 to +2: "-0.5", "+1", "0.25".
+                char* end = nullptr;
+                const double q = std::strtod(v.c_str(), &end) * 4.0;
+                if (v.empty() || end != v.c_str() + v.size() || q < -8.0 || q > 8.0 || q != std::floor(q))
+                    return fail("texture_lod_bias is -2 to 2, in quarters (-0.5, 0, 0.25, 1)");
+                s.lod_bias = static_cast<int>(q);
             } else if (name == "anisotropy") {
                 if (!number(s.anisotropy, 1, 16)) return false;
                 if (s.anisotropy & (s.anisotropy - 1)) return fail("anisotropy is 1, 2, 4, 8 or 16");
@@ -303,7 +351,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!number(s.gamepad_size, 10, 50)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (preset fullscreen monitor scaling smooth look scanlines mask internal_scale anisotropy vsync gpu "
+                            "' (preset fullscreen monitor scaling smooth look scanlines mask internal_scale msaa fxaa fsr "
+                            "fsr_sharpness shadow_resolution light_resolution texture_lod_bias bloom anisotropy vsync gpu "
                             "performance_overlay match_refresh variable_refresh gamepad_screen gamepad_size)");
             }
             continue;
@@ -393,9 +442,26 @@ std::string settings_text(const Settings& s) {
         "look = " + (s.look == host::Look::crt ? "crt" : "plain") + "\n"
         "scanlines = " + std::to_string(s.scanlines) + "\n"
         "mask = " + std::to_string(s.mask) + "\n"
-        "# The game's resolution, as a multiple of its own: 1 to 4, or auto (the smallest that fills the screen\n"
-        "# line for line). Higher is sharper and needs a faster GPU: the GPU's work grows with the square.\n"
-        "internal_scale = " + (s.scale ? std::to_string(s.scale) : std::string("auto")) + "\n"
+        "# The game's resolution, in percent of its own (1920x1080): 50% to 400%, or auto (the screen's height).\n"
+        "# Above 100% is sharper and smoother (supersampling); below, faster (FSR brings it back up). The GPU's\n"
+        "# work grows with the square.\n"
+        "internal_scale = " + (s.scale ? std::to_string(s.scale) + "%" : std::string("auto")) + "\n"
+        "# Anti-aliasing: msaa 1 (off), 2, 4 or 8 samples a pixel; fxaa smooths the finished picture's edges.\n"
+        "msaa = " + std::to_string(s.msaa) + "\n"
+        "fxaa = " + b(s.fxaa) + "\n"
+        "# AMD FSR 1: upscales the picture to the window, edges kept sharp (the plain look; not with integer\n"
+        "# scaling). fsr_sharpness: 0 to 100.\n"
+        "fsr = " + b(s.fsr) + "\n"
+        "fsr_sharpness = " + std::to_string(s.fsr_sharpness) + "\n"
+        "# Shadows' resolution, percent of the game's: 50 to 400 (more is sharper, and uses more video memory).\n"
+        "shadow_resolution = " + std::to_string(s.shadow_resolution) + "\n"
+        "# The light and ambient-occlusion buffers' resolution on top of internal_scale, percent: 100 to 200\n"
+        "# (more lessens the haloes of light around edges).\n"
+        "light_resolution = " + std::to_string(s.light_resolution) + "\n"
+        "# Texture LOD bias on the game's compressed textures: -2 to 2 in quarters (below 0 sharper, maybe shimmering).\n"
+        "texture_lod_bias = " + lod_text(s.lod_bias) + "\n"
+        "# The bloom (the glow round bright things), percent of the game's: 0 to 150.\n"
+        "bloom = " + std::to_string(s.bloom) + "\n"
         "# Texture filtering at an angle: 1 (the console's), 2, 4, 8 or 16.\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
         "# vsync: true, no tearing; false, the lowest latency.\n"

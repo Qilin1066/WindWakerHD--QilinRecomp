@@ -238,6 +238,25 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             in.motion = motion;
             windwaker::set_gamepad(in);
         }
+        // The enhancements, as the settings have them now (the renderer takes
+        // them up as its next frame starts). Auto: the screen's height in the
+        // game's 1080 lines.
+        {
+            windwaker::Renderer::Options opts;
+            uint32_t ww = 0, wh = 0;
+            display.window_pixels(ww, wh);
+            opts.scale = settings.scale ? float(settings.scale) / 100.0f : std::clamp(float(wh) / 1080.0f, 0.5f, 4.0f);
+            opts.msaa = settings.msaa;
+            opts.anisotropy = settings.anisotropy;
+            opts.shadow = float(settings.shadow_resolution) / 100.0f;
+            opts.light = float(settings.light_resolution) / 100.0f;
+            opts.lod_bias = float(settings.lod_bias) / 4.0f;
+            opts.bloom = float(settings.bloom) / 100.0f;
+            renderer.set_options(opts);
+            menu.set_running_scale(unsigned(std::lround(opts.scale * 100.0f)));
+            // FSR's sharpness: 100% is RCAS's most (0 stops off), 0% two stops off.
+            display.set_post({settings.fxaa, settings.fsr, 2.0f * (1.0f - float(settings.fsr_sharpness) / 100.0f)});
+        }
         const bool rumble = settings.rumble && windwaker::rumble_on() && !menu.is_open();
         if (rumble != rumbling) display.rumble(rumbling = rumble);
         display.set_inset(screen == GamePadScreen::inset ? float(settings.gamepad_size) / 100.0f : 0.0f);
