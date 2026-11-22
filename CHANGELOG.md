@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Changed
+- **The game is given a Wii U Pro Controller** (the owner's choice): `controller = pro` in `[controls]`, the default. The player's controls feed a Pro Controller on padscore's channel 0 (`WPADProbe`, `KPADReadEx` with wut's `KPADStatus` layout, `WPADControlMotor` for rumble, a full battery); the GamePad stays attached but idle, as on a console; the GamePad's screen, touch and motion are off. Press A at Controller Selection and the game takes the Pro Controller. `controller = gamepad` (the settings' Controls page) brings the GamePad back.
+
+### Fixed
+- `KPADReadEx` on a channel with nothing on it reports an invalid controller (-2), not "no samples" (-1), which had the game read a stale sample's extension type.
+
 ### Added
 - Sound: each voice's low-pass and biquad filters (`AXSetVoiceLpf`, `AXSetVoiceBiquad` and their `...Coefs`), with the structures' layouts read from the game's own calls (`ax_dsp.hpp`; tested by `windwaker_ax_dsp_test`). The biquad's fixed-point format and the sign of its feedback are **unconfirmed** (2.14, added as stored); its output saturates, so a wrong guess can't run away.
 - The analysis finds every instruction in the game's text: unknown 0 (was 373 words in 6 spans). A function whose own switch branches back above its `bctr` was taken for a label of the function before it (one that starts with a stack frame straight after a return is an entry now), and the compiler's floating-point save and restore routines weren't entered after the data word in front of them (a word no instruction encodes ends a run now, as padding does). `qilin coverage` counts such words as data, and gives code as a share of the instructions.
