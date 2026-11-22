@@ -855,14 +855,12 @@ std::vector<uint32_t> Translator::run() {
                 break;
             case kCfPush: push(); break;
             case kCfPop: pop(cf.pop_count); break;
-            case kCfElse:
-                pop(cf.pop_count);
-                else_();
-                break;
-            case kCfJump:
-                // Skips what no invocation runs: every clause here is guarded already.
-                pop(cf.pop_count);
-                break;
+            // JUMP and ELSE skip ahead when no invocation is active, popping
+            // their count as they do: what the clauses they skip would have
+            // popped. Run straight through (each clause guarded), those
+            // clauses push and pop for themselves, so neither pops here.
+            case kCfElse: else_(); break;
+            case kCfJump: break;
             default: throw fail(std::format("CF {}", cf_name(cf)));
             }
         }

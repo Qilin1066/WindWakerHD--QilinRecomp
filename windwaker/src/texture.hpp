@@ -44,6 +44,7 @@ std::optional<Format> format_of(uint32_t gx2_format);
 struct Level {
     uint32_t width, height, slices;  // texels
     std::vector<uint8_t> bytes;
+    uint32_t span;                   // the guest memory it was read from, in bytes
 };
 std::optional<Level> read_level(const Surface& s, uint32_t level, const Format& f,
                                 const uint8_t* (*memory)(uint32_t address, uint32_t size), std::string& error);

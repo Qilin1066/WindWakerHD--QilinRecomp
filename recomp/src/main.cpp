@@ -90,6 +90,7 @@ int usage() {
                "  qilin extract <file.wua> -o <folder> [--only prefix]\n"
                "  qilin assets  <content folder> [--list] [--check <QILIN_SHADER_DUMP folder>] [--decode] [--show <hash>] [--spirv <folder>]\n"
                "  qilin shaders <game> -o <file>   (every shader translated, for the game's build)\n"
+               "  qilin latte   <program file>   (Latte microcode, little-endian, as the frame dump writes it)\n"
                "  qilin --version\n"
                "options: --title <folder in the .wua>\n");
     return 2;
@@ -871,6 +872,15 @@ int main(int argc, char** argv) {
         if (a.command == "extract") return cmd_extract(a);
         if (a.command == "assets") return cmd_assets(a);
         if (a.command == "shaders") return cmd_shaders(a);
+        if (a.command == "latte") {
+            std::ifstream f(a.input, std::ios::binary);
+            if (!f) throw Failure{std::format("cannot open {}", a.input)};
+            const std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), {});
+            auto p = latte::decode(data);
+            if (!p) throw Failure{std::format("{}: {}", a.input, p.error())};
+            std::print("{}", latte::disassemble(*p));
+            return 0;
+        }
         return usage();
     } catch (const Failure& f) {
         std::println(stderr, "qilin: {}", f.message);

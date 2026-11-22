@@ -211,12 +211,15 @@ struct Renderer::Impl {
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkFormat format = VK_FORMAT_UNDEFINED;
         uint32_t levels = 1, layers = 1, start = 0, end = 0;  // the guest memory it came from
+        std::vector<std::pair<uint32_t, uint32_t>> spans;   // each level's memory: address, bytes
+        uint64_t hash = 0;                                   // of that memory, when read
+        bool stale = false;                                  // invalidated since: hash again before use
         std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, VkImageView> views;  // by first level, levels, slice, component select
     };
     std::map<std::vector<uint32_t>, Texture> textures_;
     std::map<std::array<uint32_t, 3>, VkSampler> samplers_;
     struct Retired {
-        std::vector<Texture> textures;
+        std::vector<std::pair<std::vector<uint32_t>, Texture>> keyed;
     };
     std::array<Retired, kSlots> retired{};
 
@@ -245,7 +248,7 @@ struct Renderer::Impl {
     std::set<std::string> noted;  // things not carried out yet, logged once each
     bool logging = false;         // the dumped frame: each draw described in draw_log
     std::string draw_log;
-    uint64_t draws = 0, skipped = 0;
+    uint64_t draws = 0, skipped = 0, texture_loads = 0;
 
     explicit Impl(host::Gpu& g) : gpu(g) {}
 
@@ -1080,6 +1083,22 @@ struct Renderer::Impl {
 
     // ------------------------------------------------------------ textures
 
+    static uint64_t hash_spans(const std::vector<std::pair<uint32_t, uint32_t>>& spans) {
+        uint64_t h = 0x9E3779B97F4A7C15ull;
+        for (const auto& [at, n] : spans) {
+            if (!rt::mapped(at, n)) return 0;
+            const uint8_t* p = rt::guest_ptr(at);
+            size_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                uint64_t v;
+                std::memcpy(&v, p + i, 8);
+                h = (h ^ v) * 0x100000001B3ull;
+                h ^= h >> 29;
+            }
+            for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+        }
+        return h;
+    }
     static const uint8_t* guest_range(uint32_t address, uint32_t size) {
         return rt::mapped(address, size) ? rt::guest_ptr(address) : nullptr;
     }
@@ -1095,6 +1114,16 @@ struct Renderer::Impl {
         if (s.dim != 1) note("cube, array and volume textures: seen as 2D, their first slice");
         const std::vector<uint32_t> key(t.begin(), t.begin() + 0x74 / 4);  // the surface as described
         auto it = textures_.find(key);
+        if (it != textures_.end() && it->second.stale) {
+            // Invalidated: read again only if its memory changed.
+            if (hash_spans(it->second.spans) == it->second.hash) {
+                it->second.stale = false;
+            } else {
+                retired[frame % kSlots].keyed.emplace_back(it->first, std::move(it->second));
+                textures_.erase(it);
+                it = textures_.end();
+            }
+        }
         if (it == textures_.end()) {
             const auto f = texture::format_of(s.format);
             if (!f) rt::fatal(nullptr, "renderer: a texture of GX2 format %03X, which isn't handled yet", s.format);
@@ -1133,11 +1162,14 @@ struct Renderer::Impl {
                 region.imageExtent = {level->width, level->height, 1};
                 vkCmdCopyBufferToImage(cmd, u.buffer, x.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
                 const uint32_t from = l == 0 ? s.image : l == 1 ? s.mipmaps : s.mipmaps + s.mip_offsets[l - 1];
-                x.start = std::min(x.start, from), x.end = std::max<uint32_t>(x.end, from + static_cast<uint32_t>(level->bytes.size()));
+                x.start = std::min(x.start, from), x.end = std::max<uint32_t>(x.end, from + level->span);
+                x.spans.push_back({from, level->span});
             }
             layout(x.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
             barrier();
+            x.hash = hash_spans(x.spans);
             it = textures_.emplace(key, std::move(x)).first;
+            ++texture_loads;
         }
         Texture& x = it->second;
         const uint32_t first = std::min(t[0x74 / 4], x.levels - 1);
@@ -1170,12 +1202,8 @@ struct Renderer::Impl {
         if (!(mode & 2)) return;  // GX2_INVALIDATE_MODE_TEXTURE
         const uint64_t end = uint64_t(address) + size;
         for (auto it = textures_.begin(); it != textures_.end();) {
-            if (it->second.start < end && it->second.end > address) {
-                retired[frame % kSlots].textures.push_back(std::move(it->second));
-                it = textures_.erase(it);
-            } else {
-                ++it;
-            }
+            if (it->second.start < end && it->second.end > address) it->second.stale = true;
+            ++it;
         }
     }
     void destroy(Texture& x) {
@@ -1427,6 +1455,15 @@ struct Renderer::Impl {
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof records, records);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, sets, 0, nullptr);
         if (logging) {
+            // Each shader's program, once, for qilin disasm.
+            for (const auto& [m, copy, pixel] : {std::tuple{&vs, &st->vs.shader, false}, std::tuple{&ps, &st->ps.shader, true}}) {
+                const uint32_t at = pixel ? 0xA4 / 4 : 0xD0 / 4;
+                const char* dir_env = std::getenv("QILIN_DUMP_DIR");
+                char name[64];
+                std::snprintf(name, sizeof name, "/%016llx.%s.bin", static_cast<unsigned long long>(m->key), pixel ? "ps" : "vs");
+                const std::string path = std::string(dir_env && *dir_env ? dir_env : ".") + name;
+                if (!std::ifstream(path)) std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(rt::guest_ptr((*copy)[at + 1])), (*copy)[at]);
+            }
             char line[400];
             std::snprintf(line, sizeof line,
                           "draw %llu: mode %u count %u inst %u%s | targets %zu (%ux%u) depth %s | vs %016llx ps %016llx | dc %08X cull %X blend %08X/%08X mask %08X | vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f\n",
@@ -1521,8 +1558,23 @@ struct Renderer::Impl {
             uint32_t w, h;
             VkImageLayout layout;
             std::string name;
+            uint32_t level = 0;
         };
         std::vector<Item> items;
+        // The textures the frame read (uncompressed ones: a blit can't read BC), each level.
+        std::vector<std::pair<std::vector<uint32_t>, Texture*>> all;
+        for (auto& [key, x] : textures_) all.push_back({key, &x});
+        for (auto& [key, x] : retired[number % kSlots].keyed) all.push_back({key, &x});
+        rt::log("renderer: %zu textures, %zu dropped this frame", textures_.size(), retired[number % kSlots].keyed.size());
+        for (auto& [key, xp] : all) {
+            Texture& x = *xp;
+            if (x.format != VK_FORMAT_R8G8B8A8_UNORM && x.format != VK_FORMAT_R8G8B8A8_SRGB) continue;
+            for (uint32_t l = 0; l < x.levels; ++l) {
+                char name[96];
+                std::snprintf(name, sizeof name, "tex_%08X_%ux%u_l%u", key[0x24 / 4], std::max(key[1] >> l, 1u), std::max(key[2] >> l, 1u), l);
+                items.push_back({x.image, std::max(key[1] >> l, 1u), std::max(key[2] >> l, 1u), VK_IMAGE_LAYOUT_GENERAL, name, l});
+            }
+        }
         for (auto& [key, t] : targets)
             if (t.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
                 char name[96];
@@ -1556,7 +1608,8 @@ struct Renderer::Impl {
             cmd = c;
             layout(tmp, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             VkImageBlit2 region{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
-            region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, it.level, 0, 1};
+            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.srcOffsets[1] = region.dstOffsets[1] = {int32_t(it.w), int32_t(it.h), 1};
             VkBlitImageInfo2 b{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
             b.srcImage = it.image, b.srcImageLayout = it.layout, b.dstImage = tmp, b.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1598,8 +1651,8 @@ struct Renderer::Impl {
         check(vkResetFences(gpu.device, 1, &slot->done), "vkResetFences");
         check(vkResetCommandPool(gpu.device, slot->pool, 0), "vkResetCommandPool");
         check(vkResetDescriptorPool(gpu.device, slot->descriptors, 0), "vkResetDescriptorPool");
-        for (Texture& x : retired[index].textures) destroy(x);
-        retired[index].textures.clear();
+        for (auto& [k, x] : retired[index].keyed) destroy(x);
+        retired[index].keyed.clear();
         for (Block& b : slot->blocks) b.used = 0;
         slot->block = 0;
         uploaded.clear();
@@ -1624,6 +1677,11 @@ struct Renderer::Impl {
         bool tv_new = false, drc_new = false;
         for (const gx2::Command& k : f.commands) {
             const std::string_view name = k.name;
+            if (logging && !name.starts_with("GX2Draw")) {
+                char line[160];
+                std::snprintf(line, sizeof line, "  %s %08X %08X %08X %08X\n", k.name, k.r[0], k.r[1], k.r[2], k.r[3]);
+                draw_log += line;
+            }
             if (name == "GX2ClearColor") {
                 if (k.has(0)) clear_colour(copy_of(k, 0, 0x9C), k.f);
             } else if (name == "GX2ClearBuffersEx") {
@@ -1686,8 +1744,9 @@ struct Renderer::Impl {
             logging = false;
         }
         if (f.number % 300 == 1)
-            rt::log("renderer: frame %llu: %llu draws (%llu not), %zu pipelines, %zu shaders", static_cast<unsigned long long>(f.number),
-                    static_cast<unsigned long long>(draws), static_cast<unsigned long long>(skipped), pipelines.size(), modules.size());
+            rt::log("renderer: frame %llu: %llu draws (%llu not), %zu pipelines, %zu shaders, %zu textures (%llu read so far)",
+                    static_cast<unsigned long long>(f.number), static_cast<unsigned long long>(draws), static_cast<unsigned long long>(skipped),
+                    pipelines.size(), modules.size(), textures_.size(), static_cast<unsigned long long>(texture_loads));
     }
 };
 
@@ -1788,7 +1847,7 @@ Renderer::~Renderer() {
     }
     for (auto& [k, x] : d.textures_) d.destroy(x);
     for (auto& r : d.retired)
-        for (auto& x : r.textures) d.destroy(x);
+        for (auto& [k, x] : r.keyed) d.destroy(x);
     for (auto& [k, v] : d.samplers_) vkDestroySampler(dev, v, nullptr);
     for (auto& [k, p] : d.pipelines) vkDestroyPipeline(dev, p, nullptr);
     for (VkImageView v : {d.dummy_view, d.dummy_depth_view})
