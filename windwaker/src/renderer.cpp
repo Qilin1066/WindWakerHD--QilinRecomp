@@ -832,7 +832,7 @@ struct Renderer::Impl {
         std::array<uint32_t, 32> ps_to{}, vs_to{};
         for (uint32_t i = 0; i < 32; ++i) ps_to[i] = vs_to[i] = 31;
         for (uint32_t i = 0; i < psm.interface.inputs; ++i) {
-            ps_to[psm.interface.semantics[i] & 31] = i;
+            ps_to[psm.interface.semantics[i] & 31u] = i;
         }
         uint32_t spare = psm.interface.inputs;
         std::array<bool, 32> written{};  // the vertex shader's output locations
@@ -845,7 +845,7 @@ struct Renderer::Impl {
             if (!written[loc]) continue;
             bool read = false;
             for (uint32_t i = 0; i < psm.interface.inputs; ++i)
-                if ((psm.interface.semantics[i] & 31) == loc) vs_to[loc] = i, read = true;
+                if ((psm.interface.semantics[i] & 31u) == loc) vs_to[loc] = i, read = true;
             if (!read) {
                 if (spare >= 28) rt::fatal(nullptr, "renderer: a vertex shader with more parameters than the GPU's locations");
                 vs_to[loc] = spare++;
