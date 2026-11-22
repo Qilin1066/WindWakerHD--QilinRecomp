@@ -296,6 +296,14 @@ struct Renderer::Impl {
 
     std::set<std::string> noted;  // things not carried out yet, logged once each
     bool logging = false;         // the dumped frame: each draw described in draw_log
+    std::string dump_wanted;      // dump_next's folder, until the next frame takes it (under options_mutex)
+    std::string dump_dir;         // where the last dump_next went
+    // Where a dump goes: dump_next's folder, or QILIN_DUMP_DIR, or here.
+    std::string dump_folder() const {
+        if (!dump_dir.empty()) return dump_dir;
+        const char* e = std::getenv("QILIN_DUMP_DIR");
+        return e && *e ? e : ".";
+    }
     std::string draw_log;
     uint64_t draws = 0, skipped = 0, texture_loads = 0;
 
@@ -1917,10 +1925,9 @@ struct Renderer::Impl {
             // Each shader's program, once, for qilin disasm.
             for (const auto& [m, copy, pixel] : {std::tuple{&vs, &st->vs.shader, false}, std::tuple{&ps, &st->ps.shader, true}}) {
                 const uint32_t at = pixel ? 0xA4 / 4 : 0xD0 / 4;
-                const char* dir_env = std::getenv("QILIN_DUMP_DIR");
                 char name[64];
                 std::snprintf(name, sizeof name, "/%016llx.%s.bin", static_cast<unsigned long long>(m->key), pixel ? "ps" : "vs");
-                const std::string path = std::string(dir_env && *dir_env ? dir_env : ".") + name;
+                const std::string path = dump_folder() + name;
                 if (!std::ifstream(path)) std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(rt::guest_ptr((*copy)[at + 1])), (*copy)[at]);
             }
             char line[400];
@@ -2029,8 +2036,7 @@ struct Renderer::Impl {
     // PPM files (converted to 8 bits a channel by a blit), for looking at
     // what the renderer made. Waits for the GPU.
     void dump(uint64_t number) {
-        const char* dir_env = std::getenv("QILIN_DUMP_DIR");
-        const std::string dir = dir_env && *dir_env ? dir_env : ".";
+        const std::string dir = dump_folder();
         struct Item {
             VkImage image;
             uint32_t w, h;
@@ -2211,6 +2217,15 @@ struct Renderer::Impl {
             return e && *e ? std::strtoull(e, nullptr, 10) : 0ull;
         }();
         logging = dump_at && f.number == dump_at;
+        {
+            const std::lock_guard g(options_mutex);
+            if (!dump_wanted.empty()) {
+                dump_dir = std::exchange(dump_wanted, {});
+                std::error_code ec;
+                std::filesystem::create_directories(dump_dir, ec);
+                logging = true;
+            }
+        }
         draw_log.clear();
         bool tv_new = false, drc_new = false;
         for (const gx2::Command& k : f.commands) {
@@ -2277,8 +2292,8 @@ struct Renderer::Impl {
         published.draws = draws;
         if (pipelines.size() != saved_pipelines && std::chrono::steady_clock::now() - saved_at > std::chrono::seconds(30)) save_cache();
         if (logging) {
-            const char* dir_env = std::getenv("QILIN_DUMP_DIR");
-            std::ofstream(std::string(dir_env && *dir_env ? dir_env : ".") + "/frame" + std::to_string(f.number) + "_draws.txt") << draw_log;
+            rt::log("renderer: frame %llu saved in %s", static_cast<unsigned long long>(f.number), dump_folder().c_str());
+            std::ofstream(dump_folder() + "/frame" + std::to_string(f.number) + "_draws.txt") << draw_log;
             dump(f.number);
             logging = false;
         }
@@ -2421,6 +2436,11 @@ void Renderer::render(const gx2::Frame& frame) { impl_->render(frame); }
 void Renderer::set_options(const Options& o) {
     const std::lock_guard g(impl_->options_mutex);
     impl_->wanted = o;
+}
+
+void Renderer::dump_next(const std::filesystem::path& folder) {
+    const std::lock_guard g(impl_->options_mutex);
+    impl_->dump_wanted = folder.string();
 }
 
 Renderer::Pictures Renderer::latest() const {

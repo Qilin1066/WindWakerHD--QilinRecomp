@@ -174,6 +174,10 @@ bool Menu::handle(const void* event) {
                 toggle();
                 return true;
             }
+            if (!e.key.repeat && e.key.key == SDLK_F9) {  // the next frame, saved for a bug report (renderer.hpp)
+                dump_requested_ = true;
+                return true;
+            }
             if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame-time readout, kept in the settings
                 s_.performance_overlay = !s_.performance_overlay;
                 if (!save_settings(folder_, s_))
@@ -565,7 +569,7 @@ void Menu::controls_page() {
         note_.clear();
     }
     ImGui::TextDisabled("The face buttons are where they sit on the GamePad (its A is an Xbox pad's B). An input added to one control moves there from another.");
-    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F11 or Alt+Enter: full screen.");
+    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: save the next frame (for bug reports). F11 or Alt+Enter: full screen.");
 }
 
 void Menu::display_page() {

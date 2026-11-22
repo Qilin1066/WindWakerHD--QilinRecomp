@@ -129,9 +129,12 @@ public:
     bool second_window_close_requested();
     void present_second(const Drawn* picture);
     bool mouse_on_second(float& u, float& v) const;
-    // Show the last picture again (for a menu over a paused game). Not
-    // counted in frame_times().
+    // Show the last picture again: between a slow game's pictures, or for a
+    // menu over a paused game. Not a new picture, so not counted in
+    // frame_times() (the next new one counts the time since the last).
     void present_again();
+    // The time until the next new picture isn't a frame time (a pause).
+    void pause_frame_times();
     // The intervals between new pictures presented (present and
     // present_image), over the last 20 s (frame_times.hpp).
     const FrameTimes& frame_times() const;

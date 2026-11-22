@@ -37,6 +37,13 @@ if ($failed) {
     Compress-Archive -Path $failed.FullName -DestinationPath $zip -Force
     Write-Host "The driver refused $($failed.Count / 2) shader pair(s): send $zip too" -ForegroundColor Yellow
 }
+# Frames saved with F9 (each draw, its shaders and pictures): moved here.
+$frames = Join-Path $env:LOCALAPPDATA "qilin\windwakerhd\frames"
+if (Test-Path $frames) {
+    $kept = Join-Path $logs "frames_$stamp"
+    Move-Item $frames $kept -Force
+    Write-Host "Frames saved with F9 are in $kept" -ForegroundColor Yellow
+}
 Write-Host ""
 Write-Host "Done. Logs: $gameLog and $console" -ForegroundColor Green
 explorer $logs

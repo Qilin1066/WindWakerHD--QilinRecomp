@@ -15,6 +15,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "cafe.hpp"
@@ -56,7 +58,8 @@ uint32_t g_swap_interval = 1;
 std::atomic<uint32_t> g_swaps{0}, g_flips{0};
 std::atomic<uint64_t> g_gpu_clock{0};  // sample_gpu_cycle's: the last swap's time, a tick on per sample
 std::atomic<uint64_t> g_last_flip{0}, g_last_vsync{0};
-kernel::Clock::time_point g_next_vsync{};
+kernel::Clock::time_point g_vsync_epoch{};  // refresh 0 (GX2Init); refreshes every 1/60 s from it
+int64_t g_flip_refresh = -1;                // the refresh the last swap was shown at
 
 // ---------------------------------------------------------------- sizes
 
@@ -104,7 +107,7 @@ void GX2Init(rt::Cpu& c) {
     }
     g_main_core = kernel::core_of(kernel::current());
     g_initialised = true;
-    g_next_vsync = kernel::Clock::now();
+    g_vsync_epoch = kernel::Clock::now();
     rt::log("GX2: initialised on core %d (command buffer pool %08X, %u bytes)", g_main_core, g_command_base, g_command_size);
 }
 void GX2Shutdown(rt::Cpu&) {
@@ -113,7 +116,11 @@ void GX2Shutdown(rt::Cpu&) {
 }
 // The commands run as they're given: nothing waits in a queue.
 void GX2Flush(rt::Cpu&) {}
-void GX2DrawDone(rt::Cpu& c) { c.r[3] = 1; }
+void gpu_wait_idle();
+void GX2DrawDone(rt::Cpu& c) {  // the frame handed over is drawn
+    kernel::outside([](void*) { gpu_wait_idle(); }, nullptr);
+    c.r[3] = 1;
+}
 
 // uint32_t GX2TempGetGPUVersion(void): the Wii U's GPU (Latte) is version 2.
 void GX2TempGetGPUVersion(rt::Cpu& c) { c.r[3] = 2; }
@@ -172,32 +179,46 @@ void GX2SetDRCScale(rt::Cpu& c) {
 
 void GX2SetSwapInterval(rt::Cpu& c) { g_swap_interval = std::max<uint32_t>(c.r[3], 1); }
 
-// void GX2WaitForVsync(void): until the display's next refresh, at 60 Hz.
+// The display's refreshes, at 60 Hz from GX2Init: the number of the one
+// at or before `t`, and when refresh `n` happens.
+constexpr auto kRefresh = std::chrono::duration_cast<kernel::Clock::duration>(std::chrono::duration<double>(1.0 / 60.0));
+int64_t refresh_at(kernel::Clock::time_point t) { return (t - g_vsync_epoch) / kRefresh; }
+kernel::Clock::time_point refresh_time(int64_t n) { return g_vsync_epoch + kRefresh * n; }
+
+// void GX2WaitForVsync(void): until the display's next refresh.
 void GX2WaitForVsync(rt::Cpu&) {
-    using namespace std::chrono;
-    constexpr auto kPeriod = duration_cast<kernel::Clock::duration>(duration<double>(1.0 / 60.0));
-    auto now = kernel::Clock::now();
     kernel::Clock::time_point next;
     {
         const std::lock_guard g(g_mutex);
-        if (g_next_vsync <= now) g_next_vsync += kPeriod * ((now - g_next_vsync) / kPeriod + 1);
-        next = g_next_vsync;
+        next = refresh_time(refresh_at(kernel::Clock::now()) + 1);
     }
     kernel::sleep_until(next);
     g_last_vsync = calendar_ticks();
 }
 
 // void GX2SwapScanBuffers(void): the scan buffers go to the screens. Paced
-// to the swap interval (two refreshes for a 30 frames a second game).
+// to the swap interval (two refreshes for a 30 frames a second game) as the
+// console's display does it: shown at the first refresh at least that many
+// after the last swap's, not that many after this one is asked for, which
+// would add up to two refreshes' wait to every frame that ran late (and held
+// a game that takes 50 ms a frame at 80).
 void end_frame();
-void GX2SwapScanBuffers(rt::Cpu& c) {
+void GX2SwapScanBuffers(rt::Cpu&) {
     end_frame();
     {  // the GPU's clock to now (the frame is carried out here), never back
         const uint64_t now = system_ticks();
         uint64_t was = g_gpu_clock.load();
         while (was < now && !g_gpu_clock.compare_exchange_weak(was, now)) {}
     }
-    for (uint32_t k = 0; k < g_swap_interval; ++k) GX2WaitForVsync(c);
+    kernel::Clock::time_point shown;
+    {
+        const std::lock_guard g(g_mutex);
+        const int64_t now = refresh_at(kernel::Clock::now());
+        g_flip_refresh = g_flip_refresh < 0 ? now + 1 : std::max(now + 1, g_flip_refresh + int64_t{g_swap_interval});
+        shown = refresh_time(g_flip_refresh);
+    }
+    kernel::sleep_until(shown);
+    g_last_vsync = calendar_ticks();
     ++g_swaps;
     ++g_flips;
     g_last_flip = calendar_ticks();
@@ -726,6 +747,59 @@ void carry_out(const std::vector<Command>& commands) {
 
 // The frame's end: carried out, shown, counted, reported once a second, and cleared.
 void (*g_renderer)(const gx2::Frame&) = nullptr;
+// The renderer's thread: the console's GPU, a frame behind the program at
+// most. The program hands a frame over at its swap and goes on with the
+// next while this one is drawn (as the console's CPU does), waiting only if
+// the frame before is still being drawn, or at GX2DrawDone.
+struct GpuThread {
+    std::mutex m;
+    std::condition_variable cv;
+    std::optional<gx2::Frame> next;  // handed over, not started
+    bool busy = false;               // a frame being drawn
+    void run() {
+        for (;;) {
+            gx2::Frame f;
+            {
+                std::unique_lock l(m);
+                cv.wait(l, [&] { return next.has_value(); });
+                f = std::move(*next);
+                next.reset();
+                busy = true;
+            }
+            g_renderer(f);
+            {
+                const std::lock_guard l(m);
+                busy = false;
+            }
+            cv.notify_all();
+        }
+    }
+    void wait_idle() {
+        std::unique_lock l(m);
+        cv.wait(l, [&] { return !busy && !next; });
+    }
+    void hand_over(gx2::Frame&& f) {
+        {
+            std::unique_lock l(m);
+            cv.wait(l, [&] { return !busy && !next; });
+            next = std::move(f);
+        }
+        cv.notify_all();
+    }
+};
+GpuThread& gpu_thread() {
+    static GpuThread* t = [] {
+        auto* p = new GpuThread;  // never freed: the program's end stops it
+        std::thread([p] { p->run(); }).detach();
+        return p;
+    }();
+    return *t;
+}
+
+void gpu_wait_idle() {
+    if (g_renderer) gpu_thread().wait_idle();
+}
+
 void end_frame() {
     if (g_renderer) {
         gx2::Frame f;
@@ -736,8 +810,8 @@ void end_frame() {
             if (const auto d = tv_dims(g_tv.mode)) f.tv_width = d->w, f.tv_height = d->h;
             f.tv_enabled = g_tv.enabled, f.drc_enabled = g_drc.enabled;
         }
-        // The console's GPU works beside the CPU: the core is free meanwhile.
-        kernel::outside([](void* p) { g_renderer(*static_cast<const gx2::Frame*>(p)); }, &f);
+        // The core is free while the frame before is finished.
+        kernel::outside([](void* p) { gpu_thread().hand_over(std::move(*static_cast<gx2::Frame*>(p))); }, &f);
     } else {
         uint32_t tv, drc;
         uint64_t frame;
