@@ -342,7 +342,8 @@ struct Renderer::Impl {
         b.size = bytes;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bci.size = bytes;
-        bci.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bci.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         check(vkCreateBuffer(gpu.device, &bci, nullptr, &b.buffer), "vkCreateBuffer");
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
@@ -444,12 +445,14 @@ struct Renderer::Impl {
                 s.width, s.height, s.format, s.levels, layers);
         return targets.emplace(key, t).first->second;
     }
-    VkImageView view(Target& t, uint32_t level, uint32_t levels, uint32_t layer, uint32_t layers, VkImageAspectFlags aspect) {
-        const auto key = std::tuple{level, levels, layer, layers, uint32_t(aspect)};
+    // A view of a target: 2D to render to, a 2D array to sample (the shaders' type).
+    VkImageView view(Target& t, uint32_t level, uint32_t levels, uint32_t layer, uint32_t layers, VkImageAspectFlags aspect,
+                     bool array = false) {
+        const auto key = std::tuple{level, levels, layer, layers, uint32_t(aspect) | (array ? 0x100u : 0u)};
         if (auto it = t.views.find(key); it != t.views.end()) return it->second;
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = t.image;
-        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.viewType = array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
         vci.format = t.format.vk;
         vci.subresourceRange = {aspect, level, levels, layer, layers};
         VkImageView v;
@@ -507,8 +510,18 @@ struct Renderer::Impl {
         const Surface src = surface_of(&k.data[k.structs[0]]), dst = surface_of(&k.data[k.structs[1]]);
         Target* a = find(src);
         Target* b = find(dst);
+        // Into a texture's surface (the game keeps a copy of what it drew): the
+        // surface becomes one of the renderer's images, which the texture then
+        // reads, as it reads a render target.
+        if (a && !b && (dst.dim == 1 || dst.dim == 5)) {
+            const bool depth = a->aspect != VK_IMAGE_ASPECT_COLOR_BIT;
+            if (texture::format_of(dst.format) || depth) {
+                b = &target(dst, depth);
+                a = find(src);  // target() may have moved nothing, but look again to be sure
+            }
+        }
         if (!a || !b) {
-            note("GX2CopySurface to or from a surface that isn't a colour or depth buffer: not carried out yet");
+            note("GX2CopySurface from a surface that isn't a colour or depth buffer, or into a cube or volume: not carried out yet");
             return;
         }
         const uint32_t sm = k.r[1], ss = k.r[2], dm = k.r[4], ds = k.r[5];
@@ -937,7 +950,7 @@ struct Renderer::Impl {
 
     // The stage's record (shader_abi.hpp): constants, uniform blocks, flags,
     // and a vertex shader's attributes.
-    VkDeviceAddress record(Stage& sg, bool pixel) {
+    VkDeviceAddress record(Stage& sg, bool pixel, uint32_t cubes) {
         if (sg.consts_frame != frame || sg.consts_dirty) {
             const Upload u = upload(sizeof sg.consts);
             std::memcpy(u.p, sg.consts.data(), sizeof sg.consts);
@@ -955,6 +968,7 @@ struct Renderer::Impl {
         auto* w = reinterpret_cast<uint32_t*>(u.p);
         std::memset(w, 0, 4 * n);
         w[abi::kConstFile] = uint32_t(sg.consts_at), w[abi::kConstFile + 1] = uint32_t(sg.consts_at >> 32);
+        w[abi::kCubes] = cubes;
         for (uint32_t b = 0; b < 16; ++b) {
             const auto [address, size] = sg.blocks[b];
             const VkDeviceAddress at = address && size ? guest_words(address, size) : zeros;
@@ -1111,7 +1125,7 @@ struct Renderer::Impl {
         s.depth = std::max<uint32_t>(t[0x0C / 4], 1), s.levels = std::clamp<uint32_t>(t[0x10 / 4], 1, 14), s.format = t[0x14 / 4];
         s.image = t[0x24 / 4], s.mipmaps = t[0x2C / 4], s.tile = t[0x30 / 4], s.swizzle = t[0x34 / 4], s.pitch = t[0x3C / 4];
         for (uint32_t i = 0; i < 13; ++i) s.mip_offsets[i] = t[0x40 / 4 + i];
-        if (s.dim != 1) note("cube, array and volume textures: seen as 2D, their first slice");
+        if (s.dim == 2) note("volume textures: sampled as arrays of their slices");
         const std::vector<uint32_t> key(t.begin(), t.begin() + 0x74 / 4);  // the surface as described
         auto it = textures_.find(key);
         if (it != textures_.end() && it->second.stale) {
@@ -1175,7 +1189,8 @@ struct Renderer::Impl {
         const uint32_t first = std::min(t[0x74 / 4], x.levels - 1);
         const uint32_t mips = std::clamp<uint32_t>(t[0x78 / 4], 1, x.levels - first);
         const uint32_t slice = std::min(t[0x7C / 4], x.layers - 1), select = t[0x84 / 4];
-        const auto vk = std::tuple{first, mips, slice, select};
+        const uint32_t slices = std::clamp<uint32_t>(t[0x80 / 4], 1, x.layers - slice);
+        const auto vk = std::tuple{first, mips, slice | slices << 16, select};
         if (auto v = x.views.find(vk); v != x.views.end()) return v->second;
         auto swz = [](uint32_t c) {
             switch (c & 7) {
@@ -1189,10 +1204,10 @@ struct Renderer::Impl {
         };
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = x.image;
-        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         vci.format = x.format;
         vci.components = {swz(select >> 24), swz(select >> 16), swz(select >> 8), swz(select)};
-        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, mips, slice, 1};
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, mips, slice, slices};
         VkImageView v;
         check(vkCreateImageView(gpu.device, &vci, nullptr, &v), "vkCreateImageView");
         return x.views[vk] = v;
@@ -1256,7 +1271,8 @@ struct Renderer::Impl {
     }
 
     // One stage's textures and samplers, written to a new descriptor set.
-    VkDescriptorSet textures(Stage& sg) {
+    VkDescriptorSet textures(Stage& sg, uint32_t& cubes) {
+        cubes = 0;
         VkDescriptorSet set;
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = slot->descriptors;
@@ -1272,13 +1288,14 @@ struct Renderer::Impl {
                 // A texture over one of the game's colour or depth buffers is that image.
                 const Surface s = surface_of(t.data());
                 const uint32_t first = t[0x74 / 4], mips = std::max<uint32_t>(t[0x78 / 4], 1);
-                const uint32_t slice = t[0x7C / 4];
+                const uint32_t slice = t[0x7C / 4], slices = std::max<uint32_t>(t[0x80 / 4], 1);
+                if (s.dim == 3) cubes |= 1u << i;
                 bool found = false;
                 for (auto& [key, target] : targets) {
                     if (target.address != s.image || target.width != s.width || target.height != s.height) continue;
                     if (first + mips > target.levels || slice >= target.layers) continue;
                     const VkImageAspectFlags aspect = target.aspect & ~VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT);
-                    const VkImageView v = view(target, first, mips, slice, 1, aspect);
+                    const VkImageView v = view(target, first, mips, slice, std::min(slices, target.layers - slice), aspect, true);
                     if (target.aspect == VK_IMAGE_ASPECT_COLOR_BIT) colour = v;
                     else colour = depth = v;
                     found = true;
@@ -1375,8 +1392,9 @@ struct Renderer::Impl {
             return;  // nothing it could change
         }
         // Records, textures (before rendering begins: they can make images).
-        const VkDeviceAddress records[2] = {record(st->vs, false), record(st->ps, true)};
-        const VkDescriptorSet sets[2] = {textures(st->vs), textures(st->ps)};
+        uint32_t vs_cubes = 0, ps_cubes = 0;
+        const VkDescriptorSet sets[2] = {textures(st->vs, vs_cubes), textures(st->ps, ps_cubes)};
+        const VkDeviceAddress records[2] = {record(st->vs, false, vs_cubes), record(st->ps, true, ps_cubes)};
         // Begin rendering, unless what's under way has these attachments.
         if (!pass.active || pass.colour != views || pass.depth != depth_view || pass.width != width || pass.height != height) {
             end_pass();
@@ -1529,7 +1547,7 @@ struct Renderer::Impl {
             memory = bind_memory(image);
             VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             vci.image = image;
-            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
             vci.format = f;
             vci.subresourceRange = {aspect, 0, 1, 0, 1};
             check(vkCreateImageView(gpu.device, &vci, nullptr, &v), "vkCreateImageView");

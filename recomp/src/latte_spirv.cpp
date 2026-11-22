@@ -173,7 +173,7 @@ private:
     Id texture(uint32_t resource, bool depth) {
         const auto key = std::pair{resource, depth};
         if (auto it = textures_.find(key); it != textures_.end()) return it->second;
-        const Id img = m_.t_image(f_, Dim2D, depth, false);
+        const Id img = m_.t_image(f_, Dim2D, depth, true);
         const Id var = m_.global(m_.t_ptr(UniformConstant, m_.t_sampled_image(img)), UniformConstant);
         m_.decorate(var, DescriptorSet, {info_.stage == Stage::Pixel ? 1u : 0u});
         m_.decorate(var, Binding, {(depth ? abi::kBindingDepthTexture : abi::kBindingTexture) + resource});
@@ -541,16 +541,25 @@ void Translator::tex_clause(const Clause& c) {
         } else if (name == "SET_CUBEMAP_INDEX") {
             continue;  // the array slice of a cube array: not with 2D textures yet
         } else if (name == "GET_TEXTURE_RESINFO") {
-            const Id img = m_.op(OpImage, m_.t_image(f_, Dim2D, false, false), {load(m_.t_sampled_image(m_.t_image(f_, Dim2D, false, false)), texture(t.resource, false))});
-            const Id size = m_.op(OpImageQuerySizeLod, iv2_, {img, m_.c_int(0)});
+            const Id type = m_.t_image(f_, Dim2D, false, true);
+            const Id img = m_.op(OpImage, type, {load(m_.t_sampled_image(type), texture(t.resource, false))});
+            const Id size = m_.op(OpImageQuerySizeLod, iv3_, {img, m_.c_int(0)});
             const Id w = m_.op(OpCompositeExtract, i_, {size, 0}), h = m_.op(OpCompositeExtract, i_, {size, 1});
-            result = m_.op(OpCompositeConstruct, uv4_, {as_u(w), as_u(h), cu(1), cu(1)});
+            const Id layers = m_.op(OpCompositeExtract, i_, {size, 2}), levels = m_.op(OpImageQueryLevels, i_, {img});
+            result = m_.op(OpCompositeConstruct, uv4_, {as_u(w), as_u(h), as_u(layers), as_u(levels)});
             bits = true;
         } else {
             const bool depth = name.starts_with("SAMPLE_C");
-            const Id sampled_type = m_.t_sampled_image(m_.t_image(f_, Dim2D, depth, false));
+            const Id sampled_type = m_.t_sampled_image(m_.t_image(f_, Dim2D, depth, true));
             const Id tex = load(sampled_type, texture(t.resource, depth));
-            const Id uv = m_.op(OpCompositeConstruct, fv2_, {coord(0), coord(1)});
+            // (s, t, slice): a cube's s and t from Latte's [1, 2] to [0, 1] (the record says which units hold cubes).
+            Id s0 = coord(0), t0 = coord(1);
+            if (t.resource < 32) {
+                const Id cube = m_.op(OpINotEqual, b_, {m_.op(OpBitwiseAnd, u_, {rec_word(rec_, abi::kCubes), cu(1u << t.resource)}), cu(0)});
+                s0 = m_.op(OpSelect, f_, {cube, m_.op(OpFSub, f_, {s0, cf(1.0f)}), s0});
+                t0 = m_.op(OpSelect, f_, {cube, m_.op(OpFSub, f_, {t0, cf(1.0f)}), t0});
+            }
+            const Id uv = m_.op(OpCompositeConstruct, fv3_, {s0, t0, coord(2)});
             if (name == "SAMPLE" && info_.stage == Stage::Pixel) {
                 result = m_.op(OpImageSampleImplicitLod, fv4_, {tex, uv});
             } else if (name == "SAMPLE" || name == "SAMPLE_LZ") {
@@ -568,9 +577,10 @@ void Translator::tex_clause(const Clause& c) {
             } else if (name == "FETCH4") {
                 result = m_.op(OpImageGather, fv4_, {tex, uv, cu(0)});
             } else if (name == "LD") {
-                const Id img = m_.op(OpImage, m_.t_image(f_, Dim2D, false, false), {tex});
-                const Id xy = m_.op(OpCompositeConstruct, iv2_,
-                                    {as_i(read_reg(t.src_gpr, t.src_sel[0] & 3, t.src_rel)), as_i(read_reg(t.src_gpr, t.src_sel[1] & 3, t.src_rel))});
+                const Id img = m_.op(OpImage, m_.t_image(f_, Dim2D, false, true), {tex});
+                const Id xy = m_.op(OpCompositeConstruct, iv3_,
+                                    {as_i(read_reg(t.src_gpr, t.src_sel[0] & 3, t.src_rel)), as_i(read_reg(t.src_gpr, t.src_sel[1] & 3, t.src_rel)),
+                                     as_i(read_reg(t.src_gpr, t.src_sel[2] & 3, t.src_rel))});
                 result = m_.op(OpImageFetch, fv4_, {img, xy, 2, as_i(read_reg(t.src_gpr, t.src_sel[3] & 3, t.src_rel))});
             } else {
                 throw fail(std::format("TEX {}", name));
