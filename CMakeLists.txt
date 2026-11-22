@@ -352,6 +352,8 @@ function(qilin_add_program target game files)
         # otherwise: /MP compiles the lifted files side by side, as many at
         # once as QILIN_MSVC_JOBS (the build script sets it from the cores and
         # the memory: each file takes a gigabyte or more), else every core.
+        # The build script leaves this 0 and gives MSBuild the count
+        # (/p:CL_MPCount), which doesn't change the compiler's options.
         if(QILIN_MSVC_JOBS GREATER 0)
             target_compile_options(${target} PRIVATE /MP${QILIN_MSVC_JOBS})
         else()

@@ -107,14 +107,16 @@ if ($onWindows) {
     $byMemory = [int][math]::Floor(($freeGB - 2) / 3)
     $jobs = [int][math]::Max(1, [math]::Min([int]$cores, $byMemory))
     Write-Host "Compiling $jobs files at once ($cores cores; $freeGB of $memoryGB GB of memory free)"
-    $configure += "-DQILIN_MSVC_JOBS=$jobs"
+    # Given to MSBuild at build time (CL_MPCount), not to CMake: a count in
+    # the compiler's options would rebuild the whole game whenever it changed.
+    $configure += "-DQILIN_MSVC_JOBS=0"
 }
 $started = Get-Date
 if ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 Invoke-Step "Configuring" "cmake" $configure
 Set-Content -Path $gameFile -Value $Game -Encoding UTF8
-Invoke-Step "Building The Wind Waker HD (the first time lifts and compiles the whole game: a long while)" "cmake" @("--build", $build, "--config", "Release", "--target", "windwakerhd", "--parallel")
+Invoke-Step "Building The Wind Waker HD (the first time lifts and compiles the whole game: a long while)" "cmake" $(@("--build", $build, "--config", "Release", "--target", "windwakerhd", "--parallel") + $(if ($onWindows) { @("--", "/p:CL_MPCount=$jobs") } else { @() }))
 $exe = if ($onWindows) { ".exe" } else { "" }
 $built = @((Join-Path $build "Release/windwakerhd$exe"), (Join-Path $build "windwakerhd$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $built) { throw "built, but windwakerhd$exe isn't where it should be" }
