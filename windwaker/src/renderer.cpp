@@ -88,6 +88,7 @@ struct Registers {
     std::array<float, 6> viewport{0, 0, 1, 1, 0, 1};
     std::array<uint32_t, 4> scissor{0, 0, 8192, 8192};
     bool rasteriser = true;
+    bool z_clip = true;  // off: depth clamped instead of clipped (GX2SetRasterizerClipControl)
 };
 
 struct Stage {
@@ -783,7 +784,8 @@ struct Renderer::Impl {
             for (int i = 0; i < 4; ++i) r.scissor[size_t(i)] = k.r[i];
         } else if (name == "GX2SetRasterizerClipControl") {
             r.rasteriser = k.r[0] != 0;
-            if (!k.r[1]) note("GX2SetRasterizerClipControl without z clipping: clipped as usual");
+            r.z_clip = k.r[1] != 0;
+            if (!r.z_clip && !gpu.depth_clamp) note("GX2SetRasterizerClipControl without z clipping, which the GPU can't (depthClamp): clipped as usual");
         } else if (name == "GX2SetAlphaToMask") {
             if (k.r[0]) note("alpha to coverage: not carried out (one sample)");
         } else if (name == "GX2Invalidate") {
@@ -854,6 +856,29 @@ struct Renderer::Impl {
 
     // ------------------------------------------------------------ pipelines
 
+    // A ROP3 code as a Vulkan logic operation: the codes made of the source
+    // (0xCC) and the destination (0xAA) alone. Nothing for one with the pattern.
+    static std::optional<VkLogicOp> logic_op(uint32_t rop3) {
+        switch (rop3) {
+        case 0x00: return VK_LOGIC_OP_CLEAR;
+        case 0x88: return VK_LOGIC_OP_AND;
+        case 0x44: return VK_LOGIC_OP_AND_REVERSE;
+        case 0xCC: return VK_LOGIC_OP_COPY;
+        case 0x22: return VK_LOGIC_OP_AND_INVERTED;
+        case 0xAA: return VK_LOGIC_OP_NO_OP;
+        case 0x66: return VK_LOGIC_OP_XOR;
+        case 0xEE: return VK_LOGIC_OP_OR;
+        case 0x11: return VK_LOGIC_OP_NOR;
+        case 0x99: return VK_LOGIC_OP_EQUIVALENT;
+        case 0x55: return VK_LOGIC_OP_INVERT;
+        case 0xDD: return VK_LOGIC_OP_OR_REVERSE;
+        case 0x33: return VK_LOGIC_OP_COPY_INVERTED;
+        case 0xBB: return VK_LOGIC_OP_OR_INVERTED;
+        case 0x77: return VK_LOGIC_OP_NAND;
+        case 0xFF: return VK_LOGIC_OP_SET;
+        default: return std::nullopt;
+        }
+    }
     // Latte's blend factors (BLEND_*) and functions (COMB_*) as Vulkan's.
     static VkBlendFactor factor(uint32_t f) {
         static constexpr VkBlendFactor t[] = {
@@ -886,6 +911,8 @@ struct Renderer::Impl {
         auto put64 = [&](uint64_t v) { key.push_back(uint32_t(v)), key.push_back(uint32_t(v >> 32)); };
         put64(vsm.key), put64(psm.key);
         key.push_back(topology_class), key.push_back(uint32_t(depth)), key.push_back(stencil);
+        key.push_back((r.cb_color_control >> 16) & 0xFF);  // the logic operation
+        key.push_back(!r.z_clip && gpu.depth_clamp);
         for (size_t i = 0; i < colour.size(); ++i) {
             const uint32_t t = targets_used[i];
             const bool blend = (r.cb_color_control >> (8 + t)) & 1;
@@ -932,6 +959,7 @@ struct Renderer::Impl {
         VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         rs.polygonMode = VK_POLYGON_MODE_FILL;
         rs.lineWidth = 1.0f;
+        rs.depthClampEnable = !r.z_clip && gpu.depth_clamp;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -952,7 +980,13 @@ struct Renderer::Impl {
             }
             a.colorWriteMask = writes_off ? 0 : (r.cb_target_mask >> (4 * t)) & 15;
         }
-        if (((r.cb_color_control >> 16) & 0xFF) != 0xCC) note("a logic operation other than copy: drawn as copy");
+        // The logic operation: CB_COLOR_CONTROL's ROP3 code (source 0xCC,
+        // destination 0xAA), which Vulkan has for every code without the pattern.
+        const uint32_t rop3 = (r.cb_color_control >> 16) & 0xFF;
+        const std::optional<VkLogicOp> logic = logic_op(rop3);
+        if (!logic) rt::fatal(nullptr, "renderer: the logic operation %02X (ROP3 with a pattern), which Vulkan hasn't", rop3);
+        const bool use_logic = *logic != VK_LOGIC_OP_COPY;
+        if (use_logic && !gpu.logic_op) note("a logic operation other than copy, which the GPU hasn't: drawn as copy");
         if (!gpu.independent_blend)
             for (size_t i = 1; i < att.size(); ++i)
                 if (std::memcmp(&att[i], &att[0], sizeof att[0]) != 0) {
@@ -960,6 +994,7 @@ struct Renderer::Impl {
                     att[i] = att[0];
                 }
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        if (use_logic && gpu.logic_op) cb.logicOpEnable = VK_TRUE, cb.logicOp = *logic;  // blending is off where it applies
         cb.attachmentCount = static_cast<uint32_t>(att.size());
         cb.pAttachments = att.data();
         static constexpr VkDynamicState dyn[] = {

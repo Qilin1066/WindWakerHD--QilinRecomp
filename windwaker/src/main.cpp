@@ -136,8 +136,9 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             audio.push(lr, frames, rate);
         }
     });
-    // The two pictures: the television's, and the GamePad's in a corner, or
-    // swapped in by Tab, or hidden (the settings' "The GamePad's screen").
+    // The two pictures: the television's, and the GamePad's in a corner, in
+    // a window of its own, swapped in by Tab, or hidden (the settings' "The
+    // GamePad's screen").
     // What the game's swaps show (for now, the colours its pictures were
     // cleared to: gx2.cpp); until its first swap, black, and the GamePad's
     // dark grey so its place shows.
@@ -167,6 +168,12 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     while (!running.done && display.poll()) {
         menu.tick();
         if (menu.quit_requested()) break;
+        // The GamePad's own window, open while it's chosen; closing it by hand
+        // puts the GamePad's picture back in the corner.
+        if (display.second_window_close_requested() && settings.gamepad_screen == GamePadScreen::window)
+            settings.gamepad_screen = GamePadScreen::inset;
+        if (settings.gamepad_screen == GamePadScreen::window) display.open_second_window("The Wind Waker HD: the GamePad", 854, 480);
+        else if (display.second_window_open()) display.close_second_window();
         const GamePadScreen screen = settings.gamepad_screen;
         const bool tab_down = display.key_down(tab);
         if (screen == GamePadScreen::swap && tab_down && !tab_was_down && !menu.is_open()) pad_in_front = !pad_in_front;
@@ -175,9 +182,10 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         // The touch screen: the mouse on the GamePad's picture, pressed. A
         // click there is a touch, not also the button bound to the mouse.
         float u = 0, v = 0;
-        const bool on_pad = screen == GamePadScreen::inset ? display.mouse_on_inset(u, v)
-                            : pad_in_front                 ? display.mouse_on_picture(u, v)
-                                                           : false;
+        const bool on_pad = screen == GamePadScreen::inset    ? display.mouse_on_inset(u, v)
+                            : screen == GamePadScreen::window ? display.mouse_on_second(u, v)
+                            : pad_in_front                    ? display.mouse_on_picture(u, v)
+                                                              : false;
         // Its motion: a controller's gyroscope, or the mouse moved with its
         // right button held (0.1 degrees a pixel at 100%; right turns it
         // right, up tilts it up). Still while the menu is open.
@@ -233,6 +241,7 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             if (pad_in_front && pics.drc.image) display.present_image(pics.drc.image, pics.drc.view, pics.drc.width, pics.drc.height, pics.drc.aspect, pics.drc.lines);
             else if (screen == GamePadScreen::inset && pics.drc.image) display.present_images(pics.tv, pics.drc);
             else display.present_image(pics.tv.image, pics.tv.view, pics.tv.width, pics.tv.height, pics.tv.aspect, pics.tv.lines);
+            if (screen == GamePadScreen::window) display.present_second(&pics.drc);
             shown = now;
         } else if (!pics.tv.image && (now != shown || swaps != shown_swap)) {
             shown_swap = swaps;
