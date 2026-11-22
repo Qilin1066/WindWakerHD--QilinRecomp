@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -175,6 +178,7 @@ struct Renderer::Impl {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipelineCache cache = VK_NULL_HANDLE;
+    std::string cache_file;
     std::map<uint64_t, std::vector<uint32_t>> modules;  // SPIR-V by shader_abi::key
     struct Module {
         uint64_t key;
@@ -251,6 +255,29 @@ struct Renderer::Impl {
     uint64_t draws = 0, skipped = 0, texture_loads = 0;
 
     explicit Impl(host::Gpu& g) : gpu(g) {}
+
+    // The pipelines made, for the next run (written whole, then moved into
+    // place). At most every 30 seconds while new ones are being made, as the
+    // game ends with exit() and nothing after it runs.
+    size_t saved_pipelines = 0;
+    std::chrono::steady_clock::time_point saved_at = std::chrono::steady_clock::now();
+    void save_cache() {
+        saved_pipelines = pipelines.size();
+        saved_at = std::chrono::steady_clock::now();
+        size_t size = 0;
+        if (vkGetPipelineCacheData(gpu.device, cache, &size, nullptr) != VK_SUCCESS || !size) return;
+        std::vector<char> data(size);
+        if (vkGetPipelineCacheData(gpu.device, cache, &size, data.data()) != VK_SUCCESS) return;
+        const std::string part = cache_file + ".part";
+        bool ok = false;
+        {
+            std::ofstream out(part, std::ios::binary);
+            out.write(data.data(), static_cast<std::streamsize>(size));
+            ok = static_cast<bool>(out);
+        }
+        std::error_code e;
+        if (ok) std::filesystem::rename(part, cache_file, e);  // replaces the old one, Windows too
+    }
 
     void note(const std::string& what) {
         if (noted.insert(what).second) rt::log("renderer: %s", what.c_str());
@@ -1139,10 +1166,14 @@ struct Renderer::Impl {
             }
         }
         if (it == textures_.end()) {
-            const auto f = texture::format_of(s.format);
+            // QILIN_DECODE_BC=1: decode BC textures on the CPU even where the GPU has them (for testing that path).
+            static const bool force_decode = [] {
+                const char* e = std::getenv("QILIN_DECODE_BC");
+                return e && *e == '1';
+            }();
+            const auto f = texture::format_of(s.format, gpu.bc_textures && !force_decode);
             if (!f) rt::fatal(nullptr, "renderer: a texture of GX2 format %03X, which isn't handled yet", s.format);
-            if (f->compressed && !gpu.bc_textures)
-                rt::fatal(nullptr, "renderer: the game's BC-compressed textures need a GPU with textureCompressionBC (decoding them on the CPU is still to come)");
+            if (f->decode) note("BC textures decoded on the CPU (the GPU has no textureCompressionBC)");
             Texture x;
             x.format = f->vk;
             x.levels = s.levels;
@@ -1755,6 +1786,7 @@ struct Renderer::Impl {
         }
         published.frame = f.number;
         published.draws = draws;
+        if (pipelines.size() != saved_pipelines && std::chrono::steady_clock::now() - saved_at > std::chrono::seconds(30)) save_cache();
         if (logging) {
             const char* dir_env = std::getenv("QILIN_DUMP_DIR");
             std::ofstream(std::string(dir_env && *dir_env ? dir_env : ".") + "/frame" + std::to_string(f.number) + "_draws.txt") << draw_log;
@@ -1768,8 +1800,9 @@ struct Renderer::Impl {
     }
 };
 
-Renderer::Renderer(host::Gpu& gpu, const std::string& shader_file) : impl_(std::make_unique<Impl>(gpu)) {
+Renderer::Renderer(host::Gpu& gpu, const std::string& shader_file, const std::string& cache_file) : impl_(std::make_unique<Impl>(gpu)) {
     Impl& d = *impl_;
+    d.cache_file = cache_file;
     std::string error;
     d.shaders = shader_blob::Reader::open(shader_file, error);
     if (!d.shaders) die("the game's shaders: %s (the build makes this file beside the executable)", error.c_str());
@@ -1801,7 +1834,16 @@ Renderer::Renderer(host::Gpu& gpu, const std::string& shader_file) : impl_(std::
     pl.pPushConstantRanges = &pc;
     check(vkCreatePipelineLayout(gpu.device, &pl, nullptr, &d.layout_), "vkCreatePipelineLayout");
     VkPipelineCacheCreateInfo pcc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    check(vkCreatePipelineCache(gpu.device, &pcc, nullptr, &d.cache), "vkCreatePipelineCache");
+    std::vector<char> cached;
+    if (std::ifstream in{cache_file, std::ios::binary}) cached.assign(std::istreambuf_iterator<char>(in), {});
+    pcc.initialDataSize = cached.size();
+    pcc.pInitialData = cached.empty() ? nullptr : cached.data();
+    if (vkCreatePipelineCache(gpu.device, &pcc, nullptr, &d.cache) != VK_SUCCESS) {
+        pcc.initialDataSize = 0, pcc.pInitialData = nullptr;  // unreadable: start afresh
+        check(vkCreatePipelineCache(gpu.device, &pcc, nullptr, &d.cache), "vkCreatePipelineCache");
+    } else if (!cached.empty()) {
+        rt::log("renderer: %zu KB of pipelines from earlier runs", cached.size() / 1024);
+    }
     // Samplers: linear and wrapping until the game's (GX2Sampler) are read; and one comparing depth.
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
@@ -1876,6 +1918,7 @@ Renderer::~Renderer() {
         if (m) vkFreeMemory(dev, m, nullptr);
     vkDestroySampler(dev, d.sampler, nullptr);
     vkDestroySampler(dev, d.compare_sampler, nullptr);
+    d.save_cache();
     vkDestroyPipelineCache(dev, d.cache, nullptr);
     vkDestroyPipelineLayout(dev, d.layout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, d.set_layout, nullptr);

@@ -459,6 +459,12 @@ add_executable(windwaker_format_test windwaker/tests/format_test.cpp windwaker/s
 target_include_directories(windwaker_format_test PRIVATE windwaker/src)
 target_link_libraries(windwaker_format_test PRIVATE qilin_rt qilin_warnings)
 add_test(NAME windwaker_format_test COMMAND windwaker_format_test)
+if(TARGET qilin_volk)
+    add_executable(windwaker_texture_test windwaker/tests/texture_test.cpp windwaker/src/texture.cpp)
+    target_include_directories(windwaker_texture_test PRIVATE windwaker/src)
+    target_link_libraries(windwaker_texture_test PRIVATE qilin_volk qilin_warnings)
+    add_test(NAME windwaker_texture_test COMMAND windwaker_texture_test)
+endif()
 
 # The game: built only from the player's own copy.
 # cmake -DQILIN_GAME=<the .wua or a dump's folder> (an .rpx alone lifts, but the

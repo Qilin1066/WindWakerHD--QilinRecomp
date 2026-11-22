@@ -33,9 +33,16 @@ struct Format {
     uint32_t block = 1;      // 1, or 4 for the compressed formats
     bool convert = false;    // 16-bit packed colour: made RGBA8 on the CPU
     bool compressed = false; // BC1-5: Vulkan needs textureCompressionBC
+    bool decode = false;     // BC1-5 decoded on the CPU (a GPU without BC): `vk` is the decoded format
 };
 // The format for a GX2SurfaceFormat; nothing if it isn't handled yet.
-std::optional<Format> format_of(uint32_t gx2_format);
+// Without `bc` (the GPU's textureCompressionBC), BC1-3 become RGBA8, BC4 R8
+// and BC5 RG8, decoded on the CPU.
+std::optional<Format> format_of(uint32_t gx2_format, bool bc = true);
+
+// The BC1-5 decoders (one 4x4 block to texels), for the tests too.
+void decode_bc1(const uint8_t* block, uint8_t out[16][4], bool four_colour = false);
+void decode_bc4(const uint8_t* block, uint8_t out[16], bool is_signed);
 
 // One level (all its slices) made linear, tightly packed, as Vulkan's copy
 // from a buffer takes it (converted where the format says so). `memory`

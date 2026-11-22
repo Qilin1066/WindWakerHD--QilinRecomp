@@ -106,7 +106,7 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     const char* shader_env = std::getenv("QILIN_SHADERS");
     const std::string shader_file =
         shader_env && *shader_env ? std::string(shader_env) : (host::program_folder() / "windwakerhd.shaders").string();
-    windwaker::Renderer renderer(display.gpu(), shader_file);
+    windwaker::Renderer renderer(display.gpu(), shader_file, (folder / "pipelines.bin").string());
     {
         const std::lock_guard g(renderer_mutex);
         renderer_now = &renderer;
