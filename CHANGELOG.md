@@ -8,6 +8,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - `QILIN_INPUT_LOG=1` logs each change in the GamePad buttons the game reads.
 - The renderer reuses a frame's descriptor sets that have the same contents, and its once-every-300-frames line counts the sets made and the bytes uploaded.
 
+### Fixed
+- The GamePad's touch samples say neither coordinate is valid when the screen isn't touched, as the console's do. The game goes by that, not by the touched flag: it had seen a finger held at the screen's corner, and its menus took no buttons, so the Controller Selection screen could not be left. The game now reaches File Selection.
+
 ### Changed
 - The game's thread gives its core up while the renderer carries out a frame (`kernel::outside`), as the console's GPU works beside its CPU: on a slow GPU, the threads that share the core had waited for it for the whole frame.
 - `GX2CopySurface`'s note for copies not yet carried out names the surfaces' dimensions, formats, sizes and tiling.
