@@ -23,7 +23,10 @@
 //          [0, 1]; every texture is a 2D array (the slice, or the cube's
 //          face, from the coordinate's z), so 2D, array, cube and shadow
 //          cascade textures are one type
-//   53-    vertex: one attribute for each input register (R1 up, in the
+//   53     the texture units that hold volume (3D) textures: their slices
+//          are the array's layers, and the coordinate's z (0 to 1 across the
+//          depth) is made the nearest slice (no blending between slices)
+//   54-    vertex: one attribute for each input register (R1 up, in the
 //          order of the shader's sq_vtx_semantic), kAttribWords each:
 //            0-1  its buffer's address        2  the buffer's size in bytes
 //            3    stride   4  offset   5  format (GX2AttribFormat)
@@ -48,7 +51,7 @@
 
 namespace qilin::shader_abi {
 
-constexpr uint32_t kConstFile = 0, kBanks = 2, kBankSizes = 34, kFlags = 50, kAlphaRef = 51, kCubes = 52, kAttribs = 53;
+constexpr uint32_t kConstFile = 0, kBanks = 2, kBankSizes = 34, kFlags = 50, kAlphaRef = 51, kCubes = 52, kVolumes = 53, kAttribs = 54;
 constexpr uint32_t kPointSize = 51;  // the vertex record's use of the word
 constexpr uint32_t kAttribWords = 10;
 constexpr uint32_t kBufferPadding = 32;

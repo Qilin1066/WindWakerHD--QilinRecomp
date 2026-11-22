@@ -564,7 +564,25 @@ void Translator::tex_clause(const Clause& c) {
                 s0 = m_.op(OpSelect, f_, {cube, m_.op(OpFSub, f_, {s0, cf(1.0f)}), s0});
                 t0 = m_.op(OpSelect, f_, {cube, m_.op(OpFSub, f_, {t0, cf(1.0f)}), t0});
             }
-            const Id uv = m_.op(OpCompositeConstruct, fv3_, {s0, t0, coord(2)});
+            // A volume's z (0 to 1 across its depth) as the nearest of its
+            // slices, which are the array's layers; only where the record says
+            // the unit holds one (a uniform branch: other draws skip it).
+            Id z = coord(2);
+            if (t.resource < 32 && name != "LD") {
+                const Id zv = m_.local(m_.t_ptr(Function, f_));
+                m_.op_void(OpStore, {zv, z});
+                const Id volume =
+                    m_.op(OpINotEqual, b_, {m_.op(OpBitwiseAnd, u_, {rec_word(rec_, abi::kVolumes), cu(1u << t.resource)}), cu(0)});
+                if_then(volume, [&] {
+                    const Id img = m_.op(OpImage, m_.t_image(f_, Dim2D, depth, true), {tex});
+                    const Id layers = m_.op(OpCompositeExtract, i_, {m_.op(OpImageQuerySizeLod, iv3_, {img, m_.c_int(0)}), 2});
+                    const Id n = m_.op(OpConvertSToF, f_, {layers});
+                    const Id slice = m_.ext(f_, GlslFloor, {m_.op(OpFMul, f_, {z, n})});
+                    m_.op_void(OpStore, {zv, m_.ext(f_, GlslFClamp, {slice, cf(0), m_.op(OpFSub, f_, {n, cf(1)})})});
+                });
+                z = load(f_, zv);
+            }
+            const Id uv = m_.op(OpCompositeConstruct, fv3_, {s0, t0, z});
             if (name == "SAMPLE" && info_.stage == Stage::Pixel) {
                 result = m_.op(OpImageSampleImplicitLod, fv4_, {tex, uv});
             } else if (name == "SAMPLE" || name == "SAMPLE_LZ") {
