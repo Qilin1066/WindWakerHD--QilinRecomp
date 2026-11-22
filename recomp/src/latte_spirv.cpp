@@ -151,6 +151,11 @@ private:
         }
     }
     void make_fetch();
+    // The CF program, from instruction `begin` to before `end` (a loop's body is a range of its own).
+    std::map<size_t, const Clause*> clause_of_;
+    std::vector<Id> loops_;  // the enclosing loops' "broken out" flags, innermost last
+    void cf_range(size_t begin, size_t end);
+    void loop(size_t start, size_t end);
     // The legacy multiply as functions (float, and on registers' bits), made
     // before main: one call at each use instead of six instructions.
     Id lmul_f_ = 0, lmul_u_ = 0;
@@ -802,6 +807,102 @@ void Translator::scan() {
     }
 }
 
+void Translator::cf_range(size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+        const Cf& cf = p_.cf[i];
+        const auto ci = clause_of_.find(i);
+        const Clause* clause = ci == clause_of_.end() ? nullptr : ci->second;
+        if (cf.format == CfFormat::Alu) {
+            if (cf.inst == kCfAluPushBefore) push();
+            if ((cf.inst == kCfAluBreak || cf.inst == kCfAluContinue) && loops_.empty())
+                throw fail(std::format("CF {} outside a loop", cf_name(cf)));
+            // ALU_BREAK and ALU_CONTINUE: the invocations the clause's predicate
+            // turns off leave the loop, or this pass of it.
+            const Id was = cf.inst == kCfAluBreak ? load(b_, active_) : 0;
+            if_then(load(b_, active_), [&] { alu_clause(cf, *clause); });
+            if (cf.inst == kCfAluBreak) {
+                const Id left = m_.op(OpLogicalAnd, b_, {was, m_.op(OpLogicalNot, b_, {load(b_, active_)})});
+                m_.op_void(OpStore, {loops_.back(), m_.op(OpLogicalOr, b_, {load(b_, loops_.back()), left})});
+            }
+            if (cf.inst == kCfAluPopAfter) pop(1);
+            if (cf.inst == kCfAluPop2After) pop(2);
+            if (cf.inst == kCfAluElseAfter) else_();
+        } else if (cf.format == CfFormat::Export) {
+            if (cf.inst != kCfExport && cf.inst != kCfExportDone) throw fail(std::format("CF {}", cf_name(cf)));
+            export_(cf);
+        } else {
+            switch (cf.inst) {
+            case kCfNop: break;
+            case kCfTex: if_then(load(b_, active_), [&] { tex_clause(*clause); }); break;
+            case kCfCallFs:
+                if (info_.stage != Stage::Vertex) throw fail("CALL_FS outside a vertex shader");
+                call_fs();
+                break;
+            case kCfPush: push(); break;
+            case kCfPop: pop(cf.pop_count); break;
+            // JUMP and ELSE skip ahead when no invocation is active, popping
+            // their count as they do: what the clauses they skip would have
+            // popped. Run straight through (each clause guarded), those
+            // clauses push and pop for themselves, so neither pops here.
+            case kCfElse: else_(); break;
+            case kCfJump: break;
+            case kCfLoopStartDx10: {
+                // Its address is the instruction after its LOOP_END.
+                const size_t after = cf.addr;
+                if (after <= i + 1 || after > end || p_.cf[after - 1].inst != kCfLoopEnd || p_.cf[after - 1].format != CfFormat::Normal)
+                    throw fail(std::format("LOOP_START_DX10 at {} without its LOOP_END", i));
+                loop(i + 1, after - 1);
+                i = after - 1;  // past the LOOP_END
+                break;
+            }
+            case kCfLoopBreak:
+            case kCfLoopContinue:
+                if (loops_.empty()) throw fail(std::format("CF {} outside a loop", cf_name(cf)));
+                if (cf.inst == kCfLoopBreak)
+                    m_.op_void(OpStore, {loops_.back(), m_.op(OpLogicalOr, b_, {load(b_, loops_.back()), load(b_, active_)})});
+                m_.op_void(OpStore, {active_, m_.c_bool(false)});
+                break;
+            default: throw fail(std::format("CF {}", cf_name(cf)));
+            }
+        }
+    }
+}
+
+// A DX10 loop (no counter: it runs until every invocation breaks): the
+// active state pushed; each invocation goes round while active; at the
+// end of each pass (LOOP_END) those not broken out, and active outside the
+// loop, go round again; the state popped after. A cap on passes keeps a
+// loop that never breaks from hanging the GPU.
+void Translator::loop(size_t body, size_t end) {
+    push();
+    const Id broken = m_.local(m_.t_ptr(Function, b_));
+    const Id passes = m_.local(m_.t_ptr(Function, u_));
+    m_.op_void(OpStore, {broken, m_.c_bool(false)});
+    m_.op_void(OpStore, {passes, cu(0)});
+    loops_.push_back(broken);
+    const Id header = m_.id(), check = m_.id(), inside = m_.id(), cont = m_.id(), merge = m_.id();
+    m_.op_void(OpBranch, {header});
+    m_.op_void(OpLabel, {header});
+    m_.op_void(OpLoopMerge, {merge, cont, 0});
+    m_.op_void(OpBranch, {check});
+    m_.op_void(OpLabel, {check});
+    const Id go = m_.op(OpLogicalAnd, b_, {load(b_, active_), m_.op(OpULessThan, b_, {load(u_, passes), cu(4096)})});
+    m_.op_void(OpBranchConditional, {go, inside, merge});
+    m_.op_void(OpLabel, {inside});
+    cf_range(body, end);
+    m_.op_void(OpBranch, {cont});
+    m_.op_void(OpLabel, {cont});
+    // LOOP_END: active again unless broken out, or inactive where the loop began.
+    const Id sp = m_.op(OpISub, u_, {load(u_, sp_), cu(1)});
+    const Id outer = load(b_, m_.op(OpAccessChain, m_.t_ptr(Function, b_), {stack_, sp}));
+    m_.op_void(OpStore, {active_, m_.op(OpLogicalAnd, b_, {outer, m_.op(OpLogicalNot, b_, {load(b_, broken)})})});
+    m_.op_void(OpStore, {passes, m_.op(OpIAdd, u_, {load(u_, passes), cu(1)})});
+    m_.op_void(OpBranch, {header});
+    m_.op_void(OpLabel, {merge});
+    loops_.pop_back();
+    pop(1);
+}
+
 std::vector<uint32_t> Translator::run() {
     scan();
     u_ = m_.t_uint(), i_ = m_.t_int(), f_ = m_.t_float(), b_ = m_.t_bool();
@@ -843,40 +944,8 @@ std::vector<uint32_t> Translator::run() {
             for (uint32_t c = 0; c < 4; ++c) write_reg(static_cast<uint32_t>(i), c, false, m_.op(OpCompositeExtract, u_, {v, c}));
         }
     }
-    size_t next_clause = 0;
-    for (size_t i = 0; i < p_.cf.size(); ++i) {
-        const Cf& cf = p_.cf[i];
-        const Clause* clause = next_clause < p_.clauses.size() && p_.clauses[next_clause].cf == i ? &p_.clauses[next_clause++] : nullptr;
-        if (cf.format == CfFormat::Alu) {
-            if (cf.inst == kCfAluPushBefore) push();
-            if (cf.inst == kCfAluContinue || cf.inst == kCfAluBreak) throw fail(std::format("CF {} (loops aren't translated yet)", cf_name(cf)));
-            if_then(load(b_, active_), [&] { alu_clause(cf, *clause); });
-            if (cf.inst == kCfAluPopAfter) pop(1);
-            if (cf.inst == kCfAluPop2After) pop(2);
-            if (cf.inst == kCfAluElseAfter) else_();
-        } else if (cf.format == CfFormat::Export) {
-            if (cf.inst != kCfExport && cf.inst != kCfExportDone) throw fail(std::format("CF {}", cf_name(cf)));
-            export_(cf);
-        } else {
-            switch (cf.inst) {
-            case kCfNop: break;
-            case kCfTex: if_then(load(b_, active_), [&] { tex_clause(*clause); }); break;
-            case kCfCallFs:
-                if (info_.stage != Stage::Vertex) throw fail("CALL_FS outside a vertex shader");
-                call_fs();
-                break;
-            case kCfPush: push(); break;
-            case kCfPop: pop(cf.pop_count); break;
-            // JUMP and ELSE skip ahead when no invocation is active, popping
-            // their count as they do: what the clauses they skip would have
-            // popped. Run straight through (each clause guarded), those
-            // clauses push and pop for themselves, so neither pops here.
-            case kCfElse: else_(); break;
-            case kCfJump: break;
-            default: throw fail(std::format("CF {}", cf_name(cf)));
-            }
-        }
-    }
+    for (const Clause& c : p_.clauses) clause_of_[c.cf] = &c;
+    cf_range(0, p_.cf.size());
     m_.op_void(OpReturn, {});
     m_.end_function();
     m_.entry_point(info_.stage == Stage::Vertex ? Vertex : Fragment, fn, "main", interface_);

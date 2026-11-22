@@ -571,6 +571,10 @@ int cmd_assets(const Args& a) {
             auto words = latte::to_spirv(*p, info);
             if (!words) {
                 ++translate_errors[words.error()];
+                // The program, for qilin latte: what isn't translated yet, to look at.
+                std::ofstream(fs::path(*a.spirv) / std::format("{}.{}.untranslated.bin", name, stage == latte::Stage::Vertex ? "vs" : "ps"),
+                              std::ios::binary)
+                    .write(reinterpret_cast<const char*>(sh.program.data()), static_cast<std::streamsize>(sh.program.size()));
                 return;
             }
             ++translated;
