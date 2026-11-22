@@ -5,9 +5,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ## [Unreleased]
 
 ### Added
-- `QILIN_TRACE=<library>` traces the calls into one library's native functions only.
+- `QILIN_TRACE=<text>` traces only the native functions of the library named, or whose names hold the text (any case): `QILIN_TRACE=swkbd` for the software keyboard, whose functions the game finds with `OSDynLoad` (those calls are traced now too).
 - `QILIN_INPUT_LOG=1` logs each change in the GamePad buttons the game reads.
 - The renderer reuses a frame's descriptor sets that have the same contents, and its once-every-300-frames line counts the sets made and the bytes uploaded.
+
+### Added
+- `GX2CopySurface` between two surfaces in memory (the game retiles small textures this way) is carried out on the CPU, each surface's tiling followed (`texture::copy_level`, tested by a round trip through 2D tiling).
 
 ### Fixed
 - The software keyboard on its own (`SwkbdAppearKeyboard`, which the game uses for Link's name, drawing the name itself): the text typed goes into the buffer the game's `ReceiverArg` names, each `SwkbdCalc`, limited to its size (eight characters for the name). Naming Link on the computer's keyboard works: the first quest log is made and named.
