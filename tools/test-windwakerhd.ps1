@@ -25,6 +25,7 @@ if ($LASTEXITCODE -ne 0) {
 $exe = Join-Path $root "build-game\Release\windwakerhd.exe"
 $game = (Get-Content (Join-Path $root "build-game\game-path.txt") -Raw).Trim()
 Write-Host "Starting The Wind Waker HD (close its window when you're done)..." -ForegroundColor Cyan
+$env:QILIN_PROFILE = "1"  # where the game's time goes, in the log every ten seconds
 & $exe $game 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $console
 
 $log = Join-Path $env:LOCALAPPDATA "qilin\windwakerhd\windwakerhd.log"

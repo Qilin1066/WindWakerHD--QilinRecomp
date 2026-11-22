@@ -1,4 +1,7 @@
 // The scheduler and coreinit's thread functions (kernel.hpp says how they work).
+#include <cstdlib>
+#include <map>
+#include <format>
 #include "kernel.hpp"
 
 #include <algorithm>
@@ -81,6 +84,7 @@ struct Thread {
     bool interrupts = true;
     bool cancel_disabled = false;
     std::condition_variable cv;
+    rt::Cpu* cpu = nullptr;  // while the thread runs, for QILIN_PROFILE's sampler (under g_lock)
 };
 
 namespace {
@@ -274,8 +278,16 @@ void thread_main(void* arg) {
     tl_thread = t;
     {
         auto lk = lock();
+        t->cpu = &c;
         wait_granted(lk, t);
     }
+    struct Forget {  // the sampler mustn't see this Cpu once it's gone
+        Thread* t;
+        ~Forget() {
+            const std::lock_guard g(g_lock);
+            t->cpu = nullptr;
+        }
+    } forget{t};
     uint32_t result = 0;
     try {
         if (t->system) {
@@ -841,9 +853,49 @@ void restore_interrupts(bool enabled) {
 
 bool interrupts_enabled() { return tl_thread->interrupts; }
 
+// QILIN_PROFILE=1: where the game's time goes. Every millisecond the
+// sampler looks at each guest thread that holds a core and counts the
+// function its last call was made from (the Cpu's LR: the caller of what
+// runs now, or the guest function that called into the runtime); every ten
+// seconds the busiest are logged, with each thread's share of the samples.
+static void profile_main(void*) {
+    std::map<uint32_t, uint64_t> by_function;
+    std::map<std::string, uint64_t> by_thread;
+    uint64_t ticks = 0, busy = 0;
+    auto last = std::chrono::steady_clock::now();
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ++ticks;
+        {
+            const std::lock_guard g(g_lock);
+            for (const auto& t : g_all) {
+                if (t->state != State::Running || !t->cpu) continue;
+                const uint32_t lr = t->cpu->lr;
+                ++by_function[rt::function_containing(lr)];
+                ++by_thread[t->system ? t->label : std::format("thread {}", t->id)];
+                ++busy;
+            }
+        }
+        if (std::chrono::steady_clock::now() - last < std::chrono::seconds(10)) continue;
+        last = std::chrono::steady_clock::now();
+        std::vector<std::pair<uint64_t, uint32_t>> top;
+        for (const auto& [f, n] : by_function) top.push_back({n, f});
+        std::sort(top.rbegin(), top.rend());
+        std::string line = std::format("profile: {} samples in {} ms (threads running at once, on average: {:.2f}); by thread:", busy, ticks,
+                                       ticks ? double(busy) / double(ticks) : 0.0);
+        for (const auto& [name, n] : by_thread) line += std::format(" {} {:.0f}%", name, 100.0 * double(n) / double(busy ? busy : 1));
+        rt::log("%s", line.c_str());
+        for (size_t i = 0; i < top.size() && i < 20; ++i)
+            rt::log("profile:   %5.1f%%  called from fn_%08X", 100.0 * double(top[i].first) / double(busy ? busy : 1), top[i].second);
+        by_function.clear(), by_thread.clear(), ticks = busy = 0;
+    }
+}
+
 void adopt_main(rt::Cpu& c, uint32_t guest, uint32_t stack_low, uint32_t stack_high) {
+    if (const char* p = std::getenv("QILIN_PROFILE"); p && *p && *p != '0') start_host_thread(profile_main, nullptr);
     auto lk = lock();
     Thread* t = new_thread();
+    t->cpu = &c;
     t->guest = guest;
     t->stack_top = stack_high;
     t->stack_bottom = stack_low;
