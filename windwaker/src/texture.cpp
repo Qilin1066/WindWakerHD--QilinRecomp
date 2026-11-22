@@ -64,7 +64,62 @@ void expand(uint32_t v, uint32_t bits, uint8_t& out) {
 
 }  // namespace
 
-std::optional<Format> format_of(uint32_t f) {
+std::optional<Format> native_format(uint32_t f);
+
+void decode_bc1(const uint8_t* b, uint8_t out[16][4], bool four_colour) {
+    const uint32_t c0 = uint32_t(b[0]) | uint32_t(b[1]) << 8, c1 = uint32_t(b[2]) | uint32_t(b[3]) << 8;
+    uint8_t pal[4][4];
+    auto rgb = [](uint32_t c, uint8_t* o) {  // 5:6:5, red in the high bits
+        o[0] = static_cast<uint8_t>(((c >> 11) & 31) * 255 / 31);
+        o[1] = static_cast<uint8_t>(((c >> 5) & 63) * 255 / 63);
+        o[2] = static_cast<uint8_t>((c & 31) * 255 / 31);
+        o[3] = 255;
+    };
+    rgb(c0, pal[0]), rgb(c1, pal[1]);
+    for (int i = 0; i < 3; ++i) {
+        if (c0 > c1 || four_colour) {
+            pal[2][i] = static_cast<uint8_t>((2 * pal[0][i] + pal[1][i]) / 3);
+            pal[3][i] = static_cast<uint8_t>((pal[0][i] + 2 * pal[1][i]) / 3);
+        } else {
+            pal[2][i] = static_cast<uint8_t>((pal[0][i] + pal[1][i]) / 2);
+            pal[3][i] = 0;
+        }
+    }
+    pal[2][3] = 255;
+    pal[3][3] = (c0 > c1 || four_colour) ? 255 : 0;
+    const uint32_t bits = uint32_t(b[4]) | uint32_t(b[5]) << 8 | uint32_t(b[6]) << 16 | uint32_t(b[7]) << 24;
+    for (int i = 0; i < 16; ++i) std::memcpy(out[i], pal[(bits >> (2 * i)) & 3], 4);
+}
+
+void decode_bc4(const uint8_t* b, uint8_t out[16], bool is_signed) {
+    int a0 = b[0], a1 = b[1];
+    if (is_signed) a0 = int8_t(b[0]), a1 = int8_t(b[1]);
+    int pal[8] = {a0, a1};
+    if (a0 > a1) {
+        for (int i = 1; i < 7; ++i) pal[i + 1] = ((7 - i) * a0 + i * a1) / 7;
+    } else {
+        for (int i = 1; i < 5; ++i) pal[i + 1] = ((5 - i) * a0 + i * a1) / 5;
+        pal[6] = is_signed ? -127 : 0, pal[7] = is_signed ? 127 : 255;
+    }
+    uint64_t bits = 0;
+    for (int i = 0; i < 6; ++i) bits |= uint64_t(b[2 + i]) << (8 * i);
+    for (int i = 0; i < 16; ++i) out[i] = static_cast<uint8_t>(pal[(bits >> (3 * i)) & 7]);
+}
+
+std::optional<Format> format_of(uint32_t f, bool bc) {
+    if (!bc && (f & 0x3F) >= 0x31 && (f & 0x3F) <= 0x35) {
+        const bool srgb = (f & 0xF00) == 0x400, snorm = (f & 0xF00) == 0x200;
+        switch (f & 0x3F) {
+        case 0x31: return Format{srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM, 8, 4, false, true, true};
+        case 0x32: case 0x33: return Format{srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM, 16, 4, false, true, true};
+        case 0x34: return Format{snorm ? VK_FORMAT_R8_SNORM : VK_FORMAT_R8_UNORM, 8, 4, false, true, true};
+        default: return Format{snorm ? VK_FORMAT_R8G8_SNORM : VK_FORMAT_R8G8_UNORM, 16, 4, false, true, true};
+        }
+    }
+    return native_format(f);
+}
+
+std::optional<Format> native_format(uint32_t f) {
     const uint32_t kind = f & 0xF00, fmt = f & 0x3F;
     const bool srgb = kind == 0x400, snorm = kind == 0x200, uint_ = kind == 0x100, sint = kind == 0x300, flt = kind == 0x800;
     auto pick = [&](VkFormat unorm, VkFormat s, VkFormat u, VkFormat i, VkFormat fl, VkFormat sr) {
@@ -155,6 +210,40 @@ std::optional<Level> read_level(const Surface& s, uint32_t level, const Format& 
                 }
                 std::memcpy(&out[((size_t(z) * teh + y) * tew + x) * f.bytes], src + at, f.bytes);
             }
+    if (f.decode) {
+        // BC blocks to texels: RGBA8 (BC1-3), R8 (BC4), RG8 (BC5).
+        const uint32_t fmt = s.format & 0x3F, channels = fmt <= 0x33 ? 4 : fmt == 0x34 ? 1 : 2;
+        const bool is_signed = (s.format & 0xF00) == 0x200;
+        std::vector<uint8_t> texels(size_t(tw) * th * ts * channels);
+        for (uint32_t z = 0; z < ts; ++z)
+            for (uint32_t by = 0; by < teh; ++by)
+                for (uint32_t bx = 0; bx < tew; ++bx) {
+                    const uint8_t* b = &out[((size_t(z) * teh + by) * tew + bx) * f.bytes];
+                    uint8_t rgba[16][4], r[16], g[16];
+                    if (fmt == 0x31) {
+                        decode_bc1(b, rgba);
+                    } else if (fmt == 0x32) {
+                        decode_bc1(b + 8, rgba, true);
+                        for (int i = 0; i < 16; ++i) rgba[i][3] = static_cast<uint8_t>(((b[i / 2] >> (4 * (i & 1))) & 15) * 17);
+                    } else if (fmt == 0x33) {
+                        decode_bc1(b + 8, rgba, true);
+                        decode_bc4(b, r, false);
+                        for (int i = 0; i < 16; ++i) rgba[i][3] = r[i];
+                    } else {
+                        decode_bc4(b, r, is_signed);
+                        if (fmt == 0x35) decode_bc4(b + 8, g, is_signed);
+                    }
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        const uint32_t x = bx * 4 + (i & 3), y = by * 4 + (i >> 2);
+                        if (x >= tw || y >= th) continue;
+                        uint8_t* o = &texels[((size_t(z) * th + y) * tw + x) * channels];
+                        if (channels == 4) std::memcpy(o, rgba[i], 4);
+                        else if (channels == 1) o[0] = r[i];
+                        else o[0] = r[i], o[1] = g[i];
+                    }
+                }
+        return Level{tw, th, ts, std::move(texels), static_cast<uint32_t>(span)};
+    }
     if (f.convert) {
         const uint32_t fmt = s.format & 0x3F;
         std::vector<uint8_t> rgba(size_t(tw) * th * ts * 4);
