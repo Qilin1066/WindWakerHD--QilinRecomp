@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -1299,6 +1300,25 @@ struct Renderer::Impl {
                                   i + 1, f.semantics[i], buffer, a.address, a.size, a.stride, e[4], e[5], e[6], e[7], e[8], rt::peek32(first),
                                   rt::peek32(first + 4), rt::peek32(first + 8), rt::peek32(first + 12));
                     draw_log += line;
+                    if (e[5] == 0x811 && a.stride >= 12) {  // three floats: their range over the buffer, and any not finite
+                        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+                        uint32_t bad = 0, nv = 0;
+                        for (uint32_t off = e[4]; off + 12 <= a.size; off += a.stride, ++nv)
+                            for (int k = 0; k < 3; ++k) {
+                                const float v = std::bit_cast<float>(rt::peek32(a.address + off + 4 * k));
+                                if (!std::isfinite(v)) { ++bad; continue; }
+                                lo[k] = std::min(lo[k], v), hi[k] = std::max(hi[k], v);
+                            }
+                        std::snprintf(line, sizeof line, "      %u vertices: x %.0f..%.0f y %.0f..%.0f z %.0f..%.0f, %u not finite\n", nv, lo[0], hi[0],
+                                      lo[1], hi[1], lo[2], hi[2], bad);
+                        draw_log += line;
+                        if (nv <= 40 && e[4] == 0)  // every vertex of a small mesh
+                            for (uint32_t off = 0; off + 12 <= a.size; off += a.stride) {
+                                std::snprintf(line, sizeof line, "        %.1f %.1f %.1f\n", std::bit_cast<float>(rt::peek32(a.address + off)),
+                                              std::bit_cast<float>(rt::peek32(a.address + off + 4)), std::bit_cast<float>(rt::peek32(a.address + off + 8)));
+                                draw_log += line;
+                            }
+                    }
                 }
                 break;
             }
@@ -1733,9 +1753,28 @@ struct Renderer::Impl {
             }
         }
         VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+        // The colour targets can differ in size: Latte clips each to its own,
+        // drawing the rest in full (the title's boat goes into the 1280x720
+        // picture and, as a second output, the 480x270 bloom buffer). Vulkan's
+        // render area can't be bigger than an attachment, so a target smaller
+        // than the largest is left out (its writes dropped) rather than the
+        // whole draw cut to its size, which cut the boat down to its head.
+        uint32_t widest = 0, tallest = 0;
+        for (const Bound& b : bound_colour) {
+            widest = std::max(widest, std::max(b.t->ew >> b.s.view_mip, 1u));
+            tallest = std::max(tallest, std::max(b.t->eh >> b.s.view_mip, 1u));
+        }
         for (const Bound& b : bound_colour) {
             Target& tg = *b.t;
             const Surface& s = b.s;
+            if (std::max(tg.ew >> s.view_mip, 1u) < widest || std::max(tg.eh >> s.view_mip, 1u) < tallest) {
+                note("a draw into colour targets of different sizes: the smaller left out (its writes dropped)");
+                views.push_back(VK_NULL_HANDLE);
+                resolves.push_back(VK_NULL_HANDLE);
+                modes.push_back(VK_RESOLVE_MODE_NONE);
+                formats.push_back(tg.format.vk);
+                continue;
+            }
             samples = tg.samples;
             if (tg.samples != VK_SAMPLE_COUNT_1_BIT) {
                 views.push_back(ms_view(tg, 0, 0, VK_IMAGE_ASPECT_COLOR_BIT));

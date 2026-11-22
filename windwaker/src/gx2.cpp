@@ -54,6 +54,7 @@ uint32_t g_command_base = 0, g_command_size = 0;  // the command buffer pool the
 ScanBuffer g_tv, g_drc;
 uint32_t g_swap_interval = 1;
 std::atomic<uint32_t> g_swaps{0}, g_flips{0};
+std::atomic<uint64_t> g_gpu_clock{0};  // sample_gpu_cycle's: the last swap's time, a tick on per sample
 std::atomic<uint64_t> g_last_flip{0}, g_last_vsync{0};
 kernel::Clock::time_point g_next_vsync{};
 
@@ -191,6 +192,11 @@ void GX2WaitForVsync(rt::Cpu&) {
 void end_frame();
 void GX2SwapScanBuffers(rt::Cpu& c) {
     end_frame();
+    {  // the GPU's clock to now (the frame is carried out here), never back
+        const uint64_t now = system_ticks();
+        uint64_t was = g_gpu_clock.load();
+        while (was < now && !g_gpu_clock.compare_exchange_weak(was, now)) {}
+    }
     for (uint32_t k = 0; k < g_swap_interval; ++k) GX2WaitForVsync(c);
     ++g_swaps;
     ++g_flips;
@@ -213,10 +219,19 @@ void GX2GetSwapStatus(rt::Cpu& c) {
 // ---------------------------------------------------------------- the GPU's clock
 
 // void GX2SampleTopGPUCycle(uint64_t*), GX2SampleBottomGPUCycle(uint64_t*):
-// when the GPU reaches the command; here, now. In the CPU's ticks, which
-// GX2GPUTimeToCPUTime then gives back as they are.
+// when the GPU reaches the command. The renderer carries a frame's
+// commands out at the swap, all at once, so the GPU's clock here is the
+// time of the last swap, a tick on for each sample (it never goes back):
+// a frame's GPU work takes no time, as on a GPU far faster than the
+// console's. Sampled when recorded, as it was, the "GPU time" was the CPU's
+// time to build the frame, and the game's dynamic resolution
+// (fn_0272AA80: from 1920x1080 down to 1280x720 when a frame's GPU time
+// passes its limit) took a slow CPU for a slow GPU and stayed at 720p.
+// In the CPU's ticks, which GX2GPUTimeToCPUTime gives back as they are.
 void sample_gpu_cycle(rt::Cpu& c) {
-    const uint64_t t = system_ticks();
+    uint64_t t = g_gpu_clock.load(std::memory_order_relaxed);
+    if (t == 0) g_gpu_clock.store(t = system_ticks());
+    t = g_gpu_clock.fetch_add(1) + 1;
     rt::poke32(c.r[3], static_cast<uint32_t>(t >> 32));
     rt::poke32(c.r[3] + 4, static_cast<uint32_t>(t));
 }
