@@ -621,8 +621,8 @@ void Translator::tex_clause(const Clause& c) {
                     const Id scaled = m_.op(OpINotEqual, b_,
                                             {m_.op(OpBitwiseAnd, u_, {rec_word(rec_, abi::kScaledUnits), cu(1u << t.resource)}), cu(0)});
                     const Id scale = as_f(rec_word(rec_, abi::kScale));
-                    auto up = [&](uint32_t c) {
-                        const Id v = m_.op(OpCompositeExtract, i_, {xy, c});
+                    auto up = [&](uint32_t e) {
+                        const Id v = m_.op(OpCompositeExtract, i_, {xy, e});
                         const Id s = m_.op(OpConvertFToS, i_, {m_.op(OpFMul, f_, {m_.op(OpConvertSToF, f_, {v}), scale})});
                         return m_.op(OpSelect, i_, {scaled, s, v});
                     };
