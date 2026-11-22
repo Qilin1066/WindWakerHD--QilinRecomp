@@ -254,6 +254,11 @@ std::expected<Program, std::string> decode(std::span<const uint8_t> code) {
                     for (unsigned c = 0; c < 3; ++c) t.offset[c] = sext(bits(w2, 5 * c, 5), 5);
                     t.sampler = static_cast<uint8_t>(bits(w2, 15, 5));
                     for (unsigned c = 0; c < 4; ++c) t.src_sel[c] = static_cast<uint8_t>(bits(w2, 20 + 3 * c, 3));
+                    if (std::string_view(tex_name(t.inst)) == "VTX_FETCH") {
+                        // The vertex fetch's encoding (R700 ISA: VTX_WORD0-2).
+                        t.src_sel[0] = static_cast<uint8_t>(bits(w0, 24, 2));
+                        t.vtx_offset = static_cast<uint16_t>(bits(w2, 0, 16));
+                    }
                     clause.tex.push_back(t);
                 } else {
                     Vtx v;
@@ -347,10 +352,13 @@ std::string disassemble(const Program& p) {
                     if (a.last) out += " ;";
                     out += '\n';
                 }
-            for (const Tex& t : c.tex)
-                out += std::format("     {} R{}.{}{}{}{}, R{}, t{} s{}\n", tex_name(t.inst), t.dst_gpr, "xyzw01?_"[t.dst_sel[0]],
+            for (const Tex& t : c.tex) {
+                const bool vtx = std::string_view(tex_name(t.inst)) == "VTX_FETCH";
+                out += std::format("     {} R{}.{}{}{}{}, R{}{}{}, t{} s{}\n", tex_name(t.inst), t.dst_gpr, "xyzw01?_"[t.dst_sel[0]],
                                    "xyzw01?_"[t.dst_sel[1]], "xyzw01?_"[t.dst_sel[2]], "xyzw01?_"[t.dst_sel[3]], t.src_gpr,
-                                   t.resource, t.sampler);
+                                   vtx ? std::string(".") + "xyzw"[t.src_sel[0] & 3] : "",
+                                   vtx && t.vtx_offset ? std::format(" +{}", t.vtx_offset) : "", t.resource, t.sampler);
+            }
             for (const Vtx& v : c.vtx)
                 out += std::format("     VFETCH R{}, R{}.{}, b{} fmt {} +{}\n", v.dst_gpr, v.src_gpr, "xyzw"[v.src_sel_x], v.buffer,
                                    v.data_format, v.offset);

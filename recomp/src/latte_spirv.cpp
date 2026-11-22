@@ -531,7 +531,9 @@ void Translator::tex_clause(const Clause& c) {
             // A uniform read from a texture clause: the buffer is resource
             // (128 up are the uniform blocks); the index is the source's x.
             if (t.resource < 128 || t.resource > 143) throw fail(std::format("VTX_FETCH from buffer {}", t.resource));
-            const Id index = read_reg(t.src_gpr, t.src_sel[0] & 3, t.src_rel);
+            if (t.vtx_offset % 16) throw fail(std::format("VTX_FETCH at byte offset {}", t.vtx_offset));
+            Id index = read_reg(t.src_gpr, t.src_sel[0] & 3, t.src_rel);
+            if (t.vtx_offset) index = m_.op(OpIAdd, u_, {index, cu(t.vtx_offset / 16u)});
             const uint32_t bank = t.resource - 128u;
             result = m_.op(OpCompositeConstruct, uv4_,
                            {bank_read(bank, index, 0), bank_read(bank, index, 1), bank_read(bank, index, 2), bank_read(bank, index, 3)});
