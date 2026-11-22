@@ -301,10 +301,11 @@ int cmd_coverage(const Args& a) {
     cfg.run();
     uint64_t unknown = 0;
     for (const Coverage& c : cfg.coverage()) {
-        const uint64_t words = c.code + c.padding + c.dead + c.unknown;
-        std::println("{} {:08X}-{:08X}: {} words: code {} ({}), padding {}, dead {}, unknown {} ({}) in {} spans", c.section,
-                     c.lo, c.hi, words, c.code, percent(c.code, words, 3), c.padding, c.dead, c.unknown,
-                     percent(c.unknown, words, 3), c.unknown_spans.size());
+        const uint64_t words = c.code + c.padding + c.dead + c.data + c.unknown;
+        // Code as a share of the words that are instructions (padding and data apart).
+        std::println("{} {:08X}-{:08X}: {} words: code {} ({} of the instructions), padding {}, dead {}, data {}, unknown {} ({}) in {} spans",
+                     c.section, c.lo, c.hi, words, c.code, percent(c.code, words - c.padding - c.data, 3), c.padding, c.dead, c.data,
+                     c.unknown, percent(c.unknown, words, 3), c.unknown_spans.size());
         if (a.list) {
             for (const auto& [lo, hi] : c.unknown_spans) std::println("  {:08X}-{:08X} ({} words)", lo, hi, (hi - lo) / 4);
             for (const auto& [lo, hi] : c.dead_spans) std::println("  dead {:08X}-{:08X} ({} words)", lo, hi, (hi - lo) / 4);

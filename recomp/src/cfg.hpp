@@ -97,6 +97,7 @@ struct Coverage {
     uint64_t code = 0, padding = 0, dead = 0, unknown = 0;
     std::vector<std::pair<uint32_t, uint32_t>> unknown_spans;  // [lo, hi)
     std::vector<std::pair<uint32_t, uint32_t>> dead_spans;     // [lo, hi): code nothing reaches or points at
+    uint64_t data = 0;  // unreached words no instruction encodes, nothing points at: data in the text (routines' headers)
 };
 
 // part / whole as a percentage with `decimals` places, in integer arithmetic,
@@ -149,6 +150,7 @@ private:
     uint32_t prologue_before(uint32_t lo, uint32_t a) const;
     uint32_t prologue_after(uint32_t a, uint32_t hi) const;
     bool clean_boundary(uint32_t a) const;
+    bool opens_frame_after_return(uint32_t a) const;
     bool straight_to_return(uint32_t a) const;
     bool drop_starts_in_branch_tables();
     bool inside_span(uint32_t a) const;  // strictly inside an explored function's [start, end)
