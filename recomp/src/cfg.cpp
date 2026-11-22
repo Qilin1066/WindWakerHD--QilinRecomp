@@ -155,6 +155,20 @@ uint32_t Cfg::leftover_words(uint32_t a) const {
     return 0;
 }
 
+// Whether `a` follows a return (blr) and sets up a stack frame at once:
+// mflr r0 within its first two words and stwu r1, -n(r1) within its first
+// four, as every non-leaf function the game's compiler makes begins.
+bool Cfg::opens_frame_after_return(uint32_t a) const {
+    if (!in_text(a - 4) || insn(a - 4).word != 0x4E800020u) return false;
+    bool mflr = false;
+    for (uint32_t i = 0; i < 4 && in_text(a + 4 * i); ++i) {
+        const Insn in = insn(a + 4 * i);
+        if (in.word == 0x7C0802A6u && i < 2) mflr = true;  // mfspr r0, LR
+        if (in.op == Op::stwu && in.rd() == 1 && in.ra() == 1 && in.simm() < 0) return mflr;
+    }
+    return false;
+}
+
 bool Cfg::clean_boundary(uint32_t a) const {
     const ImageSection* s = in_text(a) ? image_.text_section_at(a) : nullptr;
     if (!s || !insn(a).valid()) return false;
@@ -971,7 +985,7 @@ void Cfg::seed_gaps() {
                 after_boundary = is_terminator(in);
                 continue;
             }
-            if (in.word == 0) {
+            if (in.word == 0 || !in.valid()) {  // padding, or data in the text (a word no instruction has)
                 after_boundary = true;
                 continue;
             }
@@ -1025,6 +1039,9 @@ bool Cfg::drop_starts_in_branch_tables() {
             for (auto it = starts_.upper_bound(first); it != starts_.end() && it->first < a; ++it) {
                 if (strong(it->second)) continue;
                 const uint32_t s0 = it->first;
+                // A return just before it and a frame set-up at it: an entry of
+                // its own (the switch is its own), not a label of the one before.
+                if (opens_frame_after_return(s0)) continue;
                 bool joined = false;
                 for (uint32_t q = first; q <= last && !joined; q += 4) {
                     if (q >= s0 && q <= a) continue;
@@ -1146,6 +1163,13 @@ std::vector<Coverage> Cfg::coverage() const {
             const uint32_t words = (b - a) / 4;
             uint32_t before = a;  // the last word before the run that isn't padding
             while (before > s->address && padding(insn(before - 4))) before -= 4;
+            bool all_data = !targeted;
+            for (uint32_t w = a; w < b && all_data; w += 4) all_data = !decoded_[(w - text_lo_) / 4].valid();
+            if (all_data) {
+                c.data += words;
+                a = b;
+                continue;
+            }
             const bool dead = !targeted && ((before > s->address && is_terminator(insn(before - 4)) && inside_span(a)) ||
                                             leftover_words(a) == words);
             if (dead) {
@@ -1182,9 +1206,10 @@ std::string Cfg::summary() const {
                      insns, proven + heuristic, proven, heuristic, icalls, itails, tails, falls);
     s += std::format("{} suspects, {} rejected starts\n", suspects_.size(), rejected_.size());
     for (const Coverage& c : coverage()) {
-        const uint64_t words = c.code + c.padding + c.dead + c.unknown;
-        s += std::format("{} {:08X}-{:08X}: code {} ({}), padding {}, dead {}, unknown {} in {} spans\n", c.section, c.lo,
-                         c.hi, c.code, percent(c.code, words, 2), c.padding, c.dead, c.unknown, c.unknown_spans.size());
+        const uint64_t words = c.code + c.padding + c.dead + c.data + c.unknown;
+        s += std::format("{} {:08X}-{:08X}: code {} ({}), padding {}, dead {}, data {}, unknown {} in {} spans\n", c.section, c.lo,
+                         c.hi, c.code, percent(c.code, words - c.padding - c.data, 2), c.padding, c.dead, c.data, c.unknown,
+                         c.unknown_spans.size());
     }
     return s;
 }
