@@ -615,6 +615,39 @@ void AXSetVoiceBiquadCoefs(rt::Cpu& c) {
     const auto s16 = [](uint32_t r) { return static_cast<int32_t>(static_cast<int16_t>(r & 0xFFFF)); };
     v.biquad.b0 = s16(c.r[4]), v.biquad.b1 = s16(c.r[5]), v.biquad.b2 = s16(c.r[6]), v.biquad.a1 = s16(c.r[7]), v.biquad.a2 = s16(c.r[8]);
 }
+// void AXDecodeAdpcmData(const void* data, state*, int32_t samples, int16_t* out):
+// DSP ADPCM decoded by the CPU (the game decodes its streams' first frames
+// this way). The state's layout is read from the game's call, which builds
+// it on its stack: the offsets in nibbles from `data` as 32-bit words
+// (current 0x18), then the console's ADPCM block: coefficients[16] 0x1C,
+// gain 0x3C, predictor and scale 0x3E, yn1 0x40, yn2 0x42. Frame headers met
+// on the way (every 16 nibbles) set the predictor and scale; the state isn't
+// written back (the game advances it itself, from the samples).
+void AXDecodeAdpcmData(rt::Cpu& c) {
+    const uint32_t data = c.r[3], st = c.r[4], out = c.r[6];
+    const int32_t count = static_cast<int32_t>(c.r[5]);
+    if (count < 0 || count > 0x100000) rt::fatal(&c, "AXDecodeAdpcmData for %d samples", count);
+    int16_t coefs[16];
+    for (int i = 0; i < 16; ++i) coefs[i] = static_cast<int16_t>(rt::peek16(st + 0x1C + 2 * i));
+    uint16_t pred_scale = rt::peek16(st + 0x3E);
+    int32_t h1 = static_cast<int16_t>(rt::peek16(st + 0x40)), h2 = static_cast<int16_t>(rt::peek16(st + 0x42));
+    uint32_t n = rt::peek32(st + 0x18);
+    for (int32_t k = 0; k < count; ++k) {
+        if (n % 16 < 2) {  // a frame's header
+            pred_scale = rt::peek8(data + (n & ~15u) / 2);
+            n = (n & ~15u) + 2;
+        }
+        const uint8_t byte = rt::peek8(data + n / 2);
+        int32_t nibble = (n & 1) ? (byte & 15) : (byte >> 4);
+        if (nibble >= 8) nibble -= 16;
+        const unsigned pred = (pred_scale >> 4) & 7, scale = pred_scale & 15;
+        int32_t v = ((nibble << scale) << 11) + coefs[2 * pred] * h1 + coefs[2 * pred + 1] * h2;
+        v = std::clamp((v + 1024) >> 11, -32768, 32767);
+        h2 = h1, h1 = v;
+        rt::poke16(out + 2 * static_cast<uint32_t>(k), static_cast<uint16_t>(v));
+        ++n;
+    }
+}
 // The Wii Remote speaker's filter: there's no remote here.
 void remote_filter(rt::Cpu& c) { c.r[3] = kOk; }
 // void AXComputeLpfCoefs(uint16_t freq, uint16_t* a0, uint16_t* b0): a one-pole
@@ -728,6 +761,7 @@ const rt::NativeEntry kAx[] = {
     {"snd_core", "AXSetVoiceMixerSelect", nothing},
     {"snd_core", "AXSetDefaultMixerSelect", ok},
     {"snd_core", "AXComputeLpfCoefs", AXComputeLpfCoefs},
+    {"snd_core", "AXDecodeAdpcmData", AXDecodeAdpcmData},
     {"snd_core", "AXRegisterAuxCallback", AXRegisterAuxCallback},
     {"snd_core", "AXSetAuxReturnVolume", AXSetAuxReturnVolume},
     {"snd_core", "AXRegisterDeviceFinalMixCallback", AXRegisterDeviceFinalMixCallback},

@@ -938,6 +938,9 @@ std::vector<uint32_t> Translator::run() {
         write_reg(0, 1, false, cu(0));
         write_reg(0, 2, false, cu(0));
         write_reg(0, 3, false, as_u(load(i_, ii)));
+        // The point size (GX2SetPointSize), for points; other primitives ignore it.
+        const Id point_size = builtin(Output, f_, PointSize);
+        m_.op_void(OpStore, {point_size, as_f(rec_word(rec_, abi::kPointSize))});
     } else {
         for (size_t i = 0; i < info_.pixel_semantics.size(); ++i) {
             const Id v = m_.op(OpBitcast, uv4_, {load(fv4_, io(inputs_, Input, info_.pixel_semantics[i] & 31u))});

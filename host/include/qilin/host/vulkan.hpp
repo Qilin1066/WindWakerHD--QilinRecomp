@@ -48,6 +48,8 @@ struct Gpu {
     bool mirror_clamp = false;
     // Depth clamped where clipping in z is off.
     bool depth_clamp = false;
+    // VK_EXT_custom_border_color: samplers' border colours of any value.
+    bool custom_border = false;
     float max_line_width = 1.0f, max_point_size = 1.0f;
     // VK_KHR_present_id + VK_KHR_present_wait: the display can wait until a
     // frame is on screen, to keep at most one queued behind it (latency).

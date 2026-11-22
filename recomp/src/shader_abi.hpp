@@ -15,7 +15,9 @@
 //   50     flags: vertex: bit 0 clip-space z is already 0 to w (GX2's
 //          half-z; otherwise -w to w, made 0 to w); pixel: bits 0-2 the
 //          alpha test's function (GX2CompareFunction), bit 3 on
-//   51     pixel: the alpha test's reference (a float's bits)
+//   51     pixel: the alpha test's reference (a float's bits); vertex: the
+//          point size in pixels (a float's bits: GX2SetPointSize), written
+//          to PointSize by every vertex shader
 //   52     the texture units (bit n: resource n) that hold cube maps: their
 //          coordinates come in Latte's [1, 2] (after CUBE) and are moved to
 //          [0, 1]; every texture is a 2D array (the slice, or the cube's
@@ -47,6 +49,7 @@
 namespace qilin::shader_abi {
 
 constexpr uint32_t kConstFile = 0, kBanks = 2, kBankSizes = 34, kFlags = 50, kAlphaRef = 51, kCubes = 52, kAttribs = 53;
+constexpr uint32_t kPointSize = 51;  // the vertex record's use of the word
 constexpr uint32_t kAttribWords = 10;
 constexpr uint32_t kBufferPadding = 32;
 constexpr uint32_t kFlagHalfZ = 1, kFlagAlphaTest = 8;

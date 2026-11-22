@@ -253,6 +253,19 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             }
         }
     }
+    // Optional: samplers' border colours of any value (GX2's are set per unit).
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT fborder{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    if (has_extension(g.physical, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fborder};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        if (fborder.customBorderColors) {
+            g.custom_border = true;
+            dext.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+            fborder.customBorderColorWithoutFormat = VK_FALSE;  // the format is given
+            fborder.pNext = f13.pNext;
+            f13.pNext = &fborder;
+        }
+    }
 #if defined(__APPLE__)
     if (has_extension(g.physical, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
 #endif
