@@ -89,7 +89,24 @@ struct Registers {
     std::array<uint32_t, 4> scissor{0, 0, 8192, 8192};
     bool rasteriser = true;
     bool z_clip = true;  // off: depth clamped instead of clipped (GX2SetRasterizerClipControl)
+    float point_size = 1.0f, line_width = 1.0f;  // pixels (GX2SetPointSize, GX2SetLineWidth)
+    bool alpha_to_mask = false;  // alpha to coverage (GX2SetAlphaToMask): one sample, so a threshold at half
 };
+
+// Primitive modes drawn through an index list (draw()).
+enum class Remap : uint8_t { none, quads, line_loop, lines_adjacency, line_strip_adjacency, triangles_adjacency, triangle_strip_adjacency };
+uint32_t remapped_count(Remap r, uint32_t count) {
+    switch (r) {
+    case Remap::none: return count;
+    case Remap::quads: return count / 4 * 6;
+    case Remap::line_loop: return count > 1 ? count + 1 : count;
+    case Remap::lines_adjacency: return count / 4 * 2;
+    case Remap::line_strip_adjacency: return count > 2 ? count - 2 : 0;
+    case Remap::triangles_adjacency: return count / 6 * 3;
+    case Remap::triangle_strip_adjacency: return (count + 1) / 2;
+    }
+    return count;
+}
 
 struct Stage {
     std::array<uint32_t, 1024> consts{};  // the constant file: 256 vec4s, values
@@ -99,6 +116,7 @@ struct Stage {
     std::array<std::pair<uint32_t, uint32_t>, 16> blocks{};  // uniform blocks: address, size
     std::array<Words, 18> textures;
     std::array<Words, 18> samplers;
+    std::array<std::array<float, 4>, 18> borders{};  // each sampler's border colour (GX2Set*SamplerBorderColor), RGBA
     Words shader;
 };
 
@@ -222,7 +240,7 @@ struct Renderer::Impl {
         std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, VkImageView> views;  // by first level, levels, slice, component select
     };
     std::map<std::vector<uint32_t>, Texture> textures_;
-    std::map<std::array<uint32_t, 3>, VkSampler> samplers_;
+    std::map<std::array<uint32_t, 8>, VkSampler> samplers_;
     struct Retired {
         std::vector<std::pair<std::vector<uint32_t>, Texture>> keyed;
     };
@@ -726,6 +744,21 @@ struct Renderer::Impl {
         } else if (name == "GX2SetVertexSampler" || name == "GX2SetPixelSampler") {
             if (k.r[1] >= 18) rt::fatal(nullptr, "renderer: %s on unit %u", k.name, k.r[1]);
             stage_of().samplers[k.r[1]] = copy_of(k, 0, 0x0C);
+        } else if (name == "GX2SetVertexSamplerBorderColor" || name == "GX2SetPixelSamplerBorderColor") {
+            // (unit, red, green, blue, alpha)
+            if (k.r[0] >= 18) rt::fatal(nullptr, "renderer: %s on unit %u", k.name, k.r[0]);
+            for (int i = 0; i < 4; ++i) stage_of().borders[k.r[0]][size_t(i)] = static_cast<float>(k.f[i]);
+        } else if (name == "GX2SetPointSize") {
+            // (width, height): Vulkan's points are square, so the larger.
+            const float size = static_cast<float>(std::max(k.f[0], k.f[1]));
+            const float most = gpu.large_points ? gpu.max_point_size : 1.0f;
+            if (size > most) note("points larger than the GPU draws (largePoints, pointSizeRange): drawn at its largest");
+            r.point_size = std::clamp(size, 0.0f, most);
+        } else if (name == "GX2SetLineWidth") {
+            const float width = static_cast<float>(k.f[0]);
+            const float most = gpu.wide_lines ? gpu.max_line_width : 1.0f;
+            if (width > most) note("lines wider than the GPU draws (wideLines, lineWidthRange): drawn at its widest");
+            r.line_width = std::clamp(width, 1.0f, most);
         } else if (name == "GX2SetAttribBuffer") {
             // (index, size, stride, buffer)
             if (k.r[0] >= 16) rt::fatal(nullptr, "renderer: GX2SetAttribBuffer %u", k.r[0]);
@@ -787,12 +820,15 @@ struct Renderer::Impl {
             r.z_clip = k.r[1] != 0;
             if (!r.z_clip && !gpu.depth_clamp) note("GX2SetRasterizerClipControl without z clipping, which the GPU can't (depthClamp): clipped as usual");
         } else if (name == "GX2SetAlphaToMask") {
-            if (k.r[0]) note("alpha to coverage: not carried out (one sample)");
+            r.alpha_to_mask = k.r[0] != 0;
         } else if (name == "GX2Invalidate") {
             invalidate(k.r[0], k.r[1], k.r[2]);
         } else if (name == "GX2SetShaderModeEx" || name == "GX2SetClearDepthStencil" ||
                    name == "GX2ExpandDepthBuffer" || name == "GX2ExpandAAColorBuffer") {
             // Nothing to carry out: the hardware's own bookkeeping.
+        } else if (name.starts_with("GX2SetGeometry")) {
+            // The geometry stage's resources: nothing reads them, as the game
+            // has no geometry shader (setting one stops, above).
         } else {
             return false;
         }
@@ -913,6 +949,7 @@ struct Renderer::Impl {
         key.push_back(topology_class), key.push_back(uint32_t(depth)), key.push_back(stencil);
         key.push_back((r.cb_color_control >> 16) & 0xFF);  // the logic operation
         key.push_back(!r.z_clip && gpu.depth_clamp);
+        key.push_back(r.alpha_to_mask);
         for (size_t i = 0; i < colour.size(); ++i) {
             const uint32_t t = targets_used[i];
             const bool blend = (r.cb_color_control >> (8 + t)) & 1;
@@ -962,6 +999,7 @@ struct Renderer::Impl {
         rs.depthClampEnable = !r.z_clip && gpu.depth_clamp;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.alphaToCoverageEnable = r.alpha_to_mask;
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         std::vector<VkPipelineColorBlendAttachmentState> att(colour.size());
         for (size_t i = 0; i < colour.size(); ++i) {
@@ -1003,7 +1041,8 @@ struct Renderer::Impl {
             VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
             VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
             VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS,
-            VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE};
+            VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
+            VK_DYNAMIC_STATE_LINE_WIDTH};
         VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
         dy.dynamicStateCount = static_cast<uint32_t>(std::size(dyn));
         dy.pDynamicStates = dyn;
@@ -1077,6 +1116,7 @@ struct Renderer::Impl {
             return u.address;
         }
         w[abi::kFlags] = 0;  // clip-space z from -w to w (the game doesn't import GX2's half-z setting)
+        w[abi::kPointSize] = std::bit_cast<uint32_t>(r.point_size);
         // Each input register's attribute: the fetch shader's stream with its semantic.
         if (st->fetch.empty()) rt::fatal(nullptr, "renderer: a draw with no fetch shader");
         const uint32_t program = st->fetch[0xC / 4];
@@ -1213,7 +1253,7 @@ struct Renderer::Impl {
         for (uint32_t i = 0; i < 13; ++i) s.mip_offsets[i] = t[0x40 / 4 + i];
         return s;
     }
-    VkImageView texture_view(const Words& t) {
+    VkImageView texture_view(const Words& t, VkFormat* format = nullptr) {
         const texture::Surface s = texture_surface(t.data());
         if (s.dim == 2) note("volume textures: sampled as arrays of their slices");
         const std::vector<uint32_t> key(t.begin(), t.begin() + 0x74 / 4);  // the surface as described
@@ -1280,6 +1320,7 @@ struct Renderer::Impl {
             ++texture_loads;
         }
         Texture& x = it->second;
+        if (format) *format = x.format;
         const uint32_t first = std::min(t[0x74 / 4], x.levels - 1);
         const uint32_t mips = std::clamp<uint32_t>(t[0x78 / 4], 1, x.levels - first);
         const uint32_t slice = std::min(t[0x7C / 4], x.layers - 1), select = t[0x84 / 4];
@@ -1321,10 +1362,18 @@ struct Renderer::Impl {
         vkFreeMemory(gpu.device, x.memory, nullptr);
     }
 
-    // A GX2Sampler (SQ_TEX_SAMPLER_WORD0-2, gx2.cpp has the fields) as Vulkan's.
-    VkSampler sampler_of(const Words& w, bool compare) {
+    // A GX2Sampler (SQ_TEX_SAMPLER_WORD0-2, gx2.cpp has the fields) as Vulkan's,
+    // with its unit's border colour (used when its border is "from the register")
+    // and the format sampled through it (a custom border colour needs it).
+    VkSampler sampler_of(const Words& w, bool compare, const std::array<float, 4>& colour, VkFormat format) {
         if (w.empty()) return compare ? compare_sampler : sampler;
-        std::array<uint32_t, 3> key{w[0], w[1], compare ? w[2] | 0x80000000u : w[2] & 0x7FFFFFFFu};
+        const uint32_t border = (w[0] >> 22) & 3;
+        const bool custom = border == 3 && gpu.custom_border;
+        std::array<uint32_t, 8> key{w[0], w[1], compare ? w[2] | 0x80000000u : w[2] & 0x7FFFFFFFu, 0, 0, 0, 0, 0};
+        if (custom) {
+            for (int i = 0; i < 4; ++i) key[size_t(3 + i)] = std::bit_cast<uint32_t>(colour[size_t(i)]);
+            key[7] = uint32_t(format);
+        }
         if (auto it = samplers_.find(key); it != samplers_.end()) return it->second;
         const uint32_t w0 = w[0], w1 = w[1];
         auto address = [&](uint32_t m) {
@@ -1350,11 +1399,23 @@ struct Renderer::Impl {
             sci.anisotropyEnable = VK_TRUE;
             sci.maxAnisotropy = std::min(float(1u << aniso), gpu.max_anisotropy);
         }
-        const uint32_t border = (w0 >> 22) & 3;
         sci.borderColor = border == 1 ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
                           : border == 2 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
                                         : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-        if (border == 3) note("a sampler's border colour from its register: transparent black instead");
+        VkSamplerCustomBorderColorCreateInfoEXT cbi{VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
+        if (custom) {
+            for (int i = 0; i < 4; ++i) cbi.customBorderColor.float32[i] = colour[size_t(i)];
+            cbi.format = format;
+            sci.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+            sci.pNext = &cbi;
+        } else if (border == 3) {
+            // The nearest of Vulkan's three: by alpha, then by brightness.
+            const float lum = (colour[0] + colour[1] + colour[2]) / 3.0f;
+            sci.borderColor = colour[3] < 0.5f ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+                              : lum < 0.5f     ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+                                               : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+            note("a sampler's border colour from its register, which the GPU can't (VK_EXT_custom_border_color): the nearest of Vulkan's three");
+        }
         if (compare) {
             sci.compareEnable = VK_TRUE;
             sci.compareOp = static_cast<VkCompareOp>((w0 >> 26) & 7);
@@ -1371,6 +1432,7 @@ struct Renderer::Impl {
         std::array<VkWriteDescriptorSet, 32> writes{};
         for (uint32_t i = 0; i < 16; ++i) {
             VkImageView colour = dummy_view, depth = dummy_depth_view;
+            VkFormat colour_format = VK_FORMAT_R8G8B8A8_UNORM, depth_format = VK_FORMAT_D32_SFLOAT;
             const Words& t = sg.textures[i];
             if (!t.empty()) {
                 // A texture over one of the game's colour or depth buffers is that image.
@@ -1384,12 +1446,12 @@ struct Renderer::Impl {
                     if (first + mips > target.levels || slice >= target.layers) continue;
                     const VkImageAspectFlags aspect = target.aspect & ~VkImageAspectFlags(VK_IMAGE_ASPECT_STENCIL_BIT);
                     const VkImageView v = view(target, first, mips, slice, std::min(slices, target.layers - slice), aspect, true);
-                    if (target.aspect == VK_IMAGE_ASPECT_COLOR_BIT) colour = v;
-                    else colour = depth = v;
+                    if (target.aspect == VK_IMAGE_ASPECT_COLOR_BIT) colour = v, colour_format = target.format.vk;
+                    else colour = depth = v, colour_format = depth_format = target.format.vk;
                     found = true;
                     break;
                 }
-                if (!found) colour = texture_view(t);
+                if (!found) colour = texture_view(t, &colour_format);
                 if (logging) {
                     char line[160];
                     std::snprintf(line, sizeof line, "    tex%u %08X %ux%u fmt %03X tile %u%s\n", i, s.image, s.width, s.height, s.format, t[0x30 / 4],
@@ -1397,8 +1459,8 @@ struct Renderer::Impl {
                     draw_log += line;
                 }
             }
-            info[i] = {sampler_of(sg.samplers[i], false), colour, VK_IMAGE_LAYOUT_GENERAL};
-            info[16 + i] = {sampler_of(sg.samplers[i], true), depth, VK_IMAGE_LAYOUT_GENERAL};
+            info[i] = {sampler_of(sg.samplers[i], false, sg.borders[i], colour_format), colour, VK_IMAGE_LAYOUT_GENERAL};
+            info[16 + i] = {sampler_of(sg.samplers[i], true, sg.borders[i], depth_format), depth, VK_IMAGE_LAYOUT_GENERAL};
         }
         // The same textures and samplers as an earlier draw this frame: its set.
         std::array<uint64_t, 64> key{};
@@ -1440,10 +1502,14 @@ struct Renderer::Impl {
         const uint32_t mode = k.r[0], count = k.r[1];
         const uint32_t base = indexed ? k.r[4] : k.r[2], instances = std::max<uint32_t>(indexed ? k.r[5] : k.r[3], 1);
         if (!count) return;
-        // The topology; quads become triangles through an index list.
+        // The topology (GX2PrimitiveMode). Modes Vulkan hasn't go through an
+        // index list: quads as two triangles each, a line loop as a strip back
+        // to its start, and the adjacency modes without their adjacent
+        // vertices (Vulkan's need a geometry shader; without one they're
+        // drawn so). A quad strip draws as a triangle strip of its vertices.
         VkPrimitiveTopology topology;
         uint32_t topology_class = 2;
-        bool quads = false;
+        Remap remap = Remap::none;
         switch (mode) {
         case 1: topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST, topology_class = 0; break;
         case 2: topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST, topology_class = 1; break;
@@ -1451,8 +1517,14 @@ struct Renderer::Impl {
         case 4: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
         case 5: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; break;
         case 6: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
-        case 19: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, quads = true; break;
-        default:
+        case 10: topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST, topology_class = 1, remap = Remap::lines_adjacency; break;
+        case 11: topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, topology_class = 1, remap = Remap::line_strip_adjacency; break;
+        case 12: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, remap = Remap::triangles_adjacency; break;
+        case 13: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, remap = Remap::triangle_strip_adjacency; break;
+        case 18: topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, topology_class = 1, remap = Remap::line_loop; break;
+        case 19: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, remap = Remap::quads; break;
+        case 20: topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; break;
+        default:  // 17, rectangles: their fourth corner is made by the GPU, from the other three
             note("a draw of primitive mode " + std::to_string(mode) + ": not carried out yet");
             ++skipped;
             return;
@@ -1547,6 +1619,7 @@ struct Renderer::Impl {
         vkCmdSetPrimitiveTopology(cmd, topology);
         vkCmdSetPrimitiveRestartEnable(cmd, VK_FALSE);
         vkCmdSetRasterizerDiscardEnable(cmd, r.rasteriser ? VK_FALSE : VK_TRUE);
+        vkCmdSetLineWidth(cmd, r.line_width);
         const uint32_t dc = r.db_depth_control;
         vkCmdSetDepthTestEnable(cmd, depth_view && ((dc >> 1) & 1) && debug.find("nodepth") == std::string::npos);
         vkCmdSetDepthWriteEnable(cmd, depth_view && ((dc >> 2) & 1));
@@ -1599,7 +1672,7 @@ struct Renderer::Impl {
                 }
         }
         // The draw.
-        if (indexed || quads) {
+        if (indexed || remap != Remap::none) {
             const uint32_t type = indexed ? k.r[2] : 1;
             if (type != 0 && type != 1 && type != 4 && type != 9) rt::fatal(nullptr, "renderer: index type %u", type);
             const bool wide = type == 1 || type == 9, big = type == 4 || type == 9;
@@ -1612,16 +1685,35 @@ struct Renderer::Impl {
                 if (wide) return big ? rt::peek32(at) : std::byteswap(rt::peek32(at));
                 return big ? rt::peek16(at) : std::byteswap(rt::peek16(at));
             };
-            const uint32_t n = quads ? count / 4 * 6 : count;
+            const uint32_t n = remapped_count(remap, count);
             const Upload u = upload(uint64_t(n) * 4, 4);
             auto* out = reinterpret_cast<uint32_t*>(u.p);
-            if (quads) {
+            switch (remap) {
+            case Remap::none:
+                for (uint32_t i = 0; i < count; ++i) out[i] = index(i);
+                break;
+            case Remap::quads:
                 for (uint32_t q = 0; q + 4 <= count; q += 4) {
                     const uint32_t a = index(q), b = index(q + 1), c = index(q + 2), d = index(q + 3);
                     *out++ = a, *out++ = b, *out++ = c, *out++ = a, *out++ = c, *out++ = d;
                 }
-            } else {
-                for (uint32_t i = 0; i < count; ++i) out[i] = index(i);
+                break;
+            case Remap::line_loop:
+                for (uint32_t i = 0; i < count; ++i) *out++ = index(i);
+                if (count > 1) *out++ = index(0);
+                break;
+            case Remap::lines_adjacency:  // 0 1 2 3: the line 1-2
+                for (uint32_t q = 0; q + 4 <= count; q += 4) *out++ = index(q + 1), *out++ = index(q + 2);
+                break;
+            case Remap::line_strip_adjacency:  // the strip from the second vertex to the one before the last
+                for (uint32_t i = 1; i + 1 < count; ++i) *out++ = index(i);
+                break;
+            case Remap::triangles_adjacency:  // 0 1 2 3 4 5: the triangle 0-2-4
+                for (uint32_t q = 0; q + 6 <= count; q += 6) *out++ = index(q), *out++ = index(q + 2), *out++ = index(q + 4);
+                break;
+            case Remap::triangle_strip_adjacency:  // the strip of the even vertices
+                for (uint32_t i = 0; i < count; i += 2) *out++ = index(i);
+                break;
             }
             vkCmdBindIndexBuffer(cmd, u.buffer, u.offset, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmd, n, instances, 0, int32_t(base), 0);

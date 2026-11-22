@@ -153,6 +153,8 @@ void OSDynLoad_FindExport(rt::Cpu& c) {
     } else if (const rt::Native fn = rt::find_native(library.c_str(), name.c_str())) {
         address = rt::native_address(fn, name.c_str());
     } else {
+        // Said when it's looked up (calling it stops the program): what to provide next.
+        rt::log("OSDynLoad_FindExport: %s (%s) has no native code yet", name.c_str(), library.c_str());
         address = rt::missing_native_address(name + " (" + library + "), found with OSDynLoad_FindExport");
     }
     if (out) rt::poke32(out, address);
