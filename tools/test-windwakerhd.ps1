@@ -1,0 +1,34 @@
+# Test The Wind Waker HD: gets the latest code, builds what changed, plays the
+# game, and keeps the logs: build_<time>.txt, console_<time>.txt
+# and game_<time>.log in the "logs" folder beside the project's folder, which
+# opens when the game ends. "Test Wind Waker HD.bat" runs it: double-click.
+#
+# Keep this file ASCII-only and Windows PowerShell 5.1-compatible.
+$ErrorActionPreference = "Continue"
+$root = Split-Path -Parent $PSScriptRoot
+$logs = Join-Path (Split-Path -Parent $root) "logs"
+New-Item -ItemType Directory -Force $logs | Out-Null
+$stamp = Get-Date -Format "yyyy-MM-dd_HH-mm"
+$build = Join-Path $logs "build_$stamp.txt"
+$console = Join-Path $logs "console_$stamp.txt"
+$gameLog = Join-Path $logs "game_$stamp.log"
+
+Write-Host "Logs go to $logs" -ForegroundColor Cyan
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "build-windwakerhd.ps1") -Pull 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $build
+if ($LASTEXITCODE -ne 0) {
+    Write-Host ""
+    Write-Host "The build stopped. Send this file with a bug report: $build" -ForegroundColor Red
+    explorer $logs
+    exit 1
+}
+
+$exe = Join-Path $root "build-game\Release\windwakerhd.exe"
+$game = (Get-Content (Join-Path $root "build-game\game-path.txt") -Raw).Trim()
+Write-Host "Starting The Wind Waker HD (close its window when you're done)..." -ForegroundColor Cyan
+& $exe $game 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $console
+
+$log = Join-Path $env:LOCALAPPDATA "qilin\windwakerhd\windwakerhd.log"
+if (Test-Path $log) { Copy-Item $log $gameLog }
+Write-Host ""
+Write-Host "Done. Logs: $gameLog and $console" -ForegroundColor Green
+explorer $logs
