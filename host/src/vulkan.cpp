@@ -181,6 +181,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     vkGetPhysicalDeviceFeatures(g.physical, &have);
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
     f2.features.logicOp = have.logicOp;
+    f2.features.depthClamp = have.depthClamp;
+    g.depth_clamp = have.depthClamp;
     f2.features.wideLines = have.wideLines;
     f2.features.largePoints = have.largePoints;
     f2.features.samplerAnisotropy = have.samplerAnisotropy;

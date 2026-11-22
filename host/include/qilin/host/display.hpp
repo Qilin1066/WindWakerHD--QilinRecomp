@@ -104,6 +104,19 @@ public:
     // isn't over it. False when it isn't on that picture.
     bool mouse_on_inset(float& u, float& v) const;
     bool mouse_on_picture(float& u, float& v) const;
+    // The GamePad's own window: opened (if it isn't) at that size and title,
+    // or closed. Its picture is presented apart (present_second), fit to the
+    // window with black around, without waiting for the display; null shows
+    // black. Closing it by hand doesn't end the program: it's said once by
+    // second_window_close_requested, for the caller to close it. The mouse
+    // over it: mouse_on_second, as mouse_on_inset (and only while it has the
+    // mouse's focus). Nothing of this headless.
+    void open_second_window(const char* title, uint32_t width, uint32_t height);
+    void close_second_window();
+    bool second_window_open() const;
+    bool second_window_close_requested();
+    void present_second(const Drawn* picture);
+    bool mouse_on_second(float& u, float& v) const;
     // Show the last picture again (for a menu over a paused game). Not
     // counted in frame_times().
     void present_again();

@@ -619,9 +619,7 @@ void Menu::display_page() {
     int screen = int(s_.gamepad_screen);
     ImGui::RadioButton("In a corner", &screen, int(GamePadScreen::inset));
     ImGui::SameLine();
-    ImGui::BeginDisabled();  // a second window isn't made yet
-    ImGui::RadioButton("A window of its own (not yet)", &screen, int(GamePadScreen::window));
-    ImGui::EndDisabled();
+    ImGui::RadioButton("A window of its own", &screen, int(GamePadScreen::window));
     ImGui::SameLine();
     ImGui::RadioButton("Swapped in (Tab)", &screen, int(GamePadScreen::swap));
     ImGui::SameLine();

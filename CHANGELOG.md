@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+- Sound: each voice's low-pass and biquad filters (`AXSetVoiceLpf`, `AXSetVoiceBiquad` and their `...Coefs`), with the structures' layouts read from the game's own calls (`ax_dsp.hpp`; tested by `windwaker_ax_dsp_test`). The biquad's fixed-point format and the sign of its feedback are **unconfirmed** (2.14, added as stored); its output saturates, so a wrong guess can't run away.
+- The GamePad's screen in a window of its own (the settings' "The GamePad's screen"): a second window on the same GPU, presented without waiting for its display so the main window keeps its pace; the mouse over it is the touch screen; closing it puts the picture back in the corner. Written without a run: to be tried.
+- Graphics: logic operations (ROP3 codes as Vulkan's), and depth clamping where the game turns z clipping off; both in the pipeline's key.
+- Sound: the aux buses. Each voice's sends to aux A, B and C are mixed; each television bus with a callback (`AXRegisterAuxCallback`: the game's reverb and echo) has its mix passed to the callback and returned at the bus's volume (`AXSetAuxReturnVolume`). The callback's arguments (channel pointers, context, and the channel and sample counts) are read from what the game's callback does with them. Not yet heard: written without a run, to be listened to.
+
 ## [0.18.0] - 2026-11-22
 
 Into the game: from the title through Controller Selection, File Selection and naming Link, the prologue, and onto Outset Island.

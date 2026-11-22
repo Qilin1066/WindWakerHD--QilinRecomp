@@ -12,10 +12,18 @@
 // is a copy, heard nowhere yet); the mix goes to the host's audio
 // (set_audio_sink).
 //
-// Not yet (each logged once, so what's missing is heard and read): the aux
-// buses and their callbacks (the game's reverb and echo), the voice filters
-// (low-pass, biquad), the GamePad's own mix and its virtual surround, the
-// Wii Remote's speaker (there is none here).
+// Each voice goes through its low-pass and biquad filters (`ax_dsp.hpp`),
+// then into the main bus and the three aux buses (A, B, C). Each aux bus
+// with a callback (AXRegisterAuxCallback: the game's reverb and echo) has
+// its mix handed to the callback, which changes it in place; what comes
+// back joins the main mix at the bus's return volume. The callback's
+// arguments are read from what this game's callback does with them: the
+// channels' sample pointers (32-bit), the context, and {channels, samples
+// a channel}.
+//
+// Not yet (each logged once, so what's missing is heard and read): the
+// GamePad's own mix (and so its aux buses) and its virtual surround, the
+// Wii Remote's speaker (there is none here), volume ramps on the buses.
 //
 // Names, structure layouts and enum values are from wut's headers (zlib
 // licence) and the Wii's AX, whose documented structures it keeps. wut
@@ -35,6 +43,7 @@
 #include <string>
 #include <vector>
 
+#include "ax_dsp.hpp"
 #include "cafe.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/system.hpp"
@@ -73,6 +82,9 @@ struct Voice {
     uint16_t volume = 0x8000;  // 1.15
     int16_t delta = 0;
     float mix[2] = {0, 0};     // the main bus into left and right
+    float aux[3][2] = {};      // aux A, B and C into left and right
+    ax::Lpf lpf;
+    ax::Biquad biquad;
     // ADPCM
     int16_t coefs[16] = {};
     uint16_t pred_scale = 0;
@@ -94,6 +106,15 @@ uint32_t g_final_data = 0;                             // the callbacks' argumen
 std::atomic<int> g_user_protect{0};
 void (*g_sink)(const int16_t*, size_t, unsigned) = nullptr;
 std::set<std::string> g_logged;
+// The aux buses: each device's three, with a callback (0 if none), its
+// context, and the volume their result returns at (1.15).
+constexpr uint32_t kAuxBuses = 3;
+struct AuxBus {
+    uint32_t callback = 0, context = 0;
+    float return_volume = 1.0f;
+};
+std::array<std::array<AuxBus, kAuxBuses>, kDevices> g_aux{};
+uint32_t g_aux_data = 0;  // the aux callbacks' arguments and samples, in system memory
 
 void log_once(const char* what) {
     if (g_logged.insert(what).second) rt::log("AX: %s", what);
@@ -181,8 +202,10 @@ bool next_sample(Voice& v, int16_t& out) {
 
 // ---------------------------------------------------------------- the mixer
 
-void mix_frame(std::array<int32_t, kFrame * 2>& out) {
+using Bus = std::array<int32_t, kFrame * 2>;  // left and right, interleaved
+void mix_frame(Bus& out, std::array<Bus, kAuxBuses>& aux) {
     out.fill(0);
+    for (Bus& b : aux) b.fill(0);
     for (uint32_t i = 0; i < kVoices; ++i) {
         Voice& v = g_voices[i];
         if (!v.acquired || !v.playing || !v.data) continue;
@@ -194,9 +217,14 @@ void mix_frame(std::array<int32_t, kFrame * 2>& out) {
             const int32_t s = v.last[1] + ((v.last[0] - v.last[1]) * static_cast<int32_t>(v.frac >> 1) >> 15);
             const int32_t vol = std::clamp<int32_t>(v.volume + v.delta, 0, 0xFFFF);
             v.volume = static_cast<uint16_t>(vol);
-            const int32_t sv = s * vol >> 15;
+            const int32_t sv = v.biquad.run(v.lpf.run(s)) * vol >> 15;
             out[2 * k] += static_cast<int32_t>(sv * v.mix[0]);
             out[2 * k + 1] += static_cast<int32_t>(sv * v.mix[1]);
+            for (uint32_t b = 0; b < kAuxBuses; ++b) {
+                if (v.aux[b][0] == 0 && v.aux[b][1] == 0) continue;
+                aux[b][2 * k] += static_cast<int32_t>(sv * v.aux[b][0]);
+                aux[b][2 * k + 1] += static_cast<int32_t>(sv * v.aux[b][1]);
+            }
             v.frac += step16;
             while (v.frac >= 0x10000) {
                 v.frac -= 0x10000;
@@ -220,7 +248,8 @@ void ax_main(rt::Cpu& c, void*) {
     using namespace std::chrono;
     auto next = kernel::Clock::now();
     const auto period = duration_cast<kernel::Clock::duration>(duration<double>(double(kFrame) / kRate));
-    std::array<int32_t, kFrame * 2> mixed;
+    Bus mixed;
+    std::array<Bus, kAuxBuses> aux;
     std::array<int16_t, kFrame * 2> pcm;
     for (;;) {
         next += period;
@@ -236,10 +265,30 @@ void ax_main(rt::Cpu& c, void*) {
             rt::call(c, fn);
         }
         std::array<uint32_t, kDevices> final_mix;
+        std::array<AuxBus, kAuxBuses> tv_aux;
         {
             const std::lock_guard g(g_mutex);
-            mix_frame(mixed);
+            mix_frame(mixed, aux);
             final_mix = g_final_mix;
+            tv_aux = g_aux[0];
+        }
+        // The television's aux buses through the game's callbacks, then into the mix.
+        for (uint32_t b = 0; b < kAuxBuses; ++b) {
+            if (!tv_aux[b].callback) continue;
+            // The channel pointers (16 bytes), the counts (8), then the samples.
+            const uint32_t pointers = g_aux_data, info = g_aux_data + 0x10, samples = g_aux_data + 0x20;
+            for (uint32_t ch = 0; ch < kFinalChannels; ++ch) rt::poke32(pointers + 4 * ch, samples + ch * kFrame * 4);
+            rt::poke32(info, kFinalChannels);
+            rt::poke32(info + 4, kFrame);
+            for (uint32_t ch = 0; ch < kFinalChannels; ++ch)
+                for (uint32_t k = 0; k < kFrame; ++k) rt::poke32(samples + (ch * kFrame + k) * 4, static_cast<uint32_t>(aux[b][2 * k + ch]));
+            c.lr = 0;
+            c.r[3] = pointers, c.r[4] = tv_aux[b].context, c.r[5] = info;
+            rt::call(c, tv_aux[b].callback);
+            const float back = tv_aux[b].return_volume;
+            for (uint32_t ch = 0; ch < kFinalChannels; ++ch)
+                for (uint32_t k = 0; k < kFrame; ++k)
+                    mixed[2 * k + ch] += static_cast<int32_t>(static_cast<int32_t>(rt::peek32(samples + (ch * kFrame + k) * 4)) * back);
         }
         for (uint32_t device = kDevices; device-- > 0;) {  // the GamePad's first, so the television's is what's left
             if (!final_mix[device]) continue;
@@ -276,6 +325,7 @@ void start(rt::Cpu& c, uint32_t renderer) {
     g_input_rate = renderer == 0 ? 32000 : 48000;
     g_voice_base = kernel::system_alloc(kVoiceSize * kVoices, 8);
     g_final_data = kernel::system_alloc(0x20 + kFinalChannels * kFrame * 4, 32);
+    g_aux_data = kernel::system_alloc(0x20 + kFinalChannels * kFrame * 4, 32);
     std::memset(rt::guest_ptr(g_voice_base), 0, kVoiceSize * kVoices);
     for (uint32_t i = 0; i < kVoices; ++i) {
         g_voices[i] = Voice{};
@@ -519,18 +569,54 @@ void AXSetVoiceDeviceMix(rt::Cpu& c) {
     const float centre = bus(4, 0) * 0.7071f;
     v.mix[0] = std::min(bus(0, 0) + bus(2, 0) * 0.7071f + centre, 2.0f);
     v.mix[1] = std::min(bus(1, 0) + bus(3, 0) * 0.7071f + centre, 2.0f);
-    for (uint32_t ch = 0; ch < 6; ++ch)
-        for (uint32_t b = 1; b < 4; ++b)
-            if (bus(ch, b) != 0) log_once("aux sends (the game's reverb and echo) aren't mixed yet");
+    for (uint32_t b = 0; b < kAuxBuses; ++b) {
+        const float c4 = bus(4, b + 1) * 0.7071f;
+        v.aux[b][0] = std::min(bus(0, b + 1) + bus(2, b + 1) * 0.7071f + c4, 2.0f);
+        v.aux[b][1] = std::min(bus(1, b + 1) + bus(3, b + 1) * 0.7071f + c4, 2.0f);
+    }
     c.r[3] = kOk;
 }
 
 // ---------------------------------------------------------------- what's not here yet, said once
 
-void filters(rt::Cpu& c) {
-    log_once("voice filters (low-pass, biquad) aren't applied yet");
-    c.r[3] = kOk;
+// void AXSetVoiceLpf(AXVoice*, AXPBLPF*): on 0x0, yn1 0x2, a0 0x4, b0 0x6.
+void AXSetVoiceLpf(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    Voice& v = voice_of(c, c.r[3], "AXSetVoiceLpf");
+    const uint32_t a = c.r[4];
+    const uint16_t on = rt::peek16(a);
+    if (on > ax::kLpfOn) rt::fatal(&c, "AXSetVoiceLpf with on = %u, which isn't 0 or 1", on);
+    v.lpf.on = on == ax::kLpfOn;
+    v.lpf.y1 = static_cast<int16_t>(rt::peek16(a + 2));
+    v.lpf.a0 = rt::peek16(a + 4), v.lpf.b0 = rt::peek16(a + 6);
 }
+// void AXSetVoiceLpfCoefs(AXVoice*, uint16_t a0, uint16_t b0)
+void AXSetVoiceLpfCoefs(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    Voice& v = voice_of(c, c.r[3], "AXSetVoiceLpfCoefs");
+    v.lpf.a0 = c.r[4] & 0xFFFF, v.lpf.b0 = c.r[5] & 0xFFFF;
+}
+// void AXSetVoiceBiquad(AXVoice*, AXPBBIQUAD*): on 0x0, xn1, xn2, yn1, yn2, b0 0xA, b1, b2, a1, a2.
+void AXSetVoiceBiquad(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    Voice& v = voice_of(c, c.r[3], "AXSetVoiceBiquad");
+    const uint32_t a = c.r[4];
+    const uint16_t on = rt::peek16(a);
+    if (on != 0 && on != ax::kBiquadOn) rt::fatal(&c, "AXSetVoiceBiquad with on = %u, which isn't 0 or 2", on);
+    const auto s16 = [&](uint32_t off) { return static_cast<int32_t>(static_cast<int16_t>(rt::peek16(a + off))); };
+    v.biquad.on = on == ax::kBiquadOn;
+    v.biquad.x1 = s16(2), v.biquad.x2 = s16(4), v.biquad.y1 = s16(6), v.biquad.y2 = s16(8);
+    v.biquad.b0 = s16(10), v.biquad.b1 = s16(12), v.biquad.b2 = s16(14), v.biquad.a1 = s16(16), v.biquad.a2 = s16(18);
+}
+// void AXSetVoiceBiquadCoefs(AXVoice*, uint16_t b0, b1, b2, a1, a2)
+void AXSetVoiceBiquadCoefs(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    Voice& v = voice_of(c, c.r[3], "AXSetVoiceBiquadCoefs");
+    const auto s16 = [](uint32_t r) { return static_cast<int32_t>(static_cast<int16_t>(r & 0xFFFF)); };
+    v.biquad.b0 = s16(c.r[4]), v.biquad.b1 = s16(c.r[5]), v.biquad.b2 = s16(c.r[6]), v.biquad.a1 = s16(c.r[7]), v.biquad.a2 = s16(c.r[8]);
+}
+// The Wii Remote speaker's filter: there's no remote here.
+void remote_filter(rt::Cpu& c) { c.r[3] = kOk; }
 // void AXComputeLpfCoefs(uint16_t freq, uint16_t* a0, uint16_t* b0): a one-pole
 // low-pass at `freq` Hz, as the Wii's AX computes it (b0 = 1 - a0).
 void AXComputeLpfCoefs(rt::Cpu& c) {
@@ -539,8 +625,31 @@ void AXComputeLpfCoefs(rt::Cpu& c) {
     if (c.r[4]) rt::poke16(c.r[4], a0);
     if (c.r[5]) rt::poke16(c.r[5], static_cast<uint16_t>(32767 - a0));
 }
-void aux_callbacks(rt::Cpu& c) {
-    log_once("aux callbacks (the game's reverb and echo) aren't run yet");
+// AXResult AXRegisterAuxCallback(AXDeviceType, uint32_t id, uint32_t bus, AXAuxCallback, void* context):
+// bus 0-2 for aux A-C (read from the game's calls; wut leaves the middle two
+// unnamed). A callback of 0 removes it.
+void AXRegisterAuxCallback(rt::Cpu& c) {
+    const uint32_t device = c.r[3], id = c.r[4], bus = c.r[5];
+    if (device >= kDevices || bus >= kAuxBuses) {
+        c.r[3] = static_cast<uint32_t>(kInvalidDevice);
+        return;
+    }
+    if (id != 0) rt::fatal(&c, "AXRegisterAuxCallback for device %u's output %u: only output 0 is known", device, id);
+    if (device != 0 && c.r[6]) log_once("the GamePad's aux buses aren't run (its own mix isn't played)");
+    const std::lock_guard g(g_mutex);
+    g_aux[device][bus].callback = c.r[6];
+    g_aux[device][bus].context = c.r[7];
+    c.r[3] = kOk;
+}
+// AXResult AXSetAuxReturnVolume(AXDeviceType, uint32_t id, uint32_t bus, uint16_t volume): 1.15.
+void AXSetAuxReturnVolume(rt::Cpu& c) {
+    const uint32_t device = c.r[3], bus = c.r[5];
+    if (device >= kDevices || bus >= kAuxBuses) {
+        c.r[3] = static_cast<uint32_t>(kInvalidDevice);
+        return;
+    }
+    const std::lock_guard g(g_mutex);
+    g_aux[device][bus].return_volume = static_cast<float>(c.r[6] & 0xFFFF) / 32768.0f;
     c.r[3] = kOk;
 }
 // AXResult AXRegisterDeviceFinalMixCallback(AXDeviceType, AXDeviceFinalMixCallback): 0 removes it.
@@ -609,18 +718,18 @@ const rt::NativeEntry kAx[] = {
     {"snd_core", "AXSetVoiceSrcType", AXSetVoiceSrcType},
     {"snd_core", "AXSetVoiceVe", AXSetVoiceVe},
     {"snd_core", "AXSetVoiceDeviceMix", AXSetVoiceDeviceMix},
-    {"snd_core", "AXSetVoiceLpf", filters},
-    {"snd_core", "AXSetVoiceLpfCoefs", filters},
-    {"snd_core", "AXSetVoiceBiquad", filters},
-    {"snd_core", "AXSetVoiceBiquadCoefs", filters},
-    {"snd_core", "AXSetVoiceRmtIIR", filters},
-    {"snd_core", "AXSetVoiceRmtIIRCoefs", filters},
+    {"snd_core", "AXSetVoiceLpf", AXSetVoiceLpf},
+    {"snd_core", "AXSetVoiceLpfCoefs", AXSetVoiceLpfCoefs},
+    {"snd_core", "AXSetVoiceBiquad", AXSetVoiceBiquad},
+    {"snd_core", "AXSetVoiceBiquadCoefs", AXSetVoiceBiquadCoefs},
+    {"snd_core", "AXSetVoiceRmtIIR", remote_filter},
+    {"snd_core", "AXSetVoiceRmtIIRCoefs", remote_filter},
     {"snd_core", "AXSetVoiceRmtOn", nothing},
     {"snd_core", "AXSetVoiceMixerSelect", nothing},
     {"snd_core", "AXSetDefaultMixerSelect", ok},
     {"snd_core", "AXComputeLpfCoefs", AXComputeLpfCoefs},
-    {"snd_core", "AXRegisterAuxCallback", aux_callbacks},
-    {"snd_core", "AXSetAuxReturnVolume", ok},
+    {"snd_core", "AXRegisterAuxCallback", AXRegisterAuxCallback},
+    {"snd_core", "AXSetAuxReturnVolume", AXSetAuxReturnVolume},
     {"snd_core", "AXRegisterDeviceFinalMixCallback", AXRegisterDeviceFinalMixCallback},
     {"snd_core", "AXGetDeviceFinalMixCallback", AXGetDeviceFinalMixCallback},
     {"snd_core", "AXGetDeviceMode", AXGetDeviceMode},

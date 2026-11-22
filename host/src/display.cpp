@@ -184,6 +184,32 @@ struct Display::Impl {
     VkFormat pipeline_format = VK_FORMAT_UNDEFINED;
     VkPipeline pipelines[2] = {};  // by Look
 
+    // The GamePad's own window (open_second_window): a window, surface and
+    // swapchain of its own on the same device, drawn plainly (no CRT look),
+    // presented without waiting for the display so the main window's pace is
+    // its own. One present in flight (its fence).
+    struct Second {
+        SDL_Window* window = nullptr;
+        SDL_WindowID id = 0;
+        VkSurfaceKHR surface = VK_NULL_HANDLE;
+        VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkExtent2D extent{};
+        std::vector<VkImage> images;
+        std::vector<VkImageView> views;
+        std::vector<VkSemaphore> rendered;
+        VkSemaphore acquired = VK_NULL_HANDLE;
+        VkFence done = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;  // the plain look, for its format
+        VkFormat pipeline_format = VK_FORMAT_UNDEFINED;
+        bool need_rebuild = false;
+        bool close_requested = false;
+        float mouse_x = 0, mouse_y = 0;                    // its pixels
+        float pic_x = 0, pic_y = 0, pic_w = 0, pic_h = 0;  // the picture's place, last present
+    } pad_window;
+    VkDescriptorSet set3 = VK_NULL_HANDLE;  // the second window's picture
+
     // What was shown last, for present_again.
     Src last, last_second;
     bool last_had_second = false;
@@ -232,9 +258,9 @@ struct Display::Impl {
         pli.pushConstantRangeCount = 1;
         pli.pPushConstantRanges = &pr;
         check(vkCreatePipelineLayout(gpu.device, &pli, nullptr, &layout), "vkCreatePipelineLayout");
-        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpi.maxSets = 2;
+        dpi.maxSets = 3;
         dpi.poolSizeCount = 1;
         dpi.pPoolSizes = &size;
         check(vkCreateDescriptorPool(gpu.device, &dpi, nullptr, &dpool), "vkCreateDescriptorPool");
@@ -244,6 +270,7 @@ struct Display::Impl {
         ai.pSetLayouts = &set_layout;
         check(vkAllocateDescriptorSets(gpu.device, &ai, &set), "vkAllocateDescriptorSets");
         check(vkAllocateDescriptorSets(gpu.device, &ai, &set2), "vkAllocateDescriptorSets");
+        check(vkAllocateDescriptorSets(gpu.device, &ai, &set3), "vkAllocateDescriptorSets");
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
         sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -264,12 +291,18 @@ struct Display::Impl {
         if (format == pipeline_format) return;
         destroy_pipelines();
         pipeline_format = format;
+        const VkShaderModule frags[2] = {plain, crt};
+        for (int i = 0; i < 2; ++i) pipelines[i] = build_pipeline(format, frags[i]);
+    }
+    // One look's pipeline (`frag`) drawing into `format`.
+    VkPipeline build_pipeline(VkFormat format, VkShaderModule frag) {
         VkPipelineShaderStageCreateInfo stages[2]{{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                   {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
         stages[0].module = vert;
         stages[0].pName = "main";
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = frag;
         stages[1].pName = "main";
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -304,11 +337,236 @@ struct Display::Impl {
         pci.pColorBlendState = &cb;
         pci.pDynamicState = &ds;
         pci.layout = layout;
-        const VkShaderModule frags[2] = {plain, crt};
-        for (int i = 0; i < 2; ++i) {
-            stages[1].module = frags[i];
-            check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipelines[i]), "vkCreateGraphicsPipelines");
+        VkPipeline p;
+        check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &pci, nullptr, &p), "vkCreateGraphicsPipelines");
+        return p;
+    }
+
+    // ------------------------------------------------------------ the second window
+
+    void open_second(const char* title, uint32_t width, uint32_t height) {
+        if (pad_window.window || !window) return;
+        SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+        pad_window.window = SDL_CreateWindowWithProperties(props);
+        SDL_DestroyProperties(props);
+        if (!pad_window.window) die("can't open the GamePad's window: %s", SDL_GetError());
+        pad_window.id = SDL_GetWindowID(pad_window.window);
+        pad_window.surface = make_sdl_surface(gpu.instance, pad_window.window);
+        VkBool32 can_present = VK_FALSE;
+        check(vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, pad_window.surface, &can_present),
+              "vkGetPhysicalDeviceSurfaceSupportKHR");
+        if (!can_present) die("the GPU's queue can't present to the GamePad's window");
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(gpu.device, &cai, &pad_window.cmd), "vkAllocateCommandBuffers");
+        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        check(vkCreateSemaphore(gpu.device, &si, nullptr, &pad_window.acquired), "vkCreateSemaphore");
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        check(vkCreateFence(gpu.device, &fi, nullptr, &pad_window.done), "vkCreateFence");
+        build_second_swapchain();
+        say("the GamePad's screen: in a window of its own");
+    }
+
+    void destroy_second_views() {
+        for (VkImageView v : pad_window.views) vkDestroyImageView(gpu.device, v, nullptr);
+        pad_window.views.clear();
+    }
+
+    void close_second() {
+        if (!pad_window.window) return;
+        {
+            const std::lock_guard q(queue_mutex());
+            vkDeviceWaitIdle(gpu.device);
         }
+        destroy_second_views();
+        for (VkSemaphore s : pad_window.rendered) vkDestroySemaphore(gpu.device, s, nullptr);
+        if (pad_window.swapchain) vkDestroySwapchainKHR(gpu.device, pad_window.swapchain, nullptr);
+        if (pad_window.pipeline) vkDestroyPipeline(gpu.device, pad_window.pipeline, nullptr);
+        vkDestroySemaphore(gpu.device, pad_window.acquired, nullptr);
+        vkDestroyFence(gpu.device, pad_window.done, nullptr);
+        vkFreeCommandBuffers(gpu.device, pool, 1, &pad_window.cmd);
+        vkDestroySurfaceKHR(gpu.instance, pad_window.surface, nullptr);
+        SDL_DestroyWindow(pad_window.window);
+        pad_window = Second{};
+    }
+
+    void build_second_swapchain() {
+        Second& w = pad_window;
+        {
+            const std::lock_guard q(queue_mutex());
+            vkDeviceWaitIdle(gpu.device);
+        }
+        VkSurfaceCapabilitiesKHR caps;
+        check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, w.surface, &caps), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) die("the GamePad's window can't be drawn into");
+        int pw = 0, ph = 0;
+        SDL_GetWindowSizeInPixels(w.window, &pw, &ph);
+        w.extent = caps.currentExtent.width != 0xFFFFFFFFu ? caps.currentExtent
+                                                            : VkExtent2D{static_cast<uint32_t>(pw), static_cast<uint32_t>(ph)};
+        w.need_rebuild = false;
+        if (w.extent.width == 0 || w.extent.height == 0) return;  // minimised
+        uint32_t n = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, w.surface, &n, nullptr);
+        std::vector<VkSurfaceFormatKHR> formats(n);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, w.surface, &n, formats.data());
+        VkSurfaceFormatKHR chosen = formats.at(0);
+        for (const auto& f : formats)
+            if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+                f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+                chosen = f;
+        w.format = chosen.format;
+        need_format(gpu, w.format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the GamePad window's pixel format");
+        // Never waiting for its display: mailbox, else immediate, else FIFO after all.
+        uint32_t mn = 0;
+        vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, w.surface, &mn, nullptr);
+        std::vector<VkPresentModeKHR> modes(mn);
+        vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, w.surface, &mn, modes.data());
+        const auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
+        const VkPresentModeKHR mode = has(VK_PRESENT_MODE_MAILBOX_KHR)     ? VK_PRESENT_MODE_MAILBOX_KHR
+                                      : has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                                                                           : VK_PRESENT_MODE_FIFO_KHR;
+        VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        sci.surface = w.surface;
+        sci.minImageCount = std::min(caps.minImageCount + 1, caps.maxImageCount ? caps.maxImageCount : 8u);
+        sci.imageFormat = chosen.format;
+        sci.imageColorSpace = chosen.colorSpace;
+        sci.imageExtent = w.extent;
+        sci.imageArrayLayers = 1;
+        sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        sci.preTransform = caps.currentTransform;
+        sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        sci.presentMode = mode;
+        sci.clipped = VK_TRUE;
+        sci.oldSwapchain = w.swapchain;
+        VkSwapchainKHR next;
+        check(vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next), "vkCreateSwapchainKHR");
+        destroy_second_views();
+        if (w.swapchain) vkDestroySwapchainKHR(gpu.device, w.swapchain, nullptr);
+        w.swapchain = next;
+        vkGetSwapchainImagesKHR(gpu.device, w.swapchain, &n, nullptr);
+        w.images.resize(n);
+        vkGetSwapchainImagesKHR(gpu.device, w.swapchain, &n, w.images.data());
+        for (VkImage im : w.images) {
+            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vci.image = im;
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = w.format;
+            vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageView v;
+            check(vkCreateImageView(gpu.device, &vci, nullptr, &v), "vkCreateImageView");
+            w.views.push_back(v);
+        }
+        for (VkSemaphore s : w.rendered) vkDestroySemaphore(gpu.device, s, nullptr);
+        w.rendered.resize(n);
+        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (auto& sem : w.rendered) check(vkCreateSemaphore(gpu.device, &si, nullptr, &sem), "vkCreateSemaphore");
+        if (w.pipeline_format != w.format) {
+            if (w.pipeline) vkDestroyPipeline(gpu.device, w.pipeline, nullptr);
+            w.pipeline = build_pipeline(w.format, plain);
+            w.pipeline_format = w.format;
+        }
+    }
+
+    // The GamePad's picture in its window (fit, black around); black if none.
+    void show_second(const Src* pic) {
+        Second& w = pad_window;
+        if (!w.window) return;
+        check(vkWaitForFences(gpu.device, 1, &w.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        if (w.need_rebuild) build_second_swapchain();
+        if (w.extent.width == 0) return;  // minimised
+        uint32_t index = 0;
+        const VkResult r = vkAcquireNextImageKHR(gpu.device, w.swapchain, UINT64_MAX, w.acquired, VK_NULL_HANDLE, &index);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            w.need_rebuild = true;
+            return;
+        }
+        if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
+        if (pic) {
+            const VkDescriptorImageInfo ii{linear, pic->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            wr.dstSet = set3;
+            wr.descriptorCount = 1;
+            wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wr.pImageInfo = &ii;
+            vkUpdateDescriptorSets(gpu.device, 1, &wr, 0, nullptr);
+        }
+        check(vkResetFences(gpu.device, 1, &w.done), "vkResetFences");
+        check(vkResetCommandBuffer(w.cmd, 0), "vkResetCommandBuffer");
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(w.cmd, &bi), "vkBeginCommandBuffer");
+        if (pic) transition(w.cmd, pic->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        transition(w.cmd, w.images[index], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color.imageView = w.views[index];
+        color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        color.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, w.extent};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &color;
+        vkCmdBeginRendering(w.cmd, &ri);
+        w.pic_w = w.pic_h = 0;
+        if (pic) {
+            // Fit, whatever the scaling setting: the GamePad's picture is small.
+            const float W = float(w.extent.width), H = float(w.extent.height);
+            float pw = W, ph = W / pic->aspect;
+            if (ph > H) ph = H, pw = H * pic->aspect;
+            w.pic_x = std::round((W - pw) / 2), w.pic_y = std::round((H - ph) / 2), w.pic_w = std::round(pw), w.pic_h = std::round(ph);
+            const VkViewport vp{w.pic_x, w.pic_y, w.pic_w, w.pic_h, 0, 1};
+            const VkRect2D whole{{0, 0}, w.extent};
+            vkCmdSetViewport(w.cmd, 0, 1, &vp);
+            vkCmdSetScissor(w.cmd, 0, 1, &whole);
+            vkCmdBindPipeline(w.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, w.pipeline);
+            vkCmdBindDescriptorSets(w.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set3, 0, nullptr);
+            const Push p{{vp.width, vp.height}, 0, 0};
+            vkCmdPushConstants(w.cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+            vkCmdDraw(w.cmd, 3, 1, 0, 0);
+        }
+        vkCmdEndRendering(w.cmd);
+        transition(w.cmd, w.images[index], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        if (pic) transition(w.cmd, pic->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        check(vkEndCommandBuffer(w.cmd), "vkEndCommandBuffer");
+        VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        cbi.commandBuffer = w.cmd;
+        VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        wait.semaphore = w.acquired;
+        wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        signal.semaphore = w.rendered[index];
+        signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        si.commandBufferInfoCount = 1;
+        si.pCommandBufferInfos = &cbi;
+        si.waitSemaphoreInfoCount = 1;
+        si.pWaitSemaphoreInfos = &wait;
+        si.signalSemaphoreInfoCount = 1;
+        si.pSignalSemaphoreInfos = &signal;
+        VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &w.rendered[index];
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &w.swapchain;
+        pi.pImageIndices = &index;
+        VkResult pr;
+        {
+            const std::lock_guard q(queue_mutex());
+            check(vkQueueSubmit2(gpu.queue, 1, &si, w.done), "vkQueueSubmit2");
+            pr = vkQueuePresentKHR(gpu.queue, &pi);
+        }
+        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) w.need_rebuild = true;
+        else check(pr, "vkQueuePresentKHR");
     }
 
     void destroy_views() {
@@ -543,6 +801,7 @@ Display::~Display() {
             const std::lock_guard q(queue_mutex());
             vkDeviceWaitIdle(d.gpu.device);
         }
+        d.close_second();
         d.staging.destroy(d.gpu);
         d.frame.destroy(d.gpu);
         d.staging2.destroy(d.gpu);
@@ -577,6 +836,22 @@ bool Display::poll() {
     d.moved = false;
     d.mouse_dx = d.mouse_dy = 0;
     while (SDL_PollEvent(&e)) {
+        // The GamePad's window: closing it, resizing it and the mouse over it
+        // are its own (the main window's picture and the menu don't see them).
+        if (d.pad_window.window && e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST && e.window.windowID == d.pad_window.id) {
+            if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) d.pad_window.close_requested = true;
+            if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) d.pad_window.need_rebuild = true;
+            continue;
+        }
+        if (d.pad_window.window && e.type == SDL_EVENT_MOUSE_MOTION && e.motion.windowID == d.pad_window.id) {
+            const float density = SDL_GetWindowPixelDensity(d.pad_window.window);
+            d.pad_window.mouse_x = e.motion.x * density;
+            d.pad_window.mouse_y = e.motion.y * density;
+            continue;
+        }
+        if (d.pad_window.window && (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+            e.button.windowID == d.pad_window.id)
+            continue;
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) d.need_rebuild = true;
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
@@ -850,6 +1125,29 @@ void Display::present_images(const Drawn& main, const Drawn& second) {
 }
 
 void Display::set_inset(float fraction) { impl_->inset_fraction = fraction; }
+
+void Display::open_second_window(const char* title, uint32_t width, uint32_t height) { impl_->open_second(title, width, height); }
+void Display::close_second_window() { impl_->close_second(); }
+bool Display::second_window_open() const { return impl_->pad_window.window != nullptr; }
+bool Display::second_window_close_requested() {
+    const bool r = impl_->pad_window.close_requested;
+    impl_->pad_window.close_requested = false;
+    return r;
+}
+void Display::present_second(const Drawn* picture) {
+    Impl& d = *impl_;
+    if (!picture || !picture->image) {
+        d.show_second(nullptr);
+        return;
+    }
+    const Impl::Src s{picture->image, picture->view, picture->width, picture->height, picture->aspect, picture->lines};
+    d.show_second(&s);
+}
+bool Display::mouse_on_second(float& u, float& v) const {
+    const Impl& d = *impl_;
+    if (!d.pad_window.window || SDL_GetMouseFocus() != d.pad_window.window) return false;
+    return point_in({d.pad_window.pic_x, d.pad_window.pic_y, d.pad_window.pic_w, d.pad_window.pic_h}, d.pad_window.mouse_x, d.pad_window.mouse_y, u, v);
+}
 
 bool Display::mouse_on_inset(float& u, float& v) const {
     const Impl& d = *impl_;
