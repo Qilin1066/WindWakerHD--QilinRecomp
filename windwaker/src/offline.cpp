@@ -179,11 +179,37 @@ void SwkbdAppearInputForm(rt::Cpu& c) {
     rt::log("swkbd: the game asks for text (up to %u characters): on the keyboard, Enter to finish", max);
     c.r[3] = 1;
 }
+void log_receiver(const char* what, uint32_t r) {
+    rt::log("swkbd: %s: receiver %08X %08X %08X %08X %08X %08X", what, rt::peek32(r), rt::peek32(r + 4), rt::peek32(r + 8),
+            rt::peek32(r + 12), rt::peek32(r + 16), rt::peek32(r + 20));
+}
+// The keyboard alone (AppearKeyboard): the game draws the text itself, from
+// the buffer its ReceiverArg names (0x04: UTF-16, 0x08: its size in units,
+// the terminator's included). The keyboard writes the text there each Calc.
+uint32_t g_receiver_text = 0, g_receiver_units = 0;
 void SwkbdAppearKeyboard(rt::Cpu& c) {
-    keyboard::open("", "", kTextUnits, false);
+    const uint32_t r = c.r[3] + 0xA8;
+    log_receiver("the keyboard alone", r);
+    if (const uint32_t obj = rt::peek32(r); obj && rt::mapped(obj, 4)) {
+        const uint32_t vt = rt::peek32(obj);
+        if (rt::mapped(vt, 64))
+            rt::log("swkbd: receiver %08X, its table %08X: %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X", obj, vt,
+                    rt::peek32(vt), rt::peek32(vt + 4), rt::peek32(vt + 8), rt::peek32(vt + 12), rt::peek32(vt + 16), rt::peek32(vt + 20),
+                    rt::peek32(vt + 24), rt::peek32(vt + 28), rt::peek32(vt + 32), rt::peek32(vt + 36), rt::peek32(vt + 40),
+                    rt::peek32(vt + 44));
+    }
+    g_receiver_text = rt::peek32(r + 4), g_receiver_units = rt::peek32(r + 8);
+    const bool buffer = g_receiver_text && g_receiver_units > 1 && g_receiver_units <= kTextUnits &&
+                        rt::mapped(g_receiver_text, 2 * g_receiver_units);
+    if (!buffer) g_receiver_text = g_receiver_units = 0;
+    keyboard::open(buffer ? keyboard::from_guest_utf16(g_receiver_text, g_receiver_units) : "", "", buffer ? g_receiver_units - 1 : kTextUnits, false);
     c.r[3] = 1;
 }
+void SwkbdCalc(rt::Cpu&) {
+    if (g_receiver_text && keyboard::current().open) keyboard::to_guest_utf16(keyboard::text(), g_receiver_text, g_receiver_units - 1);
+}
 void SwkbdDisappear(rt::Cpu& c) {
+    g_receiver_text = g_receiver_units = 0;
     keyboard::close();
     c.r[3] = 1;
 }
@@ -331,7 +357,7 @@ const rt::NativeEntry kOffline[] = {
 
     {"swkbd", "SwkbdCreate__3RplFPUcQ3_2nn5swkbd10RegionTypeUiP8FSClient", one},
     {"swkbd", "SwkbdDestroy__3RplFv", nothing},
-    {"swkbd", "SwkbdCalc__3RplFRCQ3_2nn5swkbd14ControllerInfo", nothing},
+    {"swkbd", "SwkbdCalc__3RplFRCQ3_2nn5swkbd14ControllerInfo", SwkbdCalc},
     {"swkbd", "SwkbdCalcSubThreadFont__3RplFv", nothing},
     {"swkbd", "SwkbdCalcSubThreadPredict__3RplFv", nothing},
     {"swkbd", "SwkbdIsNeedCalcSubThreadFont__3RplFv", zero},
@@ -360,7 +386,7 @@ const rt::NativeEntry kOffline[] = {
     {"swkbd", "SwkbdSetControllerRemo__3RplFQ3_2nn5swkbd14ControllerType", nothing},
     {"swkbd", "SwkbdSetCursorPos__3RplFi", nothing},
     {"swkbd", "SwkbdSetEnableOkButton__3RplFb", nothing},
-    {"swkbd", "SwkbdSetReceiver__3RplFRCQ3_2nn5swkbd11ReceiverArg", nothing},
+    {"swkbd", "SwkbdSetReceiver__3RplFRCQ3_2nn5swkbd11ReceiverArg", [](rt::Cpu& c) { log_receiver("SetReceiver", c.r[3]); }},
     {"swkbd", "SwkbdSetSelectFrom__3RplFi", nothing},
     {"swkbd", "SwkbdSetUserControllerEventObj__3RplFPQ3_2nn5swkbd19IControllerEventObj", nothing},
     {"swkbd", "SwkbdSetUserSoundObj__3RplFPQ3_2nn5swkbd9ISoundObj", nothing},

@@ -72,7 +72,8 @@ struct State {
     std::mutex exports_mutex;  // all_data's cells
     std::vector<Range> ranges;    // what map() has backed, sorted, merged
     std::mutex ranges_mutex;
-    bool trace = false;           // QILIN_TRACE=1: log every call into a native function
+    bool trace = false;           // QILIN_TRACE=1: log every call into a native function; =<library>: that library's
+    std::string trace_library;
 };
 State* g = nullptr;
 std::string g_name = "qilin";
@@ -120,7 +121,7 @@ void on_replaced(Cpu& c, uint32_t f) {
     const Native fn = g->natives[static_cast<size_t>(e - g->program.imports.data())];
     if (!fn) [[unlikely]]
         fatal(&c, "no native code yet for %s (%s), called from %08X", e->name, e->library, c.lr);
-    if (g->trace) [[unlikely]]
+    if (g->trace && (g->trace_library.empty() || g->trace_library == e->library)) [[unlikely]]
         emit("trace: %s (r3=%08X r4=%08X r5=%08X) from %08X\n", e->name, c.r[3], c.r[4], c.r[5], c.lr);
     if (g_before) g_before(c);
     fn(c);
@@ -175,7 +176,8 @@ void init(const Program& program) {
         g_import_addresses[g_import_address_count++] = {e.address, e.address};  // its slot, until provided elsewhere
     }
     const char* t = std::getenv("QILIN_TRACE");
-    g->trace = t && *t && *t != '0';
+    g->trace = t && *t && std::strcmp(t, "0") != 0;
+    g->trace_library = g->trace && std::strcmp(t, "1") != 0 ? t : "";
     if (!g->memory.reserve()) fatal(nullptr, "cannot reserve 4 GB of address space for the guest");
     for (size_t i = 1; i < program.functions.size(); ++i)
         if (program.functions[i - 1].address >= program.functions[i].address) fatal(nullptr, "function table isn't sorted");
