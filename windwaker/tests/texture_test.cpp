@@ -42,7 +42,7 @@ int main() {
     // index 1 (0), texel 2 index 2 (6/7 of 255: 218), texel 3 index 4 (4/7: 145).
     {
         const uint32_t bits = 0 | 1u << 3 | 2u << 6 | 4u << 9;
-        const uint8_t block[8] = {255, 0, uint8_t(bits), uint8_t(bits >> 8), 0, 0, 0, 0};
+        const uint8_t block[8] = {255, 0, uint8_t(bits & 0xFF), uint8_t((bits >> 8) & 0xFF), 0, 0, 0, 0};
         uint8_t r[16];
         decode_bc4(block, r, false);
         expect(r[0] == 255 && r[1] == 0 && r[2] == 218 && r[3] == 145, "BC4 eight-value mode");
