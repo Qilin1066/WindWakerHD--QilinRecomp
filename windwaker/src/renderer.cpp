@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -1096,7 +1097,8 @@ struct Renderer::Impl {
                 vs_to[loc] = spare++;
             }
         }
-        const VkShaderModule vs = make_module(relocate(*vsm.words, false, vs_to)), ps = make_module(relocate(*psm.words, true, ps_to));
+        const std::vector<uint32_t> vs_words = relocate(*vsm.words, false, vs_to), ps_words = relocate(*psm.words, true, ps_to);
+        const VkShaderModule vs = make_module(vs_words), ps = make_module(ps_words);
         const VkPipelineShaderStageCreateInfo stages[2] = {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr},
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps, "main", nullptr}};
@@ -1177,10 +1179,30 @@ struct Renderer::Impl {
         gp.pColorBlendState = &cb;
         gp.pDynamicState = &dy;
         gp.layout = layout_;
-        VkPipeline p;
-        check(vkCreateGraphicsPipelines(gpu.device, cache, 1, &gp, nullptr, &p), "vkCreateGraphicsPipelines");
+        VkPipeline p = VK_NULL_HANDLE;
+        const VkResult made = vkCreateGraphicsPipelines(gpu.device, cache, 1, &gp, nullptr, &p);
         vkDestroyShaderModule(gpu.device, vs, nullptr);
         vkDestroyShaderModule(gpu.device, ps, nullptr);
+        if (made != VK_SUCCESS) {
+            // The driver couldn't compile this pair (NVIDIA's compiler has
+            // refused one the validator and lavapipe accept): said loudly,
+            // with the two modules written beside the pipeline cache for a
+            // look, and the draws that need it skipped rather than the game
+            // stopped.
+            p = VK_NULL_HANDLE;
+            const std::filesystem::path dir = std::filesystem::path(cache_file).parent_path();
+            const std::string stem = std::format("failed_{:016x}_{:016x}", vsm.key, psm.key);
+            auto write = [&](const std::vector<uint32_t>& w, const char* ext) {
+                std::ofstream f(dir / (stem + ext), std::ios::binary);
+                f.write(reinterpret_cast<const char*>(w.data()), static_cast<std::streamsize>(w.size() * 4));
+            };
+            write(vs_words, ".vs.spv");
+            write(ps_words, ".ps.spv");
+            rt::log("renderer: the GPU's driver couldn't make the pipeline for vertex shader %016llx and pixel shader %016llx "
+                    "(VkResult %d): its draws are skipped; the shaders are in %s (send them to Claude)",
+                    static_cast<unsigned long long>(vsm.key), static_cast<unsigned long long>(psm.key), static_cast<int>(made),
+                    (dir / (stem + ".*.spv")).string().c_str());
+        }
         pipelines.emplace(std::move(key), p);
         return p;
     }
@@ -1794,6 +1816,10 @@ struct Renderer::Impl {
             pass = {true, views, depth_view, stencil, width, height};
         }
         const VkPipeline p = pipeline(vs, ps, topology_class, formats, used, depth_format, stencil, samples);
+        if (!p) {  // the driver couldn't make it (logged once, in pipeline())
+            ++skipped;
+            return;
+        }
         if (p != bound) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
             bound = p;
