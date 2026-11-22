@@ -72,8 +72,11 @@ constexpr const char* kTexNames[32] = {
     "SAMPLE_C_G_LB", "SAMPLE_C_G_LZ",
 };
 
-// The transcendental unit's own instructions (it alone runs them).
-bool trans_only(const Alu& a) { return !a.op3 && a.inst >= 96 && a.inst <= 121; }
+// The transcendental unit's own instructions (it alone runs them): OP2
+// 96-121 but for the integer shifts (ASHR_INT, LSHR_INT, LSHL_INT, 112-114),
+// which R700-class chips such as Latte run on the vector units too (the
+// game's shaders read a shift's result as PV in the next group).
+bool trans_only(const Alu& a) { return !a.op3 && a.inst >= 96 && a.inst <= 121 && (a.inst < 112 || a.inst > 114); }
 
 Cf decode_cf(uint32_t w0, uint32_t w1) {
     Cf c;
