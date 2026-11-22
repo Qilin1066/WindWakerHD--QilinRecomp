@@ -142,3 +142,9 @@ The C programs are committed as RPX files (`windwaker/tests/programs/`) beside t
 ## Next
 
 In the order the game will ask for them (each stop names the next): the rest of the start-up code's needs (thread-local storage for the Green Hills compiler's runtime, and whatever the first run names), then `gx2` and `sndcore2`. The design decisions are in `roadmap-and-design-targets.md`.
+
+## Patches (changes to the game's own code)
+
+`recomp/src/patches.cpp` holds instruction patches, applied to the executable's image as the tools load it (so the analysis and the lifted code both see them): each names the build (the RPX's SHA-256), the address, the word it expects there (a mismatch stops the tools, naming the patch) and the word it puts in. Only for behaviour the owner chose that the game doesn't offer as a setting:
+
+- **No dynamic resolution** (the owner, 2026-11-22: "I don't want ANY dynamic resolution"). The game's 3D layers have a dynamic-resolution flag (+0x1670), set at the layer's set-up (`fn_02729D64`, `li r0,1` at 0x02729E64); with it set, each frame (`fn_0272AA80`) compares the layer's measured GPU time with two limits and moves between 1920x1080 and 1280x720 (and the title started at the smaller size). The patch makes it `li r0,0`: the layers are 1920x1080 always, the console's native resolution (the title's light buffers 960x540, as Cemu's resolution pack has them). Found by tracing the 1280x720 render targets back to the floats at the layer's +0x738.

@@ -50,6 +50,7 @@
 #include "cfg.hpp"
 #include "decoder.hpp"
 #include "image.hpp"
+#include "patches.hpp"
 #include "latte.hpp"
 #include "latte_spirv.hpp"
 #include "lift.hpp"
@@ -273,8 +274,12 @@ int cmd_profile(const Args& a) {
 Image load_image(const Args& a) {
     const Rpx rpx = load_game(a);
     try {
-        return Image(rpx);
+        Image image(rpx);
+        apply_patches(image);
+        return image;
     } catch (const ImageError& e) {
+        throw Failure{std::format("{}: {}", a.input, e.what())};
+    } catch (const std::runtime_error& e) {
         throw Failure{std::format("{}: {}", a.input, e.what())};
     }
 }
