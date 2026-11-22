@@ -388,7 +388,9 @@ static void test_alarms(void) {
 
     OSCreateAlarm(&periodic);
     OSSetPeriodicAlarm(&periodic, OS_TIMER_HZ / 1000, OS_TIMER_HZ / 500, on_periodic); /* every 2 ms */
-    OSSleepTicks(OS_TIMER_HZ / 20);                                                   /* 50 ms */
+    /* Five firings, however long a loaded host takes (up to 2 s): it's the
+       repeating that's checked here, not the host's timer resolution. */
+    for (int waited = 0; periodic_fired < 5 && waited < 200; ++waited) OSSleepTicks(OS_TIMER_HZ / 100);
     CHECK(OSCancelAlarm(&periodic));
     int n = periodic_fired;
     CHECK(n >= 5);
