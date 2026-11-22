@@ -74,6 +74,7 @@ struct Voice {
     uint32_t priority = 0, callback_ex = 0, context = 0;
     uint16_t format = kPcm16;
     bool loop = false;
+    bool stream = false;  // AXSetVoiceType's stream type: a loop keeps the decoder's history
     uint32_t loop_offset = 0, end_offset = 0, current = 0;  // samples (ADPCM: nibbles), from data
     uint32_t data = 0;
     uint32_t ratio = 0x10000;  // 16.16
@@ -147,12 +148,24 @@ void publish(uint32_t i) {
 // The next sample of a voice, advancing it; false when it has ended.
 bool next_sample(Voice& v, int16_t& out) {
     for (;;) {
-        if (v.current > v.end_offset) {
+        // Past the end: a looping voice goes on from its loop offset. Only
+        // when the sample just played was the end's, as the DSP compares
+        // the offset with the end's for equality: a stream that chains its
+        // blocks (this game's music) points the loop offset at the next
+        // block, beyond the end, and moves the end there once the voice has
+        // jumped. Comparing with ">" jumped again on every sample after the
+        // jump until the end moved: a stutter at every block (about every
+        // half second), the "tapping" heard on the owner's PC.
+        if (v.loop ? v.current == v.end_offset + 1 : v.current > v.end_offset) {
             if (!v.loop) return false;
             v.current = v.loop_offset;
             if (v.format == kAdpcm) {
-                v.pred_scale = v.loop_pred_scale;
-                v.hist[0] = v.loop_hist[0], v.hist[1] = v.loop_hist[1];
+                if (v.stream) {
+                    v.pred_scale = rt::peek8(v.data + (v.current & ~15u) / 2);
+                } else {
+                    v.pred_scale = v.loop_pred_scale;
+                    v.hist[0] = v.loop_hist[0], v.hist[1] = v.loop_hist[1];
+                }
             }
             ++v.loops;
         }
@@ -322,7 +335,13 @@ void ax_main(rt::Cpu& c, void*) {
 void start(rt::Cpu& c, uint32_t renderer) {
     const std::lock_guard g(g_mutex);
     if (g_initialised) return;
-    g_input_rate = renderer == 0 ? 32000 : 48000;
+    // A voice's rate (its SRC ratio) is against 32 kHz whichever renderer
+    // mixes: the game plays its 32,000 Hz music streams (the .bfstm files'
+    // headers) at a ratio of exactly 1.0 with the 48 kHz renderer. Against
+    // 48 kHz everything played half as fast again. (The renderer is the
+    // mix's own rate, 48 kHz here either way.)
+    (void)renderer;
+    g_input_rate = 32000;
     g_voice_base = kernel::system_alloc(kVoiceSize * kVoices, 8);
     g_final_data = kernel::system_alloc(0x20 + kFinalChannels * kFrame * 4, 32);
     g_aux_data = kernel::system_alloc(0x20 + kFinalChannels * kFrame * 4, 32);
@@ -333,7 +352,7 @@ void start(rt::Cpu& c, uint32_t renderer) {
     }
     g_initialised = true;
     kernel::create_system_thread("AX", 0, kernel::kAffinityAny, ax_main, nullptr, 64 * 1024);
-    rt::log("AX: started (voices at %u Hz, mixed at 48 kHz in 3 ms frames)", g_input_rate);
+    rt::log("AX: started (voices' rates against %u Hz, mixed at 48 kHz in 3 ms frames)", g_input_rate);
     (void)c;
 }
 
@@ -433,7 +452,14 @@ void AXSetVoiceState(rt::Cpu& c) {
     v.playing = c.r[4] != 0;
     publish((c.r[3] - g_voice_base) / kVoiceSize);
 }
-void AXSetVoiceType(rt::Cpu&) {}  // streamed or not: the mix is the same
+// void AXSetVoiceType(AXVoice*, type): 1 is a stream, whose ADPCM goes on
+// across a loop with the history it has (the blocks are one stream), the
+// predictor and scale from the frame it jumps to; any other type takes the
+// loop's own context (AXSetVoiceAdpcmLoop).
+void AXSetVoiceType(rt::Cpu& c) {
+    const std::lock_guard g(g_mutex);
+    voice_of(c, c.r[3], "AXSetVoiceType").stream = c.r[4] == 1;
+}
 
 // void AXSetVoiceOffsets(AXVoice*, AXVoiceOffsets*)
 void AXSetVoiceOffsets(rt::Cpu& c) {
