@@ -56,7 +56,10 @@ void put_touch(uint32_t a, const GamePadInput& in) {
     rt::poke16(a + 0, in.touched ? raw(in.touch_x) : 0);
     rt::poke16(a + 2, in.touched ? raw(in.touch_y) : 0);
     rt::poke16(a + 4, in.touched ? 1 : 0);
-    rt::poke16(a + 6, 0);  // both coordinates valid
+    // Validity: 0 both coordinates valid, 3 neither. Untouched, the console
+    // reports neither valid, and the game goes by this, not by `touched`:
+    // with 0 it saw a finger held at the corner, and its menus took no buttons.
+    rt::poke16(a + 6, in.touched ? 0 : 3);
 }
 
 // int32_t VPADRead(VPADChan, VPADStatus* buffers, uint32_t count, VPADReadError* error):
