@@ -96,13 +96,18 @@ NativeHook g_before = nullptr, g_after = nullptr;
 struct NativeSlot {
     std::atomic<Native> fn{nullptr};
     const char* name = nullptr;
+    bool missing = false;  // missing_native_address's: a function the runtime has no code for
 };
 NativeSlot g_native_slots[(kNativeEnd - kNativeBase) / 8];
 std::atomic<uint32_t> g_native_count{0};
 std::mutex g_native_mutex;
 std::deque<std::string> g_missing_names;  // the names of missing_native_address's slots
-// Stands for a function the runtime lacks (never called: the caller stops first).
-void missing_native(Cpu&) {}
+// Stands for a function the runtime lacks (never called: the caller stops
+// first). The slot's own flag says a function is missing, not this
+// function's address: Visual Studio's linker folds identical functions
+// together (/OPT:ICF), and an empty body here was the same function as every
+// native that does nothing, so those stopped the game as missing.
+void missing_native(Cpu& c) { fatal(&c, "a function the runtime has no code for was called (from %08X)", c.lr); }
 
 // Whether QILIN_TRACE's text picks this function (functions found by
 // OSDynLoad have a name and no library; one native shared by several
@@ -123,7 +128,7 @@ void call_native_address(Cpu& c, uint32_t address) {
                           ? g_native_slots[i].fn.load(std::memory_order_acquire)
                           : nullptr;
     if (!fn) fatal(&c, "call to %08X, in the runtime's native range but not one of its functions (from %08X)", address, c.lr);
-    if (fn == missing_native) fatal(&c, "no native code yet for %s, called from %08X", g_native_slots[i].name, c.lr);
+    if (g_native_slots[i].missing) fatal(&c, "no native code yet for %s, called from %08X", g_native_slots[i].name, c.lr);
     if (g->trace && traced("", g_native_slots[i].name)) [[unlikely]]
         emit("trace: %s (r3=%08X r4=%08X r5=%08X) from %08X\n", g_native_slots[i].name, c.r[3], c.r[4], c.r[5], c.lr);
     if (g_before) g_before(c);
@@ -340,7 +345,7 @@ uint32_t native_address(Native fn, const char* name) {
     const std::lock_guard lock(g_native_mutex);
     const uint32_t n = g_native_count.load(std::memory_order_relaxed);
     for (uint32_t i = 0; i < n; ++i)
-        if (g_native_slots[i].fn.load(std::memory_order_relaxed) == fn) return kNativeBase + 8 * i;
+        if (!g_native_slots[i].missing && g_native_slots[i].fn.load(std::memory_order_relaxed) == fn) return kNativeBase + 8 * i;
     if (n == std::size(g_native_slots)) fatal(nullptr, "more than %zu native function addresses", std::size(g_native_slots));
     g_native_slots[n].name = name;
     g_native_slots[n].fn.store(fn, std::memory_order_release);
@@ -352,10 +357,11 @@ uint32_t missing_native_address(const std::string& what) {
     const std::lock_guard lock(g_native_mutex);
     const uint32_t n = g_native_count.load(std::memory_order_relaxed);
     for (uint32_t i = 0; i < n; ++i)
-        if (g_native_slots[i].fn.load(std::memory_order_relaxed) == missing_native && what == g_native_slots[i].name)
+        if (g_native_slots[i].missing && what == g_native_slots[i].name)
             return kNativeBase + 8 * i;
     if (n == std::size(g_native_slots)) fatal(nullptr, "more than %zu native function addresses", std::size(g_native_slots));
     g_native_slots[n].name = g_missing_names.emplace_back(what).c_str();
+    g_native_slots[n].missing = true;
     g_native_slots[n].fn.store(missing_native, std::memory_order_release);
     g_native_count.store(n + 1, std::memory_order_release);
     return kNativeBase + 8 * n;
