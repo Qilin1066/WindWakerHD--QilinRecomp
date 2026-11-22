@@ -97,7 +97,8 @@ struct Voice {
 
 std::mutex g_mutex;
 bool g_initialised = false;
-uint32_t g_input_rate = kRate;
+uint32_t g_input_rate = kRate;        // the renderer's rate, as AXGetInputSamplesPerSec reports it
+constexpr uint32_t kRatioRate = 32000;  // what a voice's SRC ratio is against (start's note)
 uint32_t g_voice_base = 0;  // the AXVoice structures, in system memory
 std::array<Voice, kVoices> g_voices;
 std::vector<uint32_t> g_frame_callbacks;
@@ -222,7 +223,7 @@ void mix_frame(Bus& out, std::array<Bus, kAuxBuses>& aux) {
     for (uint32_t i = 0; i < kVoices; ++i) {
         Voice& v = g_voices[i];
         if (!v.acquired || !v.playing || !v.data) continue;
-        const double step = static_cast<double>(v.ratio) / 65536.0 * g_input_rate / kRate;
+        const double step = static_cast<double>(v.ratio) / 65536.0 * kRatioRate / kRate;
         const uint32_t step16 = static_cast<uint32_t>(std::lround(step * 65536.0));
         bool ended = false;
         for (uint32_t k = 0; k < kFrame; ++k) {
@@ -340,8 +341,9 @@ void start(rt::Cpu& c, uint32_t renderer) {
     // headers) at a ratio of exactly 1.0 with the 48 kHz renderer. Against
     // 48 kHz everything played half as fast again. (The renderer is the
     // mix's own rate, 48 kHz here either way.)
-    (void)renderer;
-    g_input_rate = 32000;
+    // (AXGetInputSamplesPerSec still says the renderer's rate, which this
+    // game doesn't ask; not confirmed on a console.)
+    g_input_rate = renderer == 0 ? 32000 : 48000;
     g_voice_base = kernel::system_alloc(kVoiceSize * kVoices, 8);
     g_final_data = kernel::system_alloc(0x20 + kFinalChannels * kFrame * 4, 32);
     g_aux_data = kernel::system_alloc(0x20 + kFinalChannels * kFrame * 4, 32);
@@ -352,7 +354,7 @@ void start(rt::Cpu& c, uint32_t renderer) {
     }
     g_initialised = true;
     kernel::create_system_thread("AX", 0, kernel::kAffinityAny, ax_main, nullptr, 64 * 1024);
-    rt::log("AX: started (voices' rates against %u Hz, mixed at 48 kHz in 3 ms frames)", g_input_rate);
+    rt::log("AX: started (renderer %u Hz; voices' rates against %u Hz, mixed at 48 kHz in 3 ms frames)", g_input_rate, kRatioRate);
     (void)c;
 }
 
