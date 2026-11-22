@@ -661,14 +661,56 @@ void Menu::display_page() {
             if (ImGui::Selectable(p, s_.preset == p)) apply_preset(s_, p);
         ImGui::EndCombo();
     }
-    int scale = int(s_.scale);
     char label[96];
-    if (scale == 0) std::snprintf(label, sizeof label, "Auto (the screen's height: %ux now)", running_scale_);
-    else std::snprintf(label, sizeof label, scale == 1 ? "%dx (the game's own)" : "%dx", scale);
-    if (ImGui::SliderInt("Internal resolution", &scale, 0, 4, label, ImGuiSliderFlags_AlwaysClamp)) s_.scale = unsigned(scale);
-    ImGui::TextDisabled("The GPU's work grows with the square: 4x is 16 times the pixels of 1x.");
-    if (s_.scale != 0 && s_.scale != running_scale_)
-        ImGui::TextDisabled("The game runs at %ux now: %ux from the next start.", running_scale_, s_.scale);
+    ImGui::SeparatorText("Resolution");
+    bool automatic = s_.scale == 0;
+    if (ImGui::Checkbox("Match the screen", &automatic)) s_.scale = automatic ? 0 : 100;
+    ImGui::SameLine();
+    ImGui::TextDisabled("(%u%% of the game's 1920x1080 now)", running_scale_);
+    if (!automatic) {
+        int scale = int(s_.scale);
+        std::snprintf(label, sizeof label, scale == 100 ? "%d%% (the game's own)" : "%d%%", scale);
+        if (ImGui::SliderInt("Internal resolution", &scale, 50, 400, label, ImGuiSliderFlags_AlwaysClamp))
+            s_.scale = unsigned((scale + 2) / 5 * 5);  // in steps of 5%
+    }
+    ImGui::TextDisabled("Above 100%%: sharper and smoother. Below: faster (FSR brings it back up). The GPU's work grows with the square.");
+    int shadows = int(s_.shadow_resolution);
+    if (ImGui::SliderInt("Shadow resolution", &shadows, 50, 400, shadows == 100 ? "%d%% (the game's)" : "%d%%", ImGuiSliderFlags_AlwaysClamp))
+        s_.shadow_resolution = unsigned((shadows + 12) / 25 * 25);
+    int lights = int(s_.light_resolution);
+    if (ImGui::SliderInt("Light and shadow-blur buffers", &lights, 100, 200, lights == 100 ? "%d%% (as the rest)" : "%d%%",
+                         ImGuiSliderFlags_AlwaysClamp))
+        s_.light_resolution = unsigned((lights + 12) / 25 * 25);
+    ImGui::TextDisabled("More lessens the haloes of light round edges.");
+
+    ImGui::SeparatorText("Anti-aliasing and upscaling");
+    static constexpr unsigned kMsaa[] = {1, 2, 4, 8};
+    std::snprintf(label, sizeof label, s_.msaa == 1 ? "Off" : "%ux", s_.msaa);
+    if (ImGui::BeginCombo("MSAA", label)) {
+        for (unsigned m : kMsaa) {
+            std::snprintf(label, sizeof label, m == 1 ? "Off" : "%ux", m);
+            if (ImGui::Selectable(label, s_.msaa == m)) s_.msaa = m;
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::Checkbox("FXAA (smooths the finished picture's edges)", &s_.fxaa);
+    ImGui::Checkbox("AMD FSR 1 (upscales to the window, edges kept sharp)", &s_.fsr);
+    if (s_.fsr) {
+        int sharp = int(s_.fsr_sharpness);
+        if (ImGui::SliderInt("FSR sharpening", &sharp, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.fsr_sharpness = unsigned(sharp);
+        if (s_.look != host::Look::plain || s_.scaling == host::Scaling::integer)
+            ImGui::TextDisabled("FSR works with the plain look, not integer scaling.");
+    }
+
+    ImGui::SeparatorText("Textures and effects");
+    float lod = float(s_.lod_bias) / 4.0f;
+    if (ImGui::SliderFloat("Texture LOD bias", &lod, -2.0f, 2.0f, lod == 0.0f ? "0 (the game's)" : "%+.2f", ImGuiSliderFlags_AlwaysClamp))
+        s_.lod_bias = int(std::lround(lod * 4.0f));
+    ImGui::TextDisabled("Below 0: sharper textures in the distance (they may shimmer).");
+    int bloom = int(s_.bloom);
+    if (ImGui::SliderInt("Bloom", &bloom, 0, 150, bloom == 100 ? "%d%% (the game's)" : "%d%%", ImGuiSliderFlags_AlwaysClamp))
+        s_.bloom = unsigned(bloom);
+    ImGui::TextDisabled("The glow round bright things: 80-90%% takes the edge off it.");
     const float limit = display_.gpu().max_anisotropy;
     ImGui::BeginDisabled(limit <= 1.0f);
     static constexpr unsigned kAniso[] = {1, 2, 4, 8, 16};

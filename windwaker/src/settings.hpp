@@ -80,7 +80,15 @@ struct Settings {
     qilin::host::Look look = qilin::host::Look::plain;
     unsigned scanlines = 60;          // CRT: the gaps between raster lines, 0-100 (percent dark)
     unsigned mask = 30;               // CRT: the phosphor stripes, 0-100
-    unsigned scale = 1;               // internal_scale: 1-4x the game's own resolution; 0: auto
+    unsigned scale = 100;             // internal_scale: the game's own resolution in percent, 50-400; 0: auto (the screen's height)
+    unsigned msaa = 1;                // multisample anti-aliasing: 1 (off), 2, 4, 8
+    bool fxaa = false;                // FXAA on the picture
+    bool fsr = false;                 // AMD FSR 1 to upscale the picture to the window (plain look)
+    unsigned fsr_sharpness = 80;      // FSR's sharpening, 0-100 (percent of its most)
+    unsigned shadow_resolution = 100; // the shadow maps' size, percent of the game's (1024): 50-400
+    unsigned light_resolution = 100;  // the light and ambient-occlusion buffers', percent on top of internal_scale: 100-200
+    int lod_bias = 0;                 // texture LOD bias in quarters (-8 to 8: -2 to +2), on the game's compressed textures
+    unsigned bloom = 100;             // the bloom's strength, percent of the game's: 0-150
     unsigned anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     std::string gpu;                  // the graphics device's name (empty: the best one)

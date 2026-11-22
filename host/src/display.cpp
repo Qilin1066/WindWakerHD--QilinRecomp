@@ -44,6 +44,11 @@ struct Push {
     float lines[2];
     float scanlines, mask;
 };
+// The post-processing passes' (post.glsl); the pipeline layout's range is its size.
+struct PostPush {
+    float in_size[2], out_size[2], offset[2];
+    float sharpness, unused;
+};
 
 VkShaderModule module(const Gpu& gpu, const uint32_t* words, size_t bytes) {
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -210,6 +215,50 @@ struct Display::Impl {
     } pad_window;
     VkDescriptorSet set3 = VK_NULL_HANDLE;  // the second window's picture
 
+    // Post-processing (set_post): FXAA at the picture's size into `fxaa_out`,
+    // then FSR's EASU at the window rectangle's into `easu_out` and RCAS into
+    // the window; each optional.
+    PostOptions post;
+    VkShaderModule fxaa = VK_NULL_HANDLE, easu = VK_NULL_HANDLE, rcas = VK_NULL_HANDLE;
+    VkPipeline fxaa_pipeline = VK_NULL_HANDLE, easu_pipeline = VK_NULL_HANDLE, rcas_pipeline = VK_NULL_HANDLE;
+    VkDescriptorSet set_fxaa = VK_NULL_HANDLE, set_easu = VK_NULL_HANDLE;  // reading fxaa_out, easu_out
+    Image fxaa_out, easu_out;
+    // An image of this size to draw a pass into, made or remade.
+    void post_image(Image& im, uint32_t w, uint32_t h) {
+        if (im.image && im.width == w && im.height == h) return;
+        if (im.image) {
+            const std::lock_guard q(queue_mutex());
+            vkQueueWaitIdle(gpu.queue);
+            im.destroy(gpu);
+        }
+        im = Image::create(gpu, w, h, kFrameFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    }
+    // One pass: `pipeline` reading `set`, drawn over all of `dst`, left ready to sample.
+    void post_pass(Image& dst, VkPipeline pipeline, VkDescriptorSet from, const PostPush& p) {
+        transition(cmd, dst.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo a{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        a.imageView = dst.view;
+        a.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {dst.width, dst.height}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &a;
+        vkCmdBeginRendering(cmd, &ri);
+        const VkViewport vp{0, 0, float(dst.width), float(dst.height), 0, 1};
+        const VkRect2D all{{0, 0}, {dst.width, dst.height}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &all);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &from, 0, nullptr);
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+        transition(cmd, dst.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+
     // What was shown last, for present_again.
     Src last, last_second;
     bool last_had_second = false;
@@ -246,21 +295,24 @@ struct Display::Impl {
         vert = module(gpu, kPresentVert, sizeof kPresentVert);
         plain = module(gpu, kPlainFrag, sizeof kPlainFrag);
         crt = module(gpu, kCrtFrag, sizeof kCrtFrag);
+        fxaa = module(gpu, kFxaaFrag, sizeof kFxaaFrag);
+        easu = module(gpu, kFsrEasuFrag, sizeof kFsrEasuFrag);
+        rcas = module(gpu, kFsrRcasFrag, sizeof kFsrRcasFrag);
         VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sli.bindingCount = 1;
         sli.pBindings = &b;
         check(vkCreateDescriptorSetLayout(gpu.device, &sli, nullptr, &set_layout), "vkCreateDescriptorSetLayout");
-        VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
+        VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PostPush)};
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pli.setLayoutCount = 1;
         pli.pSetLayouts = &set_layout;
         pli.pushConstantRangeCount = 1;
         pli.pPushConstantRanges = &pr;
         check(vkCreatePipelineLayout(gpu.device, &pli, nullptr, &layout), "vkCreatePipelineLayout");
-        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3};
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpi.maxSets = 3;
+        dpi.maxSets = 5;
         dpi.poolSizeCount = 1;
         dpi.pPoolSizes = &size;
         check(vkCreateDescriptorPool(gpu.device, &dpi, nullptr, &dpool), "vkCreateDescriptorPool");
@@ -271,6 +323,11 @@ struct Display::Impl {
         check(vkAllocateDescriptorSets(gpu.device, &ai, &set), "vkAllocateDescriptorSets");
         check(vkAllocateDescriptorSets(gpu.device, &ai, &set2), "vkAllocateDescriptorSets");
         check(vkAllocateDescriptorSets(gpu.device, &ai, &set3), "vkAllocateDescriptorSets");
+        check(vkAllocateDescriptorSets(gpu.device, &ai, &set_fxaa), "vkAllocateDescriptorSets");
+        check(vkAllocateDescriptorSets(gpu.device, &ai, &set_easu), "vkAllocateDescriptorSets");
+        // The passes into images of their own: RGBA8, whatever the window's format.
+        fxaa_pipeline = build_pipeline(kFrameFormat, fxaa);
+        easu_pipeline = build_pipeline(kFrameFormat, easu);
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
         sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -280,9 +337,9 @@ struct Display::Impl {
     }
 
     void destroy_pipelines() {
-        for (VkPipeline& p : pipelines) {
-            if (p) vkDestroyPipeline(gpu.device, p, nullptr);
-            p = VK_NULL_HANDLE;
+        for (VkPipeline* p : {&pipelines[0], &pipelines[1], &rcas_pipeline}) {
+            if (*p) vkDestroyPipeline(gpu.device, *p, nullptr);
+            *p = VK_NULL_HANDLE;
         }
     }
 
@@ -293,6 +350,7 @@ struct Display::Impl {
         pipeline_format = format;
         const VkShaderModule frags[2] = {plain, crt};
         for (int i = 0; i < 2; ++i) pipelines[i] = build_pipeline(format, frags[i]);
+        rcas_pipeline = build_pipeline(format, rcas);
     }
     // One look's pipeline (`frag`) drawing into `format`.
     VkPipeline build_pipeline(VkFormat format, VkShaderModule frag) {
@@ -684,6 +742,33 @@ struct Display::Impl {
                 const Src* second) {
         prepare(main, staging, frame);
         if (second) prepare(*second, staging2, frame2);
+        // Post-processing, before the window's own pass: FXAA at the
+        // picture's size, then FSR's upscale to the picture's rectangle (only
+        // when that's larger, and with the plain look; RCAS draws it below).
+        const VkRect2D r = place(dst_size, main.aspect, main.lines);
+        const uint32_t in_w = main.image ? main.w : frame.width, in_h = main.image ? main.h : frame.height;
+        VkDescriptorSet source = set;  // what the window's pass reads
+        const auto write_set = [&](VkDescriptorSet to, VkImageView v, VkSampler smp) {
+            const VkDescriptorImageInfo ii{smp, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = to, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w.pImageInfo = &ii;
+            vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
+        };
+        if (post.fxaa && in_w > 1 && in_h > 1) {
+            post_image(fxaa_out, in_w, in_h);
+            write_set(set_fxaa, fxaa_out.view, picture.smooth || picture.look == Look::crt ? linear : nearest);
+            const PostPush pp{{float(in_w), float(in_h)}, {float(in_w), float(in_h)}, {0, 0}, 0, 0};
+            post_pass(fxaa_out, fxaa_pipeline, set, pp);
+            source = set_fxaa;
+        }
+        const bool fsr = post.fsr && picture.look == Look::plain && picture.scaling != Scaling::integer &&
+                         (r.extent.width > in_w || r.extent.height > in_h) && in_w > 1 && in_h > 1;
+        if (fsr) {
+            post_image(easu_out, r.extent.width, r.extent.height);
+            write_set(set_easu, easu_out.view, nearest);
+            const PostPush pp{{float(in_w), float(in_h)}, {float(r.extent.width), float(r.extent.height)}, {0, 0}, 0, 0};
+            post_pass(easu_out, easu_pipeline, source, pp);
+        }
         transition(cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = dst_view;
@@ -697,18 +782,25 @@ struct Display::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        const VkRect2D r = place(dst_size, main.aspect, main.lines);
         pic_x = float(r.offset.x), pic_y = float(r.offset.y), pic_w = float(r.extent.width), pic_h = float(r.extent.height);
         const VkViewport vp{pic_x, pic_y, pic_w, pic_h, 0, 1};
         const VkRect2D whole{{0, 0}, dst_size};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &whole);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[picture.look == Look::crt ? 1 : 0]);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-        const uint32_t lines = main.lines;
-        const Push p{{lines ? float(std::lround(lines * main.aspect)) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines,
-                     picture.mask};
-        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        if (fsr) {  // RCAS: the upscaled picture, sharpened, into its rectangle
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rcas_pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set_easu, 0, nullptr);
+            const PostPush pp{{float(r.extent.width), float(r.extent.height)}, {float(r.extent.width), float(r.extent.height)},
+                              {pic_x, pic_y}, post.sharpness, 0};
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pp, &pp);
+        } else {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[picture.look == Look::crt ? 1 : 0]);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &source, 0, nullptr);
+            const uint32_t lines = main.lines;
+            const Push p{{lines ? float(std::lround(lines * main.aspect)) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines,
+                         picture.mask};
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
+        }
         vkCmdDraw(cmd, 3, 1, 0, 0);
         inset = {};
         if (second) {  // plain, always: the CRT look is the television's
@@ -807,13 +899,17 @@ Display::~Display() {
         d.staging2.destroy(d.gpu);
         d.frame2.destroy(d.gpu);
         d.target.destroy(d.gpu);
+        d.fxaa_out.destroy(d.gpu);
+        d.easu_out.destroy(d.gpu);
         d.destroy_pipelines();
+        for (VkPipeline p : {d.fxaa_pipeline, d.easu_pipeline})
+            if (p) vkDestroyPipeline(d.gpu.device, p, nullptr);
         vkDestroySampler(d.gpu.device, d.linear, nullptr);
         vkDestroySampler(d.gpu.device, d.nearest, nullptr);
         vkDestroyDescriptorPool(d.gpu.device, d.dpool, nullptr);
         vkDestroyPipelineLayout(d.gpu.device, d.layout, nullptr);
         vkDestroyDescriptorSetLayout(d.gpu.device, d.set_layout, nullptr);
-        for (VkShaderModule m : {d.vert, d.plain, d.crt}) vkDestroyShaderModule(d.gpu.device, m, nullptr);
+        for (VkShaderModule m : {d.vert, d.plain, d.crt, d.fxaa, d.easu, d.rcas}) vkDestroyShaderModule(d.gpu.device, m, nullptr);
         for (VkSemaphore s : d.rendered) vkDestroySemaphore(d.gpu.device, s, nullptr);
         vkDestroySemaphore(d.gpu.device, d.acquired, nullptr);
         vkDestroyFence(d.gpu.device, d.done, nullptr);
@@ -1125,6 +1221,17 @@ void Display::present_images(const Drawn& main, const Drawn& second) {
 }
 
 void Display::set_inset(float fraction) { impl_->inset_fraction = fraction; }
+void Display::set_post(const PostOptions& p) { impl_->post = p; }
+void Display::window_pixels(uint32_t& w, uint32_t& h) const {
+    const Impl& d = *impl_;
+    if (!d.window) {
+        w = d.options.width, h = d.options.height;
+        return;
+    }
+    int pw = 0, ph = 0;
+    SDL_GetWindowSizeInPixels(d.window, &pw, &ph);
+    w = uint32_t(std::max(pw, 1)), h = uint32_t(std::max(ph, 1));
+}
 
 void Display::open_second_window(const char* title, uint32_t width, uint32_t height) { impl_->open_second(title, width, height); }
 void Display::close_second_window() { impl_->close_second(); }

@@ -549,7 +549,17 @@ void Translator::tex_clause(const Clause& c) {
             const Id type = m_.t_image(f_, Dim2D, false, true);
             const Id img = m_.op(OpImage, type, {load(m_.t_sampled_image(type), texture(t.resource, false))});
             const Id size = m_.op(OpImageQuerySizeLod, iv3_, {img, m_.c_int(0)});
-            const Id w = m_.op(OpCompositeExtract, i_, {size, 0}), h = m_.op(OpCompositeExtract, i_, {size, 1});
+            Id w = m_.op(OpCompositeExtract, i_, {size, 0}), h = m_.op(OpCompositeExtract, i_, {size, 1});
+            if (t.resource < 32) {  // a render target's size in the game's pixels (its own divided by the scale)
+                const Id scaled =
+                    m_.op(OpINotEqual, b_, {m_.op(OpBitwiseAnd, u_, {rec_word(rec_, abi::kScaledUnits), cu(1u << t.resource)}), cu(0)});
+                const Id scale = as_f(rec_word(rec_, abi::kScale));
+                auto down = [&](Id v) {
+                    const Id d = m_.ext(f_, GlslRound, {m_.op(OpFDiv, f_, {m_.op(OpConvertSToF, f_, {v}), scale})});
+                    return m_.op(OpSelect, i_, {scaled, m_.op(OpConvertFToS, i_, {d}), v});
+                };
+                w = down(w), h = down(h);
+            }
             const Id layers = m_.op(OpCompositeExtract, i_, {size, 2}), levels = m_.op(OpImageQueryLevels, i_, {img});
             result = m_.op(OpCompositeConstruct, uv4_, {as_u(w), as_u(h), as_u(layers), as_u(levels)});
             bits = true;
@@ -604,7 +614,21 @@ void Translator::tex_clause(const Clause& c) {
                 const Id xy = m_.op(OpCompositeConstruct, iv3_,
                                     {as_i(read_reg(t.src_gpr, t.src_sel[0] & 3, t.src_rel)), as_i(read_reg(t.src_gpr, t.src_sel[1] & 3, t.src_rel)),
                                      as_i(read_reg(t.src_gpr, t.src_sel[2] & 3, t.src_rel))});
-                result = m_.op(OpImageFetch, fv4_, {img, xy, 2, as_i(read_reg(t.src_gpr, t.src_sel[3] & 3, t.src_rel))});
+                // On a render target (drawn at the internal scale), the game's
+                // texel coordinates times the scale.
+                Id coords = xy;
+                if (t.resource < 32) {
+                    const Id scaled = m_.op(OpINotEqual, b_,
+                                            {m_.op(OpBitwiseAnd, u_, {rec_word(rec_, abi::kScaledUnits), cu(1u << t.resource)}), cu(0)});
+                    const Id scale = as_f(rec_word(rec_, abi::kScale));
+                    auto up = [&](uint32_t c) {
+                        const Id v = m_.op(OpCompositeExtract, i_, {xy, c});
+                        const Id s = m_.op(OpConvertFToS, i_, {m_.op(OpFMul, f_, {m_.op(OpConvertSToF, f_, {v}), scale})});
+                        return m_.op(OpSelect, i_, {scaled, s, v});
+                    };
+                    coords = m_.op(OpCompositeConstruct, iv3_, {up(0), up(1), m_.op(OpCompositeExtract, i_, {xy, 2})});
+                }
+                result = m_.op(OpImageFetch, fv4_, {img, coords, 2, as_i(read_reg(t.src_gpr, t.src_sel[3] & 3, t.src_rel))});
             } else {
                 throw fail(std::format("TEX {}", name));
             }
@@ -655,7 +679,13 @@ void Translator::export_(const Cf& x) {
                 m_.op_void(OpStore, {frag_depth_, comps[0]});
             } else if (base < 8) {
                 if (base == 0) alpha_test(comps[3]);
-                m_.op_void(OpStore, {io(outputs_, Output, base), v});
+                // Red, green and blue times the record's colour scale (1, but for an effect the settings scale).
+                // Selected, not multiplied, when it's 1: an integer target's bits pass through untouched.
+                const Id cs = as_f(rec_word(rec_, abi::kColourScale));
+                const Id one = m_.op(OpFOrdEqual, b_, {cs, cf(1.0f)});
+                auto times = [&](Id c) { return m_.op(OpSelect, f_, {one, c, m_.op(OpFMul, f_, {c, cs})}); };
+                const Id scaled = m_.op(OpCompositeConstruct, fv4_, {times(comps[0]), times(comps[1]), times(comps[2]), comps[3]});
+                m_.op_void(OpStore, {io(outputs_, Output, base), scaled});
             } else {
                 throw fail(std::format("a pixel export to {}", base));
             }
@@ -964,6 +994,17 @@ std::vector<uint32_t> Translator::run() {
             const Id v = m_.op(OpBitcast, uv4_, {load(fv4_, io(inputs_, Input, info_.pixel_semantics[i] & 31u))});
             for (uint32_t c = 0; c < 4; ++c) write_reg(static_cast<uint32_t>(i), c, false, m_.op(OpCompositeExtract, u_, {v, c}));
         }
+        if (info_.position != 0xFF) {
+            // The pixel's position: x and y in the game's pixels (the target's
+            // divided by the internal scale), z, and 1/w.
+            const Id fc = load(fv4_, builtin(Input, fv4_, FragCoord));
+            const Id scale = as_f(rec_word(rec_, abi::kScale));
+            for (uint32_t c = 0; c < 4; ++c) {
+                Id v = m_.op(OpCompositeExtract, f_, {fc, c});
+                if (c < 2) v = m_.op(OpFDiv, f_, {v, scale});
+                write_reg(info_.position, c, false, as_u(v));
+            }
+        }
     }
     for (const Clause& c : p_.clauses) clause_of_[c.cf] = &c;
     cf_range(0, p_.cf.size());
@@ -995,6 +1036,7 @@ ShaderInfo shader_info(const abi::Interface& f) {
     info.param_semantics = f.params;
     std::vector<uint8_t>& sem = f.pixel ? info.pixel_semantics : info.vertex_semantics;
     sem.assign(f.semantics.begin(), f.semantics.begin() + f.inputs);
+    info.position = f.pixel ? f.position : 0xFF;
     return info;
 }
 

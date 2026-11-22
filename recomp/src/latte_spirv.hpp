@@ -27,6 +27,8 @@ struct ShaderInfo {
     // Pixel: how many interpolated inputs (R0 up), and each one's semantic
     // (spi_ps_input_cntl's low byte).
     std::vector<uint8_t> pixel_semantics;
+    // Pixel: the register that gets the pixel's position (0xFF: none).
+    uint8_t position = 0xFF;
 };
 
 // From the structure's bytes as the file holds them (BAHS: little-endian;
