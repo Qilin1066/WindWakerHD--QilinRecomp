@@ -112,6 +112,10 @@ struct Tex {
     int8_t lod_bias = 0;  // 7-bit signed, in 1/2 units... kept raw (sign-extended)
     std::array<bool, 4> coord_normalized{};
     std::array<int8_t, 3> offset{};  // 5-bit signed, half-texels
+    // VTX_FETCH in a texture clause has the vertex fetch's encoding: its
+    // source component (word 0, bits 24-25: in src_sel[0]) and a byte offset
+    // (word 2, bits 0-15).
+    uint16_t vtx_offset = 0;
 };
 
 struct Vtx {
