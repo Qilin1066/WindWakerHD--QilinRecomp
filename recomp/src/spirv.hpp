@@ -24,7 +24,7 @@ enum Op : uint16_t {
     OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17, OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21,
     OpTypeFloat = 22, OpTypeVector = 23, OpTypeImage = 25, OpTypeSampler = 26, OpTypeSampledImage = 27,
     OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypeStruct = 30, OpTypePointer = 32, OpTypeFunction = 33,
-    OpConstantTrue = 41, OpConstantFalse = 42, OpConstant = 43, OpConstantComposite = 44, OpFunction = 54,
+    OpConstantTrue = 41, OpConstantFalse = 42, OpConstant = 43, OpConstantComposite = 44, OpConstantNull = 46, OpFunction = 54,
     OpFunctionParameter = 55, OpFunctionEnd = 56, OpFunctionCall = 57, OpVariable = 59, OpLoad = 61, OpStore = 62, OpAccessChain = 65, OpDecorate = 71,
     OpMemberDecorate = 72, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81,
     OpCompositeInsert = 82, OpSampledImage = 86, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88,
@@ -86,6 +86,7 @@ public:
     Id c_int(int32_t v);
     Id c_float_bits(uint32_t bits);
     Id c_bool(bool v);
+    Id c_null(Id type);  // the type's zero (OpConstantNull)
     Id c_composite(Id type, std::initializer_list<Id> parts);
     Id c_array(Id element, const std::vector<uint32_t>& values);  // an array of uint constants
     Id glsl() { return glsl_; }
@@ -106,7 +107,8 @@ public:
     Id op(Op o, Id type, std::initializer_list<uint32_t> operands);
     void op_void(Op o, std::initializer_list<uint32_t> operands);
     Id ext(Id type, GlslOp g, std::initializer_list<Id> operands);
-    Id local(Id ptr_type);  // an OpVariable in the function's first block
+    Id local(Id ptr_type);           // an OpVariable in the function's first block
+    Id local(Id ptr_type, Id init);  // ... starting with a constant's value
     Id label();
     void begin_function(Id fn, Id ret, Id fn_type);
     // With parameters: their ids, in order.
