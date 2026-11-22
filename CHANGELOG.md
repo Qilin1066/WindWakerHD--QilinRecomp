@@ -9,6 +9,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - **The game is given a Wii U Pro Controller** (the owner's choice): `controller = pro` in `[controls]`, the default. The player's controls feed a Pro Controller on padscore's channel 0 (`WPADProbe`, `KPADReadEx` with wut's `KPADStatus` layout, `WPADControlMotor` for rumble, a full battery); the GamePad stays attached but idle, as on a console; the GamePad's screen, touch and motion are off. Press A at Controller Selection and the game takes the Pro Controller. `controller = gamepad` (the settings' Controls page) brings the GamePad back.
 
 ### Fixed
+- **Windows builds stopped at the title** with "no native code yet for ErrEulaCalc...": Visual Studio's linker folds identical functions together, and the runtime's marker for a missing function (an empty one) became the same function as every system function that does nothing. A missing function is now a flag on its slot.
 - `KPADReadEx` on a channel with nothing on it reports an invalid controller (-2), not "no samples" (-1), which had the game read a stale sample's extension type.
 
 ### Added
