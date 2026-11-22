@@ -992,6 +992,16 @@ void Cfg::seed_gaps() {
             // The first word of each run of unreached code, if it starts at
             // a boundary and isn't unreachable code inside a function. The
             // next round sees the new function's extent and seeds the rest.
+            // A lone blr straight after a blr is an empty function (a C++
+            // class's empty virtual method, reached only through its vtable,
+            // which the game builds at run time): never leftover code, which
+            // would have a frame to undo. The game calls twelve of them
+            // (0270CED0 when the Pro Controller is chosen).
+            if (in.word == 0x4E800020u && a > s->address && insn(a - 4).word == 0x4E800020u && !starts_.contains(a)) {
+                add_start(a, Origin::Gap);
+                after_boundary = true;
+                continue;
+            }
             if (const uint32_t n = leftover_words(a)) {  // part of the previous function; ends in blr
                 a += 4 * (n - 1);
                 after_boundary = true;
