@@ -5,6 +5,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ## [Unreleased]
 
 ### Changed
+- **Faster builds with Visual Studio**: the game's 64 lifted files are compiled side by side (`/MP`), not one at a time; the build script picks how many at once from the cores and the memory (`QILIN_MSVC_JOBS`), and says how long the build took.
 - **The game is given a Wii U Pro Controller** (the owner's choice): `controller = pro` in `[controls]`, the default. The player's controls feed a Pro Controller on padscore's channel 0 (`WPADProbe`, `KPADReadEx` with wut's `KPADStatus` layout, `WPADControlMotor` for rumble, a full battery); the GamePad stays attached but idle, as on a console; the GamePad's screen, touch and motion are off. Press A at Controller Selection and the game takes the Pro Controller. `controller = gamepad` (the settings' Controls page) brings the GamePad back.
 
 ### Fixed
