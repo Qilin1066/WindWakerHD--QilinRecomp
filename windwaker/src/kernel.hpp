@@ -96,6 +96,10 @@ void preempt(qilin::rt::Cpu& c);
 // Gives the core to a ready thread of equal or higher priority, if there is one.
 void yield();
 void sleep_until(Clock::time_point t);
+// Host work that stands for something the console does beside the CPU (the
+// GPU carrying out a frame): the core is given up while `work` runs, so the
+// threads that share it run meanwhile, then taken back.
+void outside(void (*work)(void*), void* arg);
 
 // Pausing the game (the settings menu): every guest thread stops at its next
 // switch point and waits there until the pause ends. parked() says when no

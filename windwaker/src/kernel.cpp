@@ -808,6 +808,25 @@ void sleep_until(Clock::time_point when) {
     wait_granted(lk, t);
 }
 
+void outside(void (*work)(void*), void* arg) {
+    Thread* t = tl_thread;
+    if (!t) {
+        work(arg);
+        return;
+    }
+    auto lk = lock();
+    t->state = State::Sleeping;
+    put_state(t);
+    ++g_sleepers;
+    release(t);
+    lk.unlock();
+    work(arg);
+    lk.lock();
+    --g_sleepers;
+    make_ready(t);
+    wait_granted(lk, t);
+}
+
 bool disable_interrupts() {
     Thread* t = tl_thread;
     const bool before = t->interrupts;

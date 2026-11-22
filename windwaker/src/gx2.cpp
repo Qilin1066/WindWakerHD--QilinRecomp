@@ -721,7 +721,8 @@ void end_frame() {
             if (const auto d = tv_dims(g_tv.mode)) f.tv_width = d->w, f.tv_height = d->h;
             f.tv_enabled = g_tv.enabled, f.drc_enabled = g_drc.enabled;
         }
-        g_renderer(f);
+        // The console's GPU works beside the CPU: the core is free meanwhile.
+        kernel::outside([](void* p) { g_renderer(*static_cast<const gx2::Frame*>(p)); }, &f);
     } else {
         uint32_t tv, drc;
         uint64_t frame;
