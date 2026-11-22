@@ -77,7 +77,9 @@ void VPADRead(rt::Cpu& c) {
         return;
     }
     if (!rt::mapped(out, kStatusSize)) rt::fatal(&c, "VPADRead into %08X, which isn't memory", out);
-    const GamePadInput in = gamepad();
+    // With the Pro Controller in use, the GamePad is attached and still: no
+    // buttons, no touch, held upright (the player's controls are the Pro's).
+    const GamePadInput in = controller() == Controller::pro ? GamePadInput{} : gamepad();
     uint32_t previous;
     {
         const std::lock_guard lock(g_mutex);

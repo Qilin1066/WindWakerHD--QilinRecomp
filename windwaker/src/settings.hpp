@@ -39,6 +39,15 @@ const char* control_label(Control c);  // as the menu shows it: "ZL"
 enum class GamePadScreen : uint8_t { inset, window, swap, hidden };
 const char* gamepad_screen_name(GamePadScreen g);
 
+// The controller the game is given (the owner's choice, 2026-11-22: a Pro
+// Controller): pro, a Wii U Pro Controller on the first Wii Remote channel,
+// the player's controls feeding it, and the GamePad attached but idle (as on
+// a console, where it always is); gamepad, the controls feeding the GamePad,
+// its screen, touch and motion. The game asks which at Controller Selection,
+// and takes the one whose A is pressed.
+enum class Controller : uint8_t { pro, gamepad };
+const char* controller_name(Controller c);
+
 // What turns the GamePad (its motion sensors: the game aims with them): a
 // controller's gyroscope, the mouse while its right button is held, or
 // nothing (it is held still).
@@ -81,6 +90,7 @@ struct Settings {
     GamePadScreen gamepad_screen = GamePadScreen::inset;
     unsigned gamepad_size = 30;       // inset: the GamePad's picture's width, as a percentage of the window's
     // [controls]
+    Controller controller = Controller::pro;
     bool rumble = true;  // the GamePad's rumble on the controller
     Motion motion = Motion::gyro;
     unsigned motion_speed = 100;  // the motion's speed, 25-400 (percent): gyro turns times it; the mouse 0.1 degrees a pixel at 100
