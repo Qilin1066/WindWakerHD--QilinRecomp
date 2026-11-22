@@ -187,6 +187,7 @@ add_library(qilin_core STATIC
     recomp/src/decoder.cpp
     recomp/src/idle.cpp
     recomp/src/image.cpp
+    recomp/src/patches.cpp
     recomp/src/latte.cpp
     recomp/src/latte_spirv.cpp
     recomp/src/lift.cpp
