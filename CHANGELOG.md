@@ -4,6 +4,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+- `QILIN_INPUT_LOG=1` logs each change in the GamePad buttons the game reads.
+- The renderer reuses a frame's descriptor sets that have the same contents, and its once-every-300-frames line counts the sets made and the bytes uploaded.
+
+### Changed
+- The game's thread gives its core up while the renderer carries out a frame (`kernel::outside`), as the console's GPU works beside its CPU: on a slow GPU, the threads that share the core had waited for it for the whole frame.
+- `GX2CopySurface`'s note for copies not yet carried out names the surfaces' dimensions, formats, sizes and tiling.
+
 ## [0.17.0] - 2026-11-22
 
 The renderer: the title screen draws.

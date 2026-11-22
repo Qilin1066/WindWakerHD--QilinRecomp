@@ -234,6 +234,7 @@ struct Renderer::Impl {
 
     // This frame's uploads of the game's buffers, by address and size.
     std::map<std::pair<uint32_t, uint32_t>, VkDeviceAddress> uploaded, uploaded_words;
+    std::map<std::array<uint64_t, 64>, VkDescriptorSet> sets_this_frame;  // descriptor sets by content
     VkDeviceAddress zeros = 0;  // 256 zero bytes
 
     // The rendering under way: its attachments, and the pipeline bound.
@@ -548,7 +549,13 @@ struct Renderer::Impl {
             }
         }
         if (!a || !b) {
-            note("GX2CopySurface from a surface that isn't a colour or depth buffer, or into a cube or volume: not carried out yet");
+            char what[256];
+            std::snprintf(what, sizeof what,
+                          "GX2CopySurface not carried out yet: from %s (dimension %u, format %03X, %ux%u, tile mode %u) into %s "
+                          "(dimension %u, format %03X, %ux%u, tile mode %u)",
+                          a ? "a target" : "memory", src.dim, src.format, src.width, src.height, src.tile, b ? "a target" : "memory",
+                          dst.dim, dst.format, dst.width, dst.height, dst.tile);
+            note(what);
             return;
         }
         const uint32_t sm = k.r[1], ss = k.r[2], dm = k.r[4], ds = k.r[5];
@@ -1304,12 +1311,6 @@ struct Renderer::Impl {
     // One stage's textures and samplers, written to a new descriptor set.
     VkDescriptorSet textures(Stage& sg, uint32_t& cubes) {
         cubes = 0;
-        VkDescriptorSet set;
-        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = slot->descriptors;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &set_layout;
-        if (vkAllocateDescriptorSets(gpu.device, &ai, &set) != VK_SUCCESS) rt::fatal(nullptr, "renderer: out of descriptor sets this frame");
         std::array<VkDescriptorImageInfo, 32> info{};
         std::array<VkWriteDescriptorSet, 32> writes{};
         for (uint32_t i = 0; i < 16; ++i) {
@@ -1343,6 +1344,18 @@ struct Renderer::Impl {
             info[i] = {sampler_of(sg.samplers[i], false), colour, VK_IMAGE_LAYOUT_GENERAL};
             info[16 + i] = {sampler_of(sg.samplers[i], true), depth, VK_IMAGE_LAYOUT_GENERAL};
         }
+        // The same textures and samplers as an earlier draw this frame: its set.
+        std::array<uint64_t, 64> key{};
+        for (uint32_t i = 0; i < 32; ++i)
+            key[2 * i] = reinterpret_cast<uint64_t>(info[i].sampler), key[2 * i + 1] = reinterpret_cast<uint64_t>(info[i].imageView);
+        if (auto it = sets_this_frame.find(key); it != sets_this_frame.end()) return it->second;
+        VkDescriptorSet set;
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = slot->descriptors;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &set_layout;
+        if (vkAllocateDescriptorSets(gpu.device, &ai, &set) != VK_SUCCESS) rt::fatal(nullptr, "renderer: out of descriptor sets this frame");
+        sets_this_frame.emplace(key, set);
         for (uint32_t i = 0; i < 32; ++i) {
             VkWriteDescriptorSet& w = writes[i];
             w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -1706,6 +1719,7 @@ struct Renderer::Impl {
         slot->block = 0;
         uploaded.clear();
         uploaded_words.clear();
+        sets_this_frame.clear();
         cmd = slot->cmd;
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1793,10 +1807,15 @@ struct Renderer::Impl {
             dump(f.number);
             logging = false;
         }
-        if (f.number % 300 == 1)
-            rt::log("renderer: frame %llu: %llu draws (%llu not), %zu pipelines, %zu shaders, %zu textures (%llu read so far)",
-                    static_cast<unsigned long long>(f.number), static_cast<unsigned long long>(draws), static_cast<unsigned long long>(skipped),
-                    pipelines.size(), modules.size(), textures_.size(), static_cast<unsigned long long>(texture_loads));
+        {
+            VkDeviceSize bytes = 0;
+            for (const Block& b : slot->blocks) bytes += b.used;
+            if (f.number % 300 == 1)
+                rt::log("renderer: frame %llu: %llu draws (%llu not), %zu descriptor sets, %llu KB uploaded, %zu pipelines, %zu shaders, %zu textures (%llu read so far)",
+                        static_cast<unsigned long long>(f.number), static_cast<unsigned long long>(draws), static_cast<unsigned long long>(skipped),
+                        sets_this_frame.size(), static_cast<unsigned long long>(bytes / 1024), pipelines.size(), modules.size(), textures_.size(),
+                        static_cast<unsigned long long>(texture_loads));
+        }
     }
 };
 

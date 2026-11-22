@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -78,6 +80,14 @@ void VPADRead(rt::Cpu& c) {
         const std::lock_guard lock(g_mutex);
         previous = g_previous;
         g_previous = in.hold;
+    }
+    static const bool log = std::getenv("QILIN_INPUT_LOG") != nullptr;
+    static uint32_t reads = 0;
+    ++reads;
+    if (log && in.hold != previous) {
+        std::fprintf(stderr, "windwakerhd: VPADRead: buttons %08X (were %08X), %u reads since, count %u, from %08X\n", in.hold, previous,
+                     reads, count, c.lr);
+        reads = 0;
     }
     std::memset(rt::guest_ptr(out), 0, kStatusSize);
     rt::poke32(out + field::hold, in.hold);

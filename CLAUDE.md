@@ -82,7 +82,7 @@ Before a milestone commit: tests pass, warnings are clean (`QILIN_WERROR`), and 
 
 1. Play past the title on a real GPU (the owner's PC: lavapipe in the cloud runs the title at about two frames a second); each stop or `renderer: ... not carried out yet` line says what's next. The frame dump (`QILIN_DUMP_FRAME`, `docs/graphics.md`) and `qilin latte` are the tools.
 2. Speed: finer barriers than the full ones between passes, fewer descriptor writes (sets cached by content), uploads of the game's buffers only when they change.
-3. Volume textures (sampled as arrays of their slices now); multisampling; logic operations; the open questions in `docs/graphics.md` (GX2's default state, polygon offset units, `10_10_10_2`'s bit order).
+3. Volume textures (sampled as arrays of their slices now); multisampling; logic operations; the open questions in `docs/graphics.md` (GX2's default state, polygon offset units).
 4. AX's aux buses and callbacks (the game's reverb), its filters, and the GamePad's own mix.
 5. The GamePad's own window; check the motion sensors' units and axes against the game's aiming.
 
