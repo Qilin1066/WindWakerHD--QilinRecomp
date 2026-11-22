@@ -348,6 +348,15 @@ function(qilin_add_program target game files)
     set_source_files_properties(windwaker/src/main.cpp TARGET_DIRECTORY ${target} PROPERTIES COMPILE_OPTIONS "${windwaker_warnings}")
     if(MSVC)
         set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "/w;/bigobj")
+        # Visual Studio compiles a project's files one at a time unless told
+        # otherwise: /MP compiles the lifted files side by side, as many at
+        # once as QILIN_MSVC_JOBS (the build script sets it from the cores and
+        # the memory: each file takes a gigabyte or more), else every core.
+        if(QILIN_MSVC_JOBS GREATER 0)
+            target_compile_options(${target} PRIVATE /MP${QILIN_MSVC_JOBS})
+        else()
+            target_compile_options(${target} PRIVATE /MP)
+        endif()
         # Lifted code calls nest as deeply as the guest's: a large host stack.
         target_link_options(${target} PRIVATE /STACK:16777216)
     else()
@@ -475,6 +484,7 @@ endif()
 # shaders are in the content, so the build stops there without it)
 set(QILIN_GAME "" CACHE PATH "Your copy of The Wind Waker HD (Europe/Australia): builds the windwakerhd executable")
 set(QILIN_LIFT_FILES 64 CACHE STRING "How many source files the game's lifted code is spread over")
+set(QILIN_MSVC_JOBS 0 CACHE STRING "Visual Studio: how many of the game's files to compile at once (0: one per core)")
 if(QILIN_GAME)
     if(NOT QILIN_HOST)
         message(FATAL_ERROR "the game needs the host platform layer: configure with QILIN_HOST=ON")

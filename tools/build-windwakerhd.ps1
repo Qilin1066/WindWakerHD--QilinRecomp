@@ -95,6 +95,18 @@ if (-not $Game -or -not (Test-Path $Game)) {
 }
 
 $configure = @("-S", $root, "-B", $build, "-DQILIN_GAME=$Game")
+# How many of the game's files to compile at once: one per core, but no more
+# than the memory holds (about 3 GB each with Visual Studio's compiler, and
+# 4 GB left for everything else).
+if ($onWindows) {
+    $cores = [Environment]::ProcessorCount
+    $memoryGB = [int][math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+    $byMemory = [int][math]::Floor(($memoryGB - 4) / 3)
+    $jobs = [int][math]::Max(1, [math]::Min([int]$cores, $byMemory))
+    Write-Host "Compiling $jobs files at once ($cores cores, $memoryGB GB of memory)"
+    $configure += "-DQILIN_MSVC_JOBS=$jobs"
+}
+$started = Get-Date
 if ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 Invoke-Step "Configuring" "cmake" $configure
@@ -104,7 +116,8 @@ $exe = if ($onWindows) { ".exe" } else { "" }
 $built = @((Join-Path $build "Release/windwakerhd$exe"), (Join-Path $build "windwakerhd$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $built) { throw "built, but windwakerhd$exe isn't where it should be" }
 
-Write-Host "Built: $built" -ForegroundColor Green
+$took = (Get-Date) - $started
+Write-Host ("Built: $built (in {0:N0} minutes)" -f $took.TotalMinutes) -ForegroundColor Green
 if ($Run) {
     Write-Host "Starting The Wind Waker HD..."
     Start-Process -FilePath $built -ArgumentList "`"$Game`"" -WorkingDirectory (Split-Path -Parent $built)
