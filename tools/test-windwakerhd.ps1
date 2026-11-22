@@ -29,6 +29,13 @@ Write-Host "Starting The Wind Waker HD (close its window when you're done)..." -
 
 $log = Join-Path $env:LOCALAPPDATA "qilin\windwakerhd\windwakerhd.log"
 if (Test-Path $log) { Copy-Item $log $gameLog }
+# Shaders the graphics driver couldn't compile (the renderer saves them).
+$failed = Get-ChildItem (Join-Path $env:LOCALAPPDATA "qilin\windwakerhd") -Filter "failed_*.spv" -ErrorAction SilentlyContinue
+if ($failed) {
+    $zip = Join-Path $logs "shaders_$stamp.zip"
+    Compress-Archive -Path $failed.FullName -DestinationPath $zip -Force
+    Write-Host "The driver refused $($failed.Count / 2) shader pair(s): send $zip too" -ForegroundColor Yellow
+}
 Write-Host ""
 Write-Host "Done. Logs: $gameLog and $console" -ForegroundColor Green
 explorer $logs
