@@ -56,4 +56,11 @@ struct Level {
 std::optional<Level> read_level(const Surface& s, uint32_t level, const Format& f,
                                 const uint8_t* (*memory)(uint32_t address, uint32_t size), std::string& error);
 
+// GX2CopySurface between two surfaces in memory (the game retiles small
+// textures this way): one slice of one level, element by element, each
+// surface's tiling followed. Both must have formats of the same element size
+// (`f`). `memory` gives writable guest memory.
+bool copy_level(const Surface& src, uint32_t src_level, uint32_t src_slice, const Surface& dst, uint32_t dst_level,
+                uint32_t dst_slice, const Format& f, uint8_t* (*memory)(uint32_t address, uint32_t size), std::string& error);
+
 }  // namespace windwaker::texture

@@ -158,52 +158,78 @@ std::optional<Format> native_format(uint32_t f) {
     return r;
 }
 
-std::optional<Level> read_level(const Surface& s, uint32_t level, const Format& f,
-                                const uint8_t* (*memory)(uint32_t address, uint32_t size), std::string& error) {
-    // The level's size, as GX2CalcSurfaceSizeAndAlignment lays it out:
-    // levels after the first padded to powers of two, 1D-tiled when
-    // smaller than a macro tile.
+namespace {
+
+// Where a level's elements are: its size and tiling, as
+// GX2CalcSurfaceSizeAndAlignment lays it out (levels after the first padded
+// to powers of two, 1D-tiled when smaller than a macro tile).
+struct Layout {
+    uint32_t tw, th, ts;      // the level's texels
+    uint32_t tew, teh;        // its elements
+    uint32_t pitch, rows, slices;
+    uint32_t base, bytes;
+    uint64_t span;
+    bool linear, two_d;
+    uint32_t pipe_swizzle, bank_swizzle;
+    uint32_t at(uint32_t x, uint32_t y, uint32_t z) const {
+        return linear  ? (z * rows + y) * pitch * bytes + x * bytes
+               : two_d ? address_2d(x, y, z, bytes, pitch, rows, pipe_swizzle, bank_swizzle)
+                       : address_1d(x, y, z, bytes, pitch, rows);
+    }
+};
+std::optional<Layout> layout_of(const Surface& s, uint32_t level, const Format& f, std::string& error) {
+    Layout l{};
     uint32_t w = std::max<uint32_t>(s.width >> level, 1), h = std::max<uint32_t>(s.height >> level, 1);
     uint32_t slices = s.dim == 2 ? std::max<uint32_t>(s.depth >> level, 1) : (s.dim == 1 ? 1 : std::max<uint32_t>(s.depth, 1));
-    const uint32_t tw = w, th = h, ts = slices;  // the texels Vulkan gets
+    l.tw = w, l.th = h, l.ts = slices;
     if (level > 0) w = std::bit_ceil(w), h = std::bit_ceil(h), slices = s.dim == 2 ? std::bit_ceil(slices) : slices;
     const uint32_t ew = (w + f.block - 1) / f.block, eh = (h + f.block - 1) / f.block;
-    const bool linear = s.tile == 1 || s.tile == 16;
-    if (!linear && s.tile != 2 && s.tile != 4) {
+    l.linear = s.tile == 1 || s.tile == 16;
+    if (!l.linear && s.tile != 2 && s.tile != 4) {
         error = "tile mode " + std::to_string(s.tile);
         return std::nullopt;
     }
-    const bool two_d = s.tile == 4 && ew >= 32 && eh >= 16;
-    uint32_t pitch, rows;
-    if (linear) {
-        pitch = align_up(ew, std::max<uint32_t>(64, 256 / f.bytes)), rows = eh;
-    } else if (two_d) {
-        pitch = align_up(ew, 32), rows = align_up(eh, 16);
+    l.two_d = s.tile == 4 && ew >= 32 && eh >= 16;
+    if (l.linear) {
+        l.pitch = align_up(ew, std::max<uint32_t>(64, 256 / f.bytes)), l.rows = eh;
+    } else if (l.two_d) {
+        l.pitch = align_up(ew, 32), l.rows = align_up(eh, 16);
     } else {
-        pitch = align_up(ew, std::max<uint32_t>(8, 256 / (8 * f.bytes))), rows = align_up(eh, 8);
+        l.pitch = align_up(ew, std::max<uint32_t>(8, 256 / (8 * f.bytes))), l.rows = align_up(eh, 8);
     }
-    if (level == 0 && s.pitch) pitch = s.pitch;  // the surface's own (from the game's files)
-    const uint32_t base = level == 0 ? s.image : level == 1 ? s.mipmaps : s.mipmaps + (level - 1 < 13 ? s.mip_offsets[level - 1] : 0);
-    const uint64_t span = uint64_t(pitch) * rows * f.bytes * slices;
-    if (span > 0x10000000u) {
+    if (level == 0 && s.pitch) l.pitch = s.pitch;  // the surface's own (from the game's files)
+    l.slices = slices, l.bytes = f.bytes;
+    l.base = level == 0 ? s.image : level == 1 ? s.mipmaps : s.mipmaps + (level - 1 < 13 ? s.mip_offsets[level - 1] : 0);
+    l.span = uint64_t(l.pitch) * l.rows * f.bytes * slices;
+    if (l.span > 0x10000000u) {
         error = "a level of over 256 MB";
         return std::nullopt;
     }
-    const uint8_t* src = memory(base, static_cast<uint32_t>(span));
+    l.tew = (l.tw + f.block - 1) / f.block, l.teh = (l.th + f.block - 1) / f.block;
+    l.pipe_swizzle = (s.swizzle >> 8) & 1, l.bank_swizzle = (s.swizzle >> 9) & 3;
+    return l;
+}
+
+}  // namespace
+
+std::optional<Level> read_level(const Surface& s, uint32_t level, const Format& f,
+                                const uint8_t* (*memory)(uint32_t address, uint32_t size), std::string& error) {
+    const auto lay = layout_of(s, level, f, error);
+    if (!lay) return std::nullopt;
+    const Layout& l = *lay;
+    const uint32_t tw = l.tw, th = l.th, ts = l.ts, tew = l.tew, teh = l.teh;
+    const uint64_t span = l.span;
+    const uint8_t* src = memory(l.base, static_cast<uint32_t>(span));
     if (!src) {
         error = "a level outside memory (" + std::to_string(span) + " bytes)";
         return std::nullopt;
     }
-    const uint32_t pipe_swizzle = (s.swizzle >> 8) & 1, bank_swizzle = (s.swizzle >> 9) & 3;
     // The elements, linear, then converted if the format needs it.
-    const uint32_t tew = (tw + f.block - 1) / f.block, teh = (th + f.block - 1) / f.block;
     std::vector<uint8_t> out(size_t(tew) * teh * ts * f.bytes);
     for (uint32_t z = 0; z < ts; ++z)
         for (uint32_t y = 0; y < teh; ++y)
             for (uint32_t x = 0; x < tew; ++x) {
-                const uint32_t at = linear ? (z * rows + y) * pitch * f.bytes + x * f.bytes
-                                    : two_d ? address_2d(x, y, z, f.bytes, pitch, rows, pipe_swizzle, bank_swizzle)
-                                            : address_1d(x, y, z, f.bytes, pitch, rows);
+                const uint32_t at = l.at(x, y, z);
                 if (at + f.bytes > span) {
                     error = "an element outside its level";
                     return std::nullopt;
@@ -265,6 +291,39 @@ std::optional<Level> read_level(const Surface& s, uint32_t level, const Format& 
         out = std::move(rgba);
     }
     return Level{tw, th, ts, std::move(out), static_cast<uint32_t>(span)};
+}
+
+bool copy_level(const Surface& src, uint32_t src_level, uint32_t src_slice, const Surface& dst, uint32_t dst_level,
+                uint32_t dst_slice, const Format& f, uint8_t* (*memory)(uint32_t address, uint32_t size), std::string& error) {
+    const auto a = layout_of(src, src_level, f, error);
+    if (!a) return false;
+    const auto b = layout_of(dst, dst_level, f, error);
+    if (!b) return false;
+    if (src_slice >= a->slices || dst_slice >= b->slices) {
+        error = "a slice outside its surface";
+        return false;
+    }
+    const uint8_t* from = memory(a->base, static_cast<uint32_t>(a->span));
+    uint8_t* to = memory(b->base, static_cast<uint32_t>(b->span));
+    if (!from || !to) {
+        error = "a level outside memory";
+        return false;
+    }
+    // Copied by way of a buffer: the two may overlap.
+    const auto inside = [&](const Layout& l, uint32_t x, uint32_t y, uint32_t z) { return l.at(x, y, z) + uint64_t(f.bytes) <= l.span; };
+    const uint32_t w = std::min(a->tew, b->tew), h = std::min(a->teh, b->teh);
+    std::vector<uint8_t> elements(size_t(w) * h * f.bytes);
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            if (!inside(*a, x, y, src_slice) || !inside(*b, x, y, dst_slice)) {
+                error = "an element outside its level";
+                return false;
+            }
+            std::memcpy(&elements[(size_t(y) * w + x) * f.bytes], from + a->at(x, y, src_slice), f.bytes);
+        }
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) std::memcpy(to + b->at(x, y, dst_slice), &elements[(size_t(y) * w + x) * f.bytes], f.bytes);
+    return true;
 }
 
 }  // namespace windwaker::texture

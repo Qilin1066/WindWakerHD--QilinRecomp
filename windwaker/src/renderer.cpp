@@ -548,6 +548,23 @@ struct Renderer::Impl {
                 a = find(src);  // target() may have moved nothing, but look again to be sure
             }
         }
+        if (!a && !b) {  // memory to memory (the game retiles small textures this way): on the CPU
+            const texture::Surface ts = texture_surface(&k.data[k.structs[0]]), td = texture_surface(&k.data[k.structs[1]]);
+            const auto fs = texture::format_of(ts.format), fd = texture::format_of(td.format);
+            if (!fs || !fd || fs->bytes != fd->bytes || fs->block != fd->block)
+                rt::fatal(nullptr, "renderer: GX2CopySurface in memory from GX2 format %03X to %03X, which isn't handled yet", ts.format,
+                          td.format);
+            std::string error;
+            const auto writable = [](uint32_t address, uint32_t size) -> uint8_t* {
+                return rt::mapped(address, size) ? rt::guest_ptr(address) : nullptr;
+            };
+            if (!texture::copy_level(ts, k.r[1], k.r[2], td, k.r[4], k.r[5], *fs, writable, error))
+                rt::fatal(nullptr, "renderer: GX2CopySurface in memory (GX2 format %03X, %ux%u, tile modes %u to %u): %s", ts.format,
+                          ts.width, ts.height, ts.tile, td.tile, error.c_str());
+            // The textures over the destination look at their memory again.
+            invalidate(2, k.r[4] == 0 ? td.image : td.mipmaps, 1);
+            return;
+        }
         if (!a || !b) {
             char what[256];
             std::snprintf(what, sizeof what,
@@ -1153,12 +1170,16 @@ struct Renderer::Impl {
     // A GX2Texture's view: its surface uploaded (once), its first level and
     // slice, its component select. Cubes, arrays and volumes are seen as 2D
     // (their first slice) until the shaders know their samplers' types.
-    VkImageView texture_view(const Words& t) {
+    static texture::Surface texture_surface(const uint32_t* t) {  // a GX2Surface's words
         texture::Surface s;
         s.dim = t[0x00 / 4], s.width = std::max<uint32_t>(t[0x04 / 4], 1), s.height = std::max<uint32_t>(t[0x08 / 4], 1);
         s.depth = std::max<uint32_t>(t[0x0C / 4], 1), s.levels = std::clamp<uint32_t>(t[0x10 / 4], 1, 14), s.format = t[0x14 / 4];
         s.image = t[0x24 / 4], s.mipmaps = t[0x2C / 4], s.tile = t[0x30 / 4], s.swizzle = t[0x34 / 4], s.pitch = t[0x3C / 4];
         for (uint32_t i = 0; i < 13; ++i) s.mip_offsets[i] = t[0x40 / 4 + i];
+        return s;
+    }
+    VkImageView texture_view(const Words& t) {
+        const texture::Surface s = texture_surface(t.data());
         if (s.dim == 2) note("volume textures: sampled as arrays of their slices");
         const std::vector<uint32_t> key(t.begin(), t.begin() + 0x74 / 4);  // the surface as described
         auto it = textures_.find(key);

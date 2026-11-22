@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -72,8 +73,8 @@ struct State {
     std::mutex exports_mutex;  // all_data's cells
     std::vector<Range> ranges;    // what map() has backed, sorted, merged
     std::mutex ranges_mutex;
-    bool trace = false;           // QILIN_TRACE=1: log every call into a native function; =<library>: that library's
-    std::string trace_library;
+    bool trace = false;           // QILIN_TRACE=1: log every call into a native function; =<text>: those whose
+    std::string trace_library;    // library is <text>, or whose name holds it (any case)
 };
 State* g = nullptr;
 std::string g_name = "qilin";
@@ -103,6 +104,19 @@ std::deque<std::string> g_missing_names;  // the names of missing_native_address
 // Stands for a function the runtime lacks (never called: the caller stops first).
 void missing_native(Cpu&) {}
 
+// Whether QILIN_TRACE's text picks this function (functions found by
+// OSDynLoad have a name and no library; one native shared by several
+// functions has the first one's name).
+bool traced(const char* library, const char* name) {
+    const std::string& t = g->trace_library;
+    if (t.empty() || t == library) return true;
+    const auto lower = [](std::string s) {
+        for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return s;
+    };
+    return name && lower(name).find(lower(t)) != std::string::npos;
+}
+
 void call_native_address(Cpu& c, uint32_t address) {
     const uint32_t i = (address - kNativeBase) / 8;
     const Native fn = (address & 7) == 0 && i < g_native_count.load(std::memory_order_acquire)
@@ -110,6 +124,8 @@ void call_native_address(Cpu& c, uint32_t address) {
                           : nullptr;
     if (!fn) fatal(&c, "call to %08X, in the runtime's native range but not one of its functions (from %08X)", address, c.lr);
     if (fn == missing_native) fatal(&c, "no native code yet for %s, called from %08X", g_native_slots[i].name, c.lr);
+    if (g->trace && traced("", g_native_slots[i].name)) [[unlikely]]
+        emit("trace: %s (r3=%08X r4=%08X r5=%08X) from %08X\n", g_native_slots[i].name, c.r[3], c.r[4], c.r[5], c.lr);
     if (g_before) g_before(c);
     fn(c);
     if (g_after) g_after(c);
@@ -121,7 +137,7 @@ void on_replaced(Cpu& c, uint32_t f) {
     const Native fn = g->natives[static_cast<size_t>(e - g->program.imports.data())];
     if (!fn) [[unlikely]]
         fatal(&c, "no native code yet for %s (%s), called from %08X", e->name, e->library, c.lr);
-    if (g->trace && (g->trace_library.empty() || g->trace_library == e->library)) [[unlikely]]
+    if (g->trace && traced(e->library, e->name)) [[unlikely]]
         emit("trace: %s (r3=%08X r4=%08X r5=%08X) from %08X\n", e->name, c.r[3], c.r[4], c.r[5], c.lr);
     if (g_before) g_before(c);
     fn(c);
