@@ -175,7 +175,7 @@ std::optional<Level> read_level(const Surface& s, uint32_t level, const Format& 
         }
         out = std::move(rgba);
     }
-    return Level{tw, th, ts, std::move(out)};
+    return Level{tw, th, ts, std::move(out), static_cast<uint32_t>(span)};
 }
 
 }  // namespace windwaker::texture
