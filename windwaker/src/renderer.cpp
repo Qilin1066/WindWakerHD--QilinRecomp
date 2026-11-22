@@ -243,6 +243,8 @@ struct Renderer::Impl {
     Pictures published;
 
     std::set<std::string> noted;  // things not carried out yet, logged once each
+    bool logging = false;         // the dumped frame: each draw described in draw_log
+    std::string draw_log;
     uint64_t draws = 0, skipped = 0;
 
     explicit Impl(host::Gpu& g) : gpu(g) {}
@@ -385,7 +387,9 @@ struct Renderer::Impl {
         std::memset(u.p + size, 0, abi::kBufferPadding);
         return uploaded[key] = u.address;
     }
-    // The game's memory as 32-bit values (uniform blocks), in whole vec4s.
+    // A uniform block, in whole vec4s. The game keeps its uniform blocks in
+    // the GPU's byte order (little-endian: it swaps them as it writes
+    // them), so they're copied as they are.
     VkDeviceAddress guest_words(uint32_t address, uint32_t size) {
         const auto key = std::pair{address, size};
         if (auto it = uploaded_words.find(key); it != uploaded_words.end()) return it->second;
@@ -393,10 +397,7 @@ struct Renderer::Impl {
         const uint32_t padded = std::max<uint32_t>((size + 15) & ~15u, 16);
         const Upload u = upload(padded);
         std::memset(u.p, 0, padded);
-        for (uint32_t i = 0; i + 4 <= size; i += 4) {
-            const uint32_t v = rt::peek32(address + i);
-            std::memcpy(u.p + i, &v, 4);
-        }
+        std::memcpy(u.p, rt::guest_ptr(address), size);
         return uploaded_words[key] = u.address;
     }
 
@@ -957,6 +958,15 @@ struct Renderer::Impl {
             w[abi::kBanks + 2 * b] = uint32_t(at), w[abi::kBanks + 2 * b + 1] = uint32_t(at >> 32);
             w[abi::kBankSizes + b] = address && size ? std::max<uint32_t>((size + 15) / 16, 1) : 1;
         }
+        if (logging)
+            for (uint32_t b = 0; b < 16; ++b)
+                if (sg.blocks[b].first) {
+                    char line[160];
+                    const uint32_t at = sg.blocks[b].first;
+                    std::snprintf(line, sizeof line, "    %s bank %u: %08X size %u | %08X %08X %08X %08X\n", pixel ? "ps" : "vs", b, at, sg.blocks[b].second,
+                                  rt::peek32(at), rt::peek32(at + 4), rt::peek32(at + 8), rt::peek32(at + 12));
+                    draw_log += line;
+                }
         const Registers& r = st->reg;
         if (pixel) {
             w[abi::kFlags] = (r.sx_alpha_test_control & 7) | ((r.sx_alpha_test_control >> 3) & 1 ? abi::kFlagAlphaTest : 0);
@@ -989,6 +999,14 @@ struct Renderer::Impl {
                 e[0] = uint32_t(at), e[1] = uint32_t(at >> 32), e[2] = a.size, e[3] = a.stride, e[4] = be(s + 8);
                 e[5] = be(s + 0xC), e[6] = be(s + 0x18), e[7] = be(s + 0x1C);
                 e[8] = be(s + 0x10) == 1 ? std::max<uint32_t>(be(s + 0x14), 1) : 0;
+                if (logging) {
+                    char line[200];
+                    const uint32_t first = a.address + e[4];
+                    std::snprintf(line, sizeof line, "    R%u sem %u: buf %u %08X size %u stride %u off %u fmt %03X mask %08X endian %u div %u | %08X %08X %08X %08X\n",
+                                  i + 1, f.semantics[i], buffer, a.address, a.size, a.stride, e[4], e[5], e[6], e[7], e[8], rt::peek32(first),
+                                  rt::peek32(first + 4), rt::peek32(first + 8), rt::peek32(first + 12));
+                    draw_log += line;
+                }
                 break;
             }
         }
@@ -1239,6 +1257,12 @@ struct Renderer::Impl {
                     break;
                 }
                 if (!found) colour = texture_view(t);
+                if (logging) {
+                    char line[160];
+                    std::snprintf(line, sizeof line, "    tex%u %08X %ux%u fmt %03X tile %u%s\n", i, s.image, s.width, s.height, s.format, t[0x30 / 4],
+                                  found ? " (a render target)" : "");
+                    draw_log += line;
+                }
             }
             info[i] = {sampler_of(sg.samplers[i], false), colour, VK_IMAGE_LAYOUT_GENERAL};
             info[16 + i] = {sampler_of(sg.samplers[i], true), depth, VK_IMAGE_LAYOUT_GENERAL};
@@ -1364,15 +1388,21 @@ struct Renderer::Impl {
         const uint32_t sx = std::min(r.scissor[0], width), sy = std::min(r.scissor[1], height);
         const VkRect2D sc{{int32_t(sx), int32_t(sy)}, {std::min(r.scissor[2], width - sx), std::min(r.scissor[3], height - sy)}};
         vkCmdSetScissor(cmd, 0, 1, &sc);
-        const uint32_t pm = r.pa_su_sc_mode_cntl;
+        // QILIN_RENDER_DEBUG: "nodepth" (no depth tests), "nocull" (no culling): for finding what hides a draw.
+        static const std::string debug = [] {
+            const char* e = std::getenv("QILIN_RENDER_DEBUG");
+            return std::string(e ? e : "");
+        }();
+        const uint32_t pm = debug.find("nocull") != std::string::npos ? r.pa_su_sc_mode_cntl & ~3u : r.pa_su_sc_mode_cntl;
         vkCmdSetCullMode(cmd, VkCullModeFlags((pm & 1 ? VK_CULL_MODE_FRONT_BIT : 0) | (pm & 2 ? VK_CULL_MODE_BACK_BIT : 0)));
-        // The flipped viewport reverses the winding Vulkan sees.
-        vkCmdSetFrontFace(cmd, (pm >> 2) & 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+        // FACE: 0 counter-clockwise. The negative-height viewport keeps
+        // OpenGL's winding, which is GX2's.
+        vkCmdSetFrontFace(cmd, (pm >> 2) & 1 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
         vkCmdSetPrimitiveTopology(cmd, topology);
         vkCmdSetPrimitiveRestartEnable(cmd, VK_FALSE);
         vkCmdSetRasterizerDiscardEnable(cmd, r.rasteriser ? VK_FALSE : VK_TRUE);
         const uint32_t dc = r.db_depth_control;
-        vkCmdSetDepthTestEnable(cmd, depth_view && ((dc >> 1) & 1));
+        vkCmdSetDepthTestEnable(cmd, depth_view && ((dc >> 1) & 1) && debug.find("nodepth") == std::string::npos);
         vkCmdSetDepthWriteEnable(cmd, depth_view && ((dc >> 2) & 1));
         vkCmdSetDepthCompareOp(cmd, compare(dc >> 4));
         vkCmdSetDepthBoundsTestEnable(cmd, VK_FALSE);
@@ -1396,6 +1426,23 @@ struct Renderer::Impl {
         vkCmdSetDepthBias(cmd, u2f(r.poly_offset[1]), u2f(r.poly_offset[4]), u2f(r.poly_offset[0]) / 16.0f);
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof records, records);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, sets, 0, nullptr);
+        if (logging) {
+            char line[400];
+            std::snprintf(line, sizeof line,
+                          "draw %llu: mode %u count %u inst %u%s | targets %zu (%ux%u) depth %s | vs %016llx ps %016llx | dc %08X cull %X blend %08X/%08X mask %08X | vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f\n",
+                          static_cast<unsigned long long>(draws), mode, count, instances, indexed ? " indexed" : "", views.size(), width, height,
+                          depth_view ? "yes" : "no", static_cast<unsigned long long>(vs.key), static_cast<unsigned long long>(ps.key),
+                          r.db_depth_control, r.pa_su_sc_mode_cntl, r.cb_color_control, r.cb_blend_control[0], r.cb_target_mask,
+                          double(r.viewport[0]), double(r.viewport[1]), double(r.viewport[2]), double(r.viewport[3]), double(r.viewport[4]),
+                          double(r.viewport[5]));
+            draw_log += line;
+            for (uint32_t t = 0; t < 8; ++t)
+                if (!st->colour[t].empty() && ((ps.outputs >> t) & 1)) {
+                    const Surface c = buffer_of(st->colour[t].data());
+                    std::snprintf(line, sizeof line, "    target%u %08X %ux%u fmt %03X\n", t, c.image, c.width, c.height, c.format);
+                    draw_log += line;
+                }
+        }
         // The draw.
         if (indexed || quads) {
             const uint32_t type = indexed ? k.r[2] : 1;
@@ -1568,6 +1615,12 @@ struct Renderer::Impl {
             zeros = z.address;
         }
         draws = skipped = 0;
+        static const uint64_t dump_at = [] {
+            const char* e = std::getenv("QILIN_DUMP_FRAME");
+            return e && *e ? std::strtoull(e, nullptr, 10) : 0ull;
+        }();
+        logging = dump_at && f.number == dump_at;
+        draw_log.clear();
         bool tv_new = false, drc_new = false;
         for (const gx2::Command& k : f.commands) {
             const std::string_view name = k.name;
@@ -1580,6 +1633,10 @@ struct Renderer::Impl {
             } else if (name == "GX2ClearDepthStencilEx") {
                 if (k.has(0)) clear_depth(copy_of(k, 0, 0xAC), k.f[0], k.r[1], k.r[2]);
             } else if (name == "GX2CopyColorBufferToScanBuffer") {
+                if (logging && k.has(0)) {
+                    const Surface c = buffer_of(&k.data[k.structs[0]]);
+                    draw_log += "scan copy " + std::to_string(k.r[1]) + " from " + std::to_string(c.image) + " " + std::to_string(c.width) + "x" + std::to_string(c.height) + "\n";
+                }
                 copy_to_scan(k, f, index, tv_new, drc_new);
             } else if (name == "GX2CopySurface") {
                 copy_surface(k);
@@ -1622,11 +1679,12 @@ struct Renderer::Impl {
         }
         published.frame = f.number;
         published.draws = draws;
-        static const uint64_t dump_at = [] {
-            const char* e = std::getenv("QILIN_DUMP_FRAME");
-            return e && *e ? std::strtoull(e, nullptr, 10) : 0ull;
-        }();
-        if (dump_at && f.number == dump_at) dump(f.number);
+        if (logging) {
+            const char* dir_env = std::getenv("QILIN_DUMP_DIR");
+            std::ofstream(std::string(dir_env && *dir_env ? dir_env : ".") + "/frame" + std::to_string(f.number) + "_draws.txt") << draw_log;
+            dump(f.number);
+            logging = false;
+        }
         if (f.number % 300 == 1)
             rt::log("renderer: frame %llu: %llu draws (%llu not), %zu pipelines, %zu shaders", static_cast<unsigned long long>(f.number),
                     static_cast<unsigned long long>(draws), static_cast<unsigned long long>(skipped), pipelines.size(), modules.size());
