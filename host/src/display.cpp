@@ -1278,9 +1278,10 @@ Display::PresentStats Display::take_present_stats() {
 }
 const FrameTimes& Display::frame_times() const { return impl_->times; }
 
+void Display::pause_frame_times() { impl_->counting = false; }
+
 void Display::present_again() {
     Impl& d = *impl_;
-    d.counting = false;  // the pause isn't a frame time
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     if (!d.shown_any) {  // nothing yet: black
         static const uint8_t black[4] = {0, 0, 0, 255};

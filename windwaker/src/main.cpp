@@ -168,6 +168,7 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     while (!running.done && display.poll()) {
         menu.tick();
         if (menu.quit_requested()) break;
+        if (menu.take_dump_request()) renderer.dump_next(menu.dump_folder());
         // The controller the game is given. With the Pro Controller, the game
         // plays on the television alone: the GamePad's screen isn't shown, and
         // it isn't touched or turned.
@@ -279,6 +280,7 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             else display.present(1, 1, tv_pixel, 16.0f / 9.0f, 1080);
             shown = now;
         } else {
+            if (menu.is_open()) display.pause_frame_times();  // the game is paused under it
             display.present_again();
         }
         if (!settings.vsync) std::this_thread::sleep_for(std::chrono::milliseconds(4));

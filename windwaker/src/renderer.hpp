@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -40,6 +41,11 @@ public:
         bool operator==(const Options&) const = default;
     };
     void set_options(const Options& o);
+
+    // Save the next frame (each draw's state and shaders, every colour
+    // buffer and texture it used, as with QILIN_DUMP_FRAME) into `folder`,
+    // made if it isn't there. For bug reports: F9.
+    void dump_next(const std::filesystem::path& folder);
 
     // Carry out a frame (on the program's thread).
     void render(const gx2::Frame& frame);

@@ -43,6 +43,9 @@ public:
     // the game has parked, builds the menu's (or the hint's) drawing.
     void tick();
     bool quit_requested() const { return quit_; }
+    // F9 was pressed (once each press): save the next frame, into dump_folder().
+    bool take_dump_request() { return std::exchange(dump_requested_, false); }
+    std::filesystem::path dump_folder() const { return folder_ / "frames"; }
     // Whether the controls changed since the last call (the main loop's
     // table of them is rebuilt).
     bool take_controls_changed();
@@ -68,6 +71,7 @@ private:
     qilin::host::Display& display_;
     Settings& s_;
     std::filesystem::path folder_;
+    bool dump_requested_ = false;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
     bool sdl_backend_ = false, vulkan_backend_ = false;
     bool hint_ = false, drawn_ = false, peek_ = false, controls_changed_ = false;

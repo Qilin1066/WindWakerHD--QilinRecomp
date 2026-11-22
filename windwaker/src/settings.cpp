@@ -79,7 +79,7 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
             return false;
         }
         if (key_reserved(name)) {
-            why = "key:" + name + " is kept for the program (Escape and F1 open the settings menu, F3 the frame times, F11 is full screen)";
+            why = "key:" + name + " is kept for the program (Escape and F1 open the settings menu, F3 the frame times, F9 saves a frame for bug reports, F11 is full screen)";
             return false;
         }
         b = {Binding::kKey, 0, name};
@@ -114,7 +114,7 @@ const char* pad_button_name(uint32_t bit) {
 
 bool key_reserved(const std::string& name) {
     const std::string l = lower(trim(name));
-    return l == "escape" || l == "f1" || l == "f3" || l == "f11";
+    return l == "escape" || l == "f1" || l == "f3" || l == "f9" || l == "f11";
 }
 
 std::string binding_text(const Binding& b) {
@@ -496,7 +496,7 @@ std::string settings_text(const Settings& s) {
         "#   pad:<button>  a controller's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back\n"
         "#                 Guide LB RB LT RT L3 R3\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace,\n"
-        "#                 Tab, Left Shift, Keypad 8 ... (not Escape, F1, F3 or F11: they're the program's)\n"
+        "#                 Tab, Left Shift, Keypad 8 ... (not Escape, F1, F3, F9 or F11: they're the program's)\n"
         "#   mouse         the mouse's left button\n"
         "# The face buttons are where they sit on the GamePad: its A is on the right, which is an Xbox pad's B.\n"
         "# A controller's sticks are the GamePad's sticks; the left_stick_ and right_stick_ lines are keys for\n"
