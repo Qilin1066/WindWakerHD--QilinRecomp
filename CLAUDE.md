@@ -82,9 +82,9 @@ Before a milestone commit: tests pass, warnings are clean (`QILIN_WERROR`), and 
 
 1. Play on past the prologue (the owner's PC; in the cloud: `xdotool` presses a minute apart, as the title runs at two or three frames a second). Learnt on the way, for the next stops: the game decides the touch screen is touched from the samples' validity field, not the touched flag (`vpad.cpp`); a frame's rendering gives the game thread's core up (`kernel::outside`); `QILIN_INPUT_LOG=1` and `QILIN_TRACE=<text>` show what the game reads and calls. Play past the title on a real GPU (the owner's PC: lavapipe in the cloud runs the title at about two frames a second); each stop or `renderer: ... not carried out yet` line says what's next. The frame dump (`QILIN_DUMP_FRAME`, `docs/graphics.md`) and `qilin latte` are the tools.
 2. Speed: finer barriers than the full ones between passes, fewer descriptor writes (sets cached by content), uploads of the game's buffers only when they change.
-3. Multisampling and rectangles (not seen in the game yet); blending between a volume texture's slices (the nearest is sampled); the open questions in `docs/graphics.md` (GX2's default state, polygon offset units).
+3. Multisampling and rectangles, only if the game turns out to use them: it doesn't import `GX2ResolveAAColorBuffer`, no multisampled buffer and no `GX2ExpandAAColorBuffer` call has been seen, and rectangles (a fourth corner the GPU makes) would need geometry shaders made at build time; both are logged once if used. Blending between a volume texture's slices (the nearest is sampled); the open questions in `docs/graphics.md` (GX2's default state, polygon offset units).
 4. Listen to AX's aux buses and filters (written without a run; the biquad's format is a guess, `ax_dsp.hpp`); the GamePad's own mix.
-5. Try the GamePad's own window (written without a run); check the motion sensors' units and axes against the game's aiming.
+5. Try Pro Controller mode through Controller Selection (the default now), and the GamePad's own window (GamePad mode; written without a run).
 
 ## Conventions
 
