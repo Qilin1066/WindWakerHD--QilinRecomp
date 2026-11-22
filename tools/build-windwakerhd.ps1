@@ -96,14 +96,17 @@ if (-not $Game -or -not (Test-Path $Game)) {
 
 $configure = @("-S", $root, "-B", $build, "-DQILIN_GAME=$Game")
 # How many of the game's files to compile at once: one per core, but no more
-# than the memory holds (about 3 GB each with Visual Studio's compiler, and
-# 4 GB left for everything else).
+# than the memory free now holds (about 3 GB each with Visual Studio's
+# compiler, and 2 GB kept back), so other programs running at the same time
+# (another build, say) don't run the PC out of memory.
 if ($onWindows) {
     $cores = [Environment]::ProcessorCount
-    $memoryGB = [int][math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
-    $byMemory = [int][math]::Floor(($memoryGB - 4) / 3)
+    $os = Get-CimInstance Win32_OperatingSystem
+    $memoryGB = [int][math]::Floor($os.TotalVisibleMemorySize / 1MB)
+    $freeGB = [int][math]::Floor($os.FreePhysicalMemory / 1MB)
+    $byMemory = [int][math]::Floor(($freeGB - 2) / 3)
     $jobs = [int][math]::Max(1, [math]::Min([int]$cores, $byMemory))
-    Write-Host "Compiling $jobs files at once ($cores cores, $memoryGB GB of memory)"
+    Write-Host "Compiling $jobs files at once ($cores cores; $freeGB of $memoryGB GB of memory free)"
     $configure += "-DQILIN_MSVC_JOBS=$jobs"
 }
 $started = Get-Date
