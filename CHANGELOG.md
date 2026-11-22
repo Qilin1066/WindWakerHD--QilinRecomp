@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-11-22
+
+The renderer: the title screen draws.
+
 ### Added
 - The engine's shader archives (`BAHS`, `.sharcfb`) are read: their layout is in `docs/graphics.md`. `qilin assets` counts the shader programs in a content folder (the whole game: 11,765 distinct vertex and 18,246 pixel programs) and, with `--check`, checks a run's programs against them.
 - `QILIN_SHADER_DUMP=<folder>`: the game writes each shader program it uses there, once.
