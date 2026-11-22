@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-11-22
+
+Into the game: from the title through Controller Selection, File Selection and naming Link, the prologue, and onto Outset Island.
+
 ### Added
 - `QILIN_TRACE=<text>` traces only the native functions of the library named, or whose names hold the text (any case): `QILIN_TRACE=swkbd` for the software keyboard, whose functions the game finds with `OSDynLoad` (those calls are traced now too).
 - `QILIN_INPUT_LOG=1` logs each change in the GamePad buttons the game reads.
