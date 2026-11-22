@@ -68,7 +68,10 @@ private:
             if (rel) throw fail("an indexed register in a program scanned as not indexing them");
             const uint32_t key = gpr * 4 + chan;
             if (auto it = reg_vars_.find(key); it != reg_vars_.end()) return it->second;
-            const Id var = m_.local(m_.t_ptr(Function, u_));
+            // Zero until written: a program may read a register it never
+            // wrote, and an uninitialised variable is undefined (NVIDIA's
+            // driver gave such reads garbage: black patches, missing parts).
+            const Id var = m_.local(m_.t_ptr(Function, u_), cu(0));
             reg_vars_[key] = var;
             return var;
         }
@@ -969,11 +972,11 @@ std::vector<uint32_t> Translator::run() {
     m_.begin_function(fn, void_, m_.t_func(void_));
     rec_ = record();
     constant_pointers();
-    if (indexed_regs_) regs_ = m_.local(m_.t_ptr(Function, m_.t_array(uv4_, 128)));
+    if (indexed_regs_) regs_ = m_.local(m_.t_ptr(Function, m_.t_array(uv4_, 128)), m_.c_null(m_.t_array(uv4_, 128)));
     ar_ = m_.local(m_.t_ptr(Function, i_));
     pred_ = m_.local(m_.t_ptr(Function, b_));
     active_ = m_.local(m_.t_ptr(Function, b_));
-    stack_ = m_.local(m_.t_ptr(Function, m_.t_array(b_, 32)));
+    stack_ = m_.local(m_.t_ptr(Function, m_.t_array(b_, 32)), m_.c_null(m_.t_array(b_, 32)));
     sp_ = m_.local(m_.t_ptr(Function, u_));
     m_.op_void(OpStore, {ar_, m_.c_int(0)});
     m_.op_void(OpStore, {pred_, m_.c_bool(false)});

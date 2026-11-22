@@ -2111,11 +2111,38 @@ struct Renderer::Impl {
         }
     }
 
+    // Where a frame's time goes, over the log's 300 frames: the whole frame
+    // (swap to swap), the renderer's own work on the CPU, and its wait for
+    // the GPU to finish the frame three back.
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last_swap{};
+    double sum_frame = 0, sum_render = 0, sum_wait = 0, max_frame = 0;
+    uint32_t timed = 0;
+
     void render(const gx2::Frame& f) {
+        const Clock::time_point start = Clock::now();
+        if (last_swap != Clock::time_point{}) {
+            const double ms = std::chrono::duration<double, std::milli>(start - last_swap).count();
+            sum_frame += ms, max_frame = std::max(max_frame, ms), ++timed;
+        }
+        last_swap = start;
+        render_frame(f);
+        sum_render += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        if (f.number % 300 == 1 && timed) {
+            rt::log("renderer: frames %.1f ms on average (%.0f fps; the slowest %.1f ms): the renderer %.1f ms of it on the CPU, "
+                    "%.1f ms of that waiting for the GPU; the rest is the game's own code",
+                    sum_frame / timed, 1000.0 * timed / sum_frame, max_frame, sum_render / timed, sum_wait / timed);
+            sum_frame = sum_render = sum_wait = max_frame = 0, timed = 0;
+        }
+    }
+
+    void render_frame(const gx2::Frame& f) {
         const uint32_t index = static_cast<uint32_t>(f.number % kSlots);
         slot = &slots[index];
         frame = f.number;
+        const Clock::time_point wait_start = Clock::now();
         check(vkWaitForFences(gpu.device, 1, &slot->done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        sum_wait += std::chrono::duration<double, std::milli>(Clock::now() - wait_start).count();
         check(vkResetFences(gpu.device, 1, &slot->done), "vkResetFences");
         check(vkResetCommandPool(gpu.device, slot->pool, 0), "vkResetCommandPool");
         check(vkResetDescriptorPool(gpu.device, slot->descriptors, 0), "vkResetDescriptorPool");

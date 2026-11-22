@@ -88,6 +88,7 @@ Id Module::constant(Op o, Id type, std::initializer_list<uint32_t> value) {
     cache_.emplace(std::move(key), r);
     return r;
 }
+Id Module::c_null(Id type) { return constant(OpConstantNull, type, {}); }
 Id Module::c_uint(uint32_t v) { return constant(OpConstant, t_uint(), {v}); }
 Id Module::c_int(int32_t v) { return constant(OpConstant, t_int(), {static_cast<uint32_t>(v)}); }
 Id Module::c_float_bits(uint32_t bits) { return constant(OpConstant, t_float(), {bits}); }
@@ -188,6 +189,11 @@ Id Module::ext(Id type, GlslOp g, std::initializer_list<Id> operands) {
 Id Module::local(Id ptr_type) {
     const Id r = id();
     emit(fn_vars_, OpVariable, {ptr_type, r, Function});
+    return r;
+}
+Id Module::local(Id ptr_type, Id init) {
+    const Id r = id();
+    emit(fn_vars_, OpVariable, {ptr_type, r, Function, init});
     return r;
 }
 Id Module::label() {
