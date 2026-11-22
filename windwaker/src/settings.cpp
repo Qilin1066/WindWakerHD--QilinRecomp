@@ -167,6 +167,8 @@ Settings default_settings() {
     return s;
 }
 
+const char* controller_name(Controller c) { return c == Controller::pro ? "pro" : "gamepad"; }
+
 const char* motion_name(Motion m) {
     switch (m) {
         case Motion::gyro: return "gyro";
@@ -325,6 +327,12 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             continue;
         }
         // [controls]
+        if (name == "controller") {
+            if (v == "pro") s.controller = Controller::pro;
+            else if (v == "gamepad") s.controller = Controller::gamepad;
+            else return fail("controller is pro or gamepad");
+            continue;
+        }
         if (name == "rumble") {
             if (!boolean(s.rumble)) return false;
             continue;
@@ -408,7 +416,10 @@ std::string settings_text(const Settings& s) {
         "gamepad_size = " + std::to_string(s.gamepad_size) + "\n"
         "\n"
         "[controls]\n"
-        "# The GamePad's rumble, on the controller.\n"
+        "# The controller the game is given: pro (a Wii U Pro Controller: the game on the television alone)\n"
+        "# or gamepad (the Wii U GamePad: its screen, touch and motion too). Pick it at Controller Selection.\n"
+        "controller = " + std::string(controller_name(s.controller)) + "\n"
+        "# The rumble, on the controller.\n"
         "rumble = " + b(s.rumble) + "\n"
         "# What turns the GamePad (the game aims by its motion): gyro (a controller's gyroscope, if it has one),\n"
         "# mouse (moving the mouse with its right button held), or off. motion_speed: 25 to 400 (percent).\n"

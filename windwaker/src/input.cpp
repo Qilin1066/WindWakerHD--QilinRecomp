@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <utility>
 
 #include "qilin/host/pad.hpp"
 
@@ -71,6 +72,32 @@ void set_gamepad(const GamePadInput& in) {
 GamePadInput gamepad() {
     const std::lock_guard lock(g_mutex);
     return g_state;
+}
+
+std::atomic<Controller> g_controller{Controller::pro};
+void set_controller(Controller c) { g_controller.store(c, std::memory_order_relaxed); }
+Controller controller() { return g_controller.load(std::memory_order_relaxed); }
+
+uint32_t pro_buttons(const GamePadInput& in) {
+    static constexpr std::pair<uint32_t, uint32_t> kMap[] = {
+        {vpad::kA, pro::kA},         {vpad::kB, pro::kB},         {vpad::kX, pro::kX},       {vpad::kY, pro::kY},
+        {vpad::kL, pro::kL},         {vpad::kR, pro::kR},         {vpad::kZL, pro::kZL},     {vpad::kZR, pro::kZR},
+        {vpad::kPlus, pro::kPlus},   {vpad::kMinus, pro::kMinus}, {vpad::kHome, pro::kHome}, {vpad::kUp, pro::kUp},
+        {vpad::kDown, pro::kDown},   {vpad::kLeft, pro::kLeft},   {vpad::kRight, pro::kRight}, {vpad::kStickL, pro::kStickL},
+        {vpad::kStickR, pro::kStickR}};
+    uint32_t b = 0;
+    for (const auto& [from, to] : kMap)
+        if (in.hold & from) b |= to;
+    constexpr float kHalf = 0.5f;
+    if (in.lx < -kHalf) b |= pro::kLStickLeft;
+    if (in.lx > kHalf) b |= pro::kLStickRight;
+    if (in.ly < -kHalf) b |= pro::kLStickDown;
+    if (in.ly > kHalf) b |= pro::kLStickUp;
+    if (in.rx < -kHalf) b |= pro::kRStickLeft;
+    if (in.rx > kHalf) b |= pro::kRStickRight;
+    if (in.ry < -kHalf) b |= pro::kRStickDown;
+    if (in.ry > kHalf) b |= pro::kRStickUp;
+    return b;
 }
 
 bool rumble_on() { return g_rumble.load(std::memory_order_relaxed); }

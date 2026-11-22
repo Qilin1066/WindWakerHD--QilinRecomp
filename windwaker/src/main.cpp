@@ -168,13 +168,19 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     while (!running.done && display.poll()) {
         menu.tick();
         if (menu.quit_requested()) break;
+        // The controller the game is given. With the Pro Controller, the game
+        // plays on the television alone: the GamePad's screen isn't shown, and
+        // it isn't touched or turned.
+        windwaker::set_controller(settings.controller);
+        const bool pro = settings.controller == windwaker::Controller::pro;
         // The GamePad's own window, open while it's chosen; closing it by hand
         // puts the GamePad's picture back in the corner.
         if (display.second_window_close_requested() && settings.gamepad_screen == GamePadScreen::window)
             settings.gamepad_screen = GamePadScreen::inset;
-        if (settings.gamepad_screen == GamePadScreen::window) display.open_second_window("The Wind Waker HD: the GamePad", 854, 480);
+        if (!pro && settings.gamepad_screen == GamePadScreen::window)
+            display.open_second_window("The Wind Waker HD: the GamePad", 854, 480);
         else if (display.second_window_open()) display.close_second_window();
-        const GamePadScreen screen = settings.gamepad_screen;
+        const GamePadScreen screen = pro ? GamePadScreen::hidden : settings.gamepad_screen;
         const bool tab_down = display.key_down(tab);
         if (screen == GamePadScreen::swap && tab_down && !tab_was_down && !menu.is_open()) pad_in_front = !pad_in_front;
         tab_was_down = tab_down;
@@ -194,7 +200,9 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         last_frame = now_time;
         const float speed = float(settings.motion_speed) / 100.0f;
         float turn_x = 0, turn_y = 0, turn_z = 0;  // radians a second about the GamePad's axes
-        if (!menu.is_open() && settings.motion == windwaker::Motion::gyro) {
+        if (pro) {
+            // No motion: the Pro Controller has none.
+        } else if (!menu.is_open() && settings.motion == windwaker::Motion::gyro) {
             display.gyro(turn_x, turn_y, turn_z);
             turn_x *= speed, turn_y *= speed, turn_z *= speed;
         } else if (!menu.is_open() && settings.motion == windwaker::Motion::mouse && display.mouse_right()) {
@@ -204,7 +212,7 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             turn_y = -dx * kRadiansPerPixel * speed / dt;
             turn_x = -dy * kRadiansPerPixel * speed / dt;
         }
-        display.capture_mouse(!menu.is_open() && settings.motion == windwaker::Motion::mouse && display.mouse_right());
+        display.capture_mouse(!pro && !menu.is_open() && settings.motion == windwaker::Motion::mouse && display.mouse_right());
         if (settings.motion == windwaker::Motion::off) windwaker::recentre(motion);
         else windwaker::turn(motion, turn_x, turn_y, turn_z, dt);
         // The GamePad, from the controller and the keyboard; nothing while the

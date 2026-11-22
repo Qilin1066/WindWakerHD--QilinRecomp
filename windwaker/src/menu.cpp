@@ -463,16 +463,27 @@ void Menu::draw_menu() {
 }
 
 void Menu::controls_page() {
+    const bool pro = s_.controller == Controller::pro;
+    ImGui::SeparatorText("The controller the game is given");
+    int which = int(s_.controller);
+    ImGui::RadioButton("Wii U Pro Controller (the game on the television alone)", &which, int(Controller::pro));
+    ImGui::SameLine();
+    ImGui::RadioButton("Wii U GamePad (its screen, touch and motion too)", &which, int(Controller::gamepad));
+    s_.controller = Controller(which);
+    ImGui::TextDisabled("The game asks at Controller Selection: press A there. Changing this mid-game is the same as");
+    ImGui::TextDisabled("unplugging one and picking up the other.");
+    const char* plays = pro ? "the Pro Controller" : "the GamePad";
     ImGui::SeparatorText("Controllers");
     int n = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
-    if (n == 0) ImGui::TextDisabled("None connected: the keyboard plays the GamePad.");
+    if (n == 0) ImGui::TextDisabled("None connected: the keyboard plays %s.", plays);
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetGamepadNameForID(ids[i]);
-        ImGui::BulletText("%s%s", name ? name : "A controller", i == 0 ? " (plays the GamePad)" : "");
+        ImGui::BulletText("%s%s%s%s", name ? name : "A controller", i == 0 ? " (plays " : "", i == 0 ? plays : "", i == 0 ? ")" : "");
     }
     SDL_free(ids);
     ImGui::Checkbox("Rumble", &s_.rumble);
+    if (pro) ImGui::BeginDisabled();  // the Pro Controller has no motion sensors
     ImGui::SeparatorText("Motion (the game aims by turning the GamePad)");
     int motion = int(s_.motion);
     ImGui::RadioButton("A controller's gyroscope", &motion, int(Motion::gyro));
@@ -487,8 +498,10 @@ void Menu::controls_page() {
     }
     if (s_.motion == Motion::gyro && !display_.has_gyro())
         ImGui::TextDisabled("(The controller in use has no gyroscope that SDL can read.)");
+    if (pro) ImGui::EndDisabled();
 
-    ImGui::SeparatorText("The GamePad's controls (a controller's sticks are its sticks)");
+    ImGui::SeparatorText(pro ? "The Pro Controller's controls (a controller's sticks are its sticks)"
+                             : "The GamePad's controls (a controller's sticks are its sticks)");
     ImGuiIO& io = ImGui::GetIO();
     if (ImGui::BeginTable("bindings", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("Button", ImGuiTableColumnFlags_WidthStretch, 0.28f);
@@ -616,6 +629,12 @@ void Menu::display_page() {
     }
     if (!display_.mode_note().empty()) ImGui::TextWrapped("%s", display_.mode_note().c_str());
     ImGui::SeparatorText("The GamePad's screen");
+    const bool pro = s_.controller == Controller::pro;
+    if (pro) {
+        ImGui::TextDisabled("Not shown: the game is given a Pro Controller, and plays on the television alone");
+        ImGui::TextDisabled("(Controls page).");
+        ImGui::BeginDisabled();
+    }
     int screen = int(s_.gamepad_screen);
     ImGui::RadioButton("In a corner", &screen, int(GamePadScreen::inset));
     ImGui::SameLine();
@@ -630,7 +649,7 @@ void Menu::display_page() {
         if (ImGui::SliderInt("Its size", &size, 10, 50, "%d%% of the width", ImGuiSliderFlags_AlwaysClamp)) s_.gamepad_size = unsigned(size);
     }
     ImGui::TextDisabled("The map, the items and the menus the game puts on the GamePad: click or drag on it to touch it.");
-    ImGui::TextDisabled("(Its picture is blank until the graphics are in.)");
+    if (pro) ImGui::EndDisabled();
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();
     ImGui::TextDisabled("(any key or button comes back)");

@@ -13,10 +13,13 @@
 //
 // Results are nn::Result values: success is 0 or positive; a failure is the
 // level in bits 29-31, the module in bits 20-28 and a description.
+#include <bit>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 #include "cafe.hpp"
+#include "input.hpp"
 #include "kernel.hpp"
 #include "keyboard.hpp"
 #include "qilin/rt/system.hpp"
@@ -101,22 +104,68 @@ void olv_none(rt::Cpu& c) {
 
 // ---------------------------------------------------------------- padscore: the Wii Remotes
 
+// With Settings::controller pro, a Wii U Pro Controller on channel 0, fed by
+// the player's controls (input.cpp's pro_buttons); nothing on the others.
+// Layouts and values are wut's (zlib licence): KPADStatus is 0xF0 bytes, its
+// extension type at 0x5C and error at 0x5D, the Pro Controller's hold,
+// trigger and release at 0x60, 0x64, 0x68, its sticks at 0x6C and 0x74
+// (floats, -1 to 1, y up), charging 0x7C, wired 0x80; the game reads these.
 constexpr uint32_t kNoController = static_cast<uint32_t>(-1);  // WPAD_ERROR_NO_CONTROLLER
-// int32_t WPADProbe(WPADChan, WPADExtensionType*): nothing on any channel.
+constexpr uint32_t kExtPro = 0x1F, kExtNotFound = 0xFD;      // WPAD_EXT_PRO_CONTROLLER, _DEV_NOT_FOUND
+constexpr int32_t kKpadOk = 0, kKpadInvalidController = -2;   // KPAD_ERROR_OK, _INVALID_CONTROLLER
+constexpr uint32_t kKpadStatusSize = 0xF0;
+bool pro_on(uint32_t chan) { return chan == 0 && controller() == Controller::pro; }
+std::mutex g_kpad_mutex;
+uint32_t g_pro_previous = 0;  // the buttons the last read gave held
+
+// int32_t WPADProbe(WPADChan, WPADExtensionType*)
 void WPADProbe(rt::Cpu& c) {
-    if (c.r[4]) rt::poke32(c.r[4], 0xFD);  // WPAD_EXT_DEV_NOT_FOUND
-    c.r[3] = kNoController;
+    const bool on = pro_on(c.r[3]);
+    if (c.r[4]) rt::poke32(c.r[4], on ? kExtPro : kExtNotFound);
+    c.r[3] = on ? 0 : kNoController;
 }
-// int32_t KPADReadEx(KPADChan, KPADStatus*, uint32_t count, KPADError*): no samples.
+// uint32_t KPADReadEx(KPADChan, KPADStatus*, uint32_t count, KPADError*): the
+// newest sample, one, for the Pro Controller; none (an invalid controller) elsewhere.
 void KPADReadEx(rt::Cpu& c) {
-    if (c.r[6]) rt::poke32(c.r[6], kNoController);
-    c.r[3] = 0;
+    const uint32_t chan = c.r[3], out = c.r[4], count = c.r[5], error = c.r[6];
+    if (!pro_on(chan) || count == 0) {
+        if (error) rt::poke32(error, static_cast<uint32_t>(pro_on(chan) ? kKpadOk : kKpadInvalidController));
+        c.r[3] = 0;
+        return;
+    }
+    if (!rt::mapped(out, kKpadStatusSize)) rt::fatal(&c, "KPADReadEx into %08X, which isn't memory", out);
+    const GamePadInput in = gamepad();
+    const uint32_t hold = pro_buttons(in);
+    uint32_t previous;
+    {
+        const std::lock_guard g(g_kpad_mutex);
+        previous = g_pro_previous;
+        g_pro_previous = hold;
+    }
+    const auto put_float = [](uint32_t a, float v) { rt::poke32(a, std::bit_cast<uint32_t>(v)); };
+    std::memset(rt::guest_ptr(out), 0, kKpadStatusSize);
+    rt::poke8(out + 0x5C, kExtPro);
+    rt::poke8(out + 0x5D, 0);
+    rt::poke32(out + 0x60, hold);
+    rt::poke32(out + 0x64, hold & ~previous);
+    rt::poke32(out + 0x68, previous & ~hold);
+    put_float(out + 0x6C, in.lx), put_float(out + 0x70, in.ly);
+    put_float(out + 0x74, in.rx), put_float(out + 0x78, in.ry);
+    rt::poke32(out + 0x7C, 0);  // not charging
+    rt::poke32(out + 0x80, 0);  // wireless
+    if (error) rt::poke32(error, static_cast<uint32_t>(kKpadOk));
+    c.r[3] = 1;
+}
+// void WPADControlMotor(WPADChan, BOOL): the Pro Controller's rumble, on the player's controller.
+void WPADControlMotor(rt::Cpu& c) {
+    if (pro_on(c.r[3])) set_rumble(c.r[4] != 0);
 }
 // uint32_t KPADGetMplsWorkSize(void): the MotionPlus work area a program gives
 // KPADSetMplsWorkarea; with no remotes it's never touched.
 void KPADGetMplsWorkSize(rt::Cpu& c) { c.r[3] = 0x5FE0; }
 void no_controller(rt::Cpu& c) { c.r[3] = kNoController; }
-void WPADGetBatteryLevel(rt::Cpu& c) { c.r[3] = 0; }
+// uint8_t WPADGetBatteryLevel(WPADChan): full (4) for the Pro Controller.
+void WPADGetBatteryLevel(rt::Cpu& c) { c.r[3] = pro_on(c.r[3]) ? 4 : 0; }
 
 // ---------------------------------------------------------------- sysapp, vpadbase
 
@@ -327,7 +376,7 @@ const rt::NativeEntry kOffline[] = {
     {"padscore", "WPADEnableURCC", nothing},
     {"padscore", "WPADEnableWiiRemote", nothing},
     {"padscore", "WPADDisconnect", nothing},
-    {"padscore", "WPADControlMotor", nothing},
+    {"padscore", "WPADControlMotor", WPADControlMotor},
     {"padscore", "WPADControlSpeaker", no_controller},
     {"padscore", "WPADCanSendStreamData", zero},
     {"padscore", "WPADSendStreamData", no_controller},

@@ -58,7 +58,25 @@ GamePadInput compose(const Settings& s, uint32_t pad, const std::function<bool(c
 void set_gamepad(const GamePadInput& in);
 GamePadInput gamepad();
 
-// What the game asked of the rumble (VPADControlMotor): whether it should be on now.
+// The controller the game is given (Settings::controller), as the window's
+// thread last set it; the GamePad's and the Pro Controller's reads go by it.
+void set_controller(Controller c);
+Controller controller();
+
+// WPADProButton's bits (the Pro Controller's buttons, as KPADStatus holds them).
+namespace pro {
+inline constexpr uint32_t kUp = 0x1, kLeft = 0x2, kZR = 0x4, kX = 0x8, kA = 0x10, kY = 0x20, kB = 0x40, kZL = 0x80, kR = 0x200,
+                          kPlus = 0x400, kHome = 0x800, kMinus = 0x1000, kL = 0x2000, kDown = 0x4000, kRight = 0x8000,
+                          kStickR = 0x10000, kStickL = 0x20000, kLStickLeft = 0x40000, kLStickRight = 0x80000,
+                          kLStickDown = 0x100000, kLStickUp = 0x200000, kRStickLeft = 0x400000, kRStickRight = 0x800000,
+                          kRStickDown = 0x1000000, kRStickUp = 0x2000000;
+}
+// The Pro Controller's buttons for the same controls: the GamePad's buttons
+// as the Pro Controller's (it has the same ones), and its sticks past half
+// way as the stick-emulation bits.
+uint32_t pro_buttons(const GamePadInput& in);
+
+// What the game asked of the rumble (VPADControlMotor, WPADControlMotor): whether it should be on now.
 bool rumble_on();
 void set_rumble(bool on);
 
