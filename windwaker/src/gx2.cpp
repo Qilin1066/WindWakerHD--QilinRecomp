@@ -208,7 +208,8 @@ void GX2SetSwapInterval(rt::Cpu& c) {
 
 // The display's refreshes, at 60 Hz from GX2Init: the number of the one
 // at or before `t`, and when refresh `n` happens. QILIN_FRAME_RATE=n (a
-// multiple of 15, 30 to 240): the game (swapping every second refresh) paced
+// frames a second, 30 to 480: the game keeps its speed by the clock, so any
+// rate works): the game (swapping every second refresh) paced
 // to n frames a second, with the refreshes counted in eighths
 // (refresh_ticks; the swap interval scaled to match), so a frame that comes
 // late is shown within a sixteenth of a frame, not at the next refresh.
@@ -225,7 +226,7 @@ kernel::Clock::duration refresh_period() {
         double hz = 60.0;
         if (const char* e = std::getenv("QILIN_FRAME_RATE"); e && *e) {
             const unsigned n = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
-            if (n < 30 || n > 240 || n % 15) rt::fatal(nullptr, "QILIN_FRAME_RATE=%s: a multiple of 15 from 30 to 240", e);
+            if (n < 30 || n > 480) rt::fatal(nullptr, "QILIN_FRAME_RATE=%s: 30 to 480 frames a second", e);
             hz = 2.0 * n * refresh_ticks();
             rt::log("GX2: paced to %u frames a second", n);
         }
