@@ -371,6 +371,251 @@ bool emitter_calc(rt::Cpu& c) {
     return true;
 }
 
+// ---------------------------------------------------------------- actors' movement
+
+// An actor (this build's fopAc_ac_c: the GameCube's layout 0x11C further
+// on): +0x314 its position, +0x33C its speed, +0x322 its facing (16-bit),
+// +0x370 its forward speed, +0x374 gravity, +0x378 the fastest it falls.
+// fn_025D6768 (fopAcM_calcSpeed: speed from the forward speed and facing,
+// gravity added to the vertical) is given gravity times s; fn_025D67C0
+// (fopAcM_posMoveF, 45 callers; fn_025D6830, fopAcM_posMove, both, 134)
+// moves the position by speed (and the ground's movement, if given) times
+// s. The speeds stay a step's: they're what the step is a share of.
+constexpr uint32_t kCalcSpeed = 0x025D6768, kPosMoveF = 0x025D67C0;
+std::atomic<uint64_t> g_moves{0};
+
+bool calc_speed(rt::Cpu& c) {
+    const uint32_t actor = c.r[3];
+    const uint32_t gravity = rt::peek32(actor + 884);
+    pokef(actor + 884, std::bit_cast<float>(gravity) * static_cast<float>(g_step));
+    rt::call_original(c, kCalcSpeed);
+    rt::poke32(actor + 884, gravity);
+    return true;
+}
+bool pos_move_f(rt::Cpu& c) {
+    const uint32_t actor = c.r[3], ground = c.r[4];
+    const float t = static_cast<float>(g_step);
+    for (int k = 0; k < 3; ++k) {
+        float v = peekf(actor + 788 + 4 * k) + peekf(actor + 828 + 4 * k) * t;
+        if (ground) v += peekf(ground + 4 * k) * t;
+        pokef(actor + 788 + 4 * k, v);
+    }
+    ++g_moves;
+    return true;
+}
+
+// ---------------------------------------------------------------- easing (cLib)
+
+// The game's easing and chasing (SComponent's cLib_*), used by actors and
+// the camera everywhere, given their share: a fraction k of the way a step
+// becomes 1 - (1 - k)^s, a step's length times s. Their own code then runs
+// (so what they return, as "reached", stays true). The 16-bit angle ones
+// are worked here, with the fraction of a unit each frame leaves kept for
+// the next.
+//   fn_0200ED84 cLib_addCalc2 (v, target f1, k f2, longest f3), 1467 callers
+//   fn_0200EDC8 cLib_addCalc0 (v, k f1, longest f2), 359
+//   fn_0200ECD4 cLib_addCalc (v, target f1, k f2, longest f3, shortest f4), 253
+//   fn_0200F5C8 cLib_chaseF (v, target f1, step f2), 215
+//   fn_0200F428 cLib_addCalcAngleS2 (s16 v, target, divisor, longest), 1244
+//   fn_0200F378 cLib_addCalcAngleS (s16 v, target, divisor, longest, shortest), 317
+constexpr uint32_t kAddCalc2 = 0x0200ED84, kAddCalc0 = 0x0200EDC8, kAddCalc = 0x0200ECD4, kChaseF = 0x0200F5C8;
+constexpr uint32_t kAddCalcAngleS2 = 0x0200F428, kAddCalcAngleS = 0x0200F378;
+std::atomic<uint64_t> g_eases{0};
+
+double share(double k) {  // k of the way a step: the frame's share of it
+    if (k > 0.0 && k < 1.0) return 1.0 - std::pow(1.0 - k, g_step);
+    return k * g_step;
+}
+double single(double v) { return static_cast<double>(static_cast<float>(v)); }
+
+bool add_calc2(rt::Cpu& c) {
+    c.ps0[2] = single(share(c.ps0[2]));
+    c.ps0[3] = single(c.ps0[3] * g_step);
+    ++g_eases;
+    rt::call_original(c, kAddCalc2);
+    return true;
+}
+bool add_calc0(rt::Cpu& c) {
+    c.ps0[1] = single(share(c.ps0[1]));
+    c.ps0[2] = single(c.ps0[2] * g_step);
+    ++g_eases;
+    rt::call_original(c, kAddCalc0);
+    return true;
+}
+bool add_calc(rt::Cpu& c) {
+    c.ps0[2] = single(share(c.ps0[2]));
+    c.ps0[3] = single(c.ps0[3] * g_step);
+    c.ps0[4] = single(c.ps0[4] * g_step);
+    ++g_eases;
+    rt::call_original(c, kAddCalc);
+    return true;
+}
+bool chase_f(rt::Cpu& c) {
+    c.ps0[2] = single(c.ps0[2] * g_step);
+    ++g_eases;
+    rt::call_original(c, kChaseF);
+    return true;
+}
+
+std::unordered_map<uint32_t, double> g_angle_parts;  // the fraction of a unit an angle is owed
+std::mutex g_angle_mutex;
+// The angle at a moved on by d (a fraction of the frame's work), the
+// fraction kept; the angle as it is now.
+int16_t turn_angle(uint32_t a, double d) {
+    const std::lock_guard g(g_angle_mutex);
+    double& part = g_angle_parts[a];
+    const double want = d + part;
+    const double whole = std::trunc(want);
+    part = want - whole;
+    const int16_t v = static_cast<int16_t>(static_cast<int16_t>(rt::peek16(a)) + static_cast<int>(whole));
+    rt::poke16(a, static_cast<uint16_t>(v));
+    return v;
+}
+bool add_calc_angle_s2(rt::Cpu& c) {
+    const uint32_t a = c.r[3];
+    const int v = static_cast<int16_t>(rt::peek16(a));
+    const int diff = static_cast<int16_t>(static_cast<int>(c.r[4]) - v);
+    const int divisor = static_cast<int>(c.r[5]), longest = static_cast<int>(c.r[6]);
+    if (divisor == 0) {
+        rt::call_original(c, kAddCalcAngleS2);  // as the game does
+        return true;
+    }
+    double d = diff * share(1.0 / divisor);
+    d = std::clamp(d, -longest * g_step, longest * g_step);
+    turn_angle(a, d);
+    ++g_eases;
+    return true;
+}
+bool add_calc_angle_s(rt::Cpu& c) {
+    const uint32_t a = c.r[3];
+    const int v = static_cast<int16_t>(rt::peek16(a)), target = static_cast<int16_t>(c.r[4]);
+    const int diff = static_cast<int16_t>(target - v);
+    const int divisor = static_cast<int>(c.r[5]), longest = static_cast<int>(c.r[6]), shortest = static_cast<int>(c.r[7]);
+    ++g_eases;
+    if (v == target) {
+        c.r[3] = 0;
+        return true;
+    }
+    if (divisor == 0) {
+        rt::call_original(c, kAddCalcAngleS);
+        return true;
+    }
+    const int step = static_cast<int16_t>(diff / divisor);
+    if (step > shortest || step < -shortest) {  // eased, at most the longest
+        double d = diff * share(1.0 / divisor);
+        d = std::clamp(d, -longest * g_step, longest * g_step);
+        const int16_t now = turn_angle(a, d);
+        c.r[3] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(target - now)));
+        return true;
+    }
+    // The shortest step towards it, stopping there.
+    const double d = (diff >= 0 ? shortest : -shortest) * g_step;
+    {
+        const std::lock_guard g(g_angle_mutex);
+        const double want = d + g_angle_parts[a];
+        if ((diff >= 0 && want >= diff) || (diff < 0 && want <= diff)) {
+            g_angle_parts.erase(a);
+            rt::poke16(a, static_cast<uint16_t>(target));
+            c.r[3] = 0;
+            return true;
+        }
+    }
+    const int16_t now = turn_angle(a, d);
+    c.r[3] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(target - now)));
+    return true;
+}
+
+// The countdown timers (cLib_calcTimer's copies: if not zero, less one,
+// returning it) count on ticks only; between, they return what they hold.
+struct Timer {
+    uint32_t address;
+    int bytes;
+    bool sign;
+};
+constexpr Timer kTimers[] = {{0x02055B64, 2, true}, {0x0211D2F8, 4, false}, {0x025AADC8, 4, false}, {0x0207A9A0, 1, false},
+                             {0x022ED854, 1, false}, {0x0220CCB8, 1, true}, {0x02235570, 2, false}};
+template <size_t I>
+bool timer(rt::Cpu& c) {
+    constexpr Timer t = kTimers[I];
+    if (g_tick) {
+        rt::call_original(c, t.address);
+        return true;
+    }
+    const uint32_t a = c.r[3];
+    uint32_t v = t.bytes == 4 ? rt::peek32(a) : t.bytes == 2 ? rt::peek16(a) : rt::peek8(a);
+    if (t.sign && t.bytes == 2) v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v)));
+    if (t.sign && t.bytes == 1) v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(v)));
+    c.r[3] = v;
+    return true;
+}
+template <size_t... I>
+void timers_all(std::index_sequence<I...>) {
+    (rt::override_function(kTimers[I].address, &timer<I>), ...);
+}
+
+// ---------------------------------------------------------------- the clouds
+
+// fn_0256A44C moves the clouds (the environment, fn_02555D10, +2720 its
+// work, the elements from +160 in it, 56 bytes each, as many as the
+// environment's +2552 says): floats at +0 to +44 (+40 eased through
+// cLib_addCalc, scaled already), a 16-bit countdown at +50, its state at
+// +52. Its own code runs; then each float it moved is moved by that times
+// s, the 16-bit fields keep their change on ticks only, and an element
+// whose state changed is left as the game made it.
+constexpr uint32_t kClouds = 0x0256A44C, kEnvironment = 0x02555D10;
+bool clouds(rt::Cpu& c) {
+    const uint32_t r3 = c.r[3];
+    rt::call(c, kEnvironment);
+    const uint32_t env = c.r[3];
+    c.r[3] = r3;
+    const uint32_t work = rt::peek32(env + 2720);
+    const int count = static_cast<int16_t>(rt::peek16(env + 2552));
+    if (!work || count <= 0 || count > 1024 || !rt::mapped(work + 160, static_cast<uint32_t>(count) * 56)) {
+        rt::call_original(c, kClouds);
+        return true;
+    }
+    thread_local std::vector<uint8_t> was;
+    was.resize(static_cast<size_t>(count) * 56);
+    std::memcpy(was.data(), rt::guest_ptr(work + 160), was.size());
+    rt::call_original(c, kClouds);
+    const float t = static_cast<float>(g_step);
+    for (int i = 0; i < count; ++i) {
+        const uint32_t e = work + 160 + static_cast<uint32_t>(i) * 56;
+        const uint8_t* old = was.data() + static_cast<size_t>(i) * 56;
+        if (rt::peek8(e + 52) != old[52]) continue;  // its state changed: as the game made it
+        for (uint32_t o = 0; o < 48; o += 4) {
+            if (o == 40) continue;
+            uint32_t ob;
+            std::memcpy(&ob, old + o, 4);
+            ob = std::byteswap(ob);
+            const uint32_t nb = rt::peek32(e + o);
+            if (ob == nb) continue;
+            const float of = std::bit_cast<float>(ob), nf = std::bit_cast<float>(nb);
+            if (std::isfinite(of) && std::isfinite(nf)) pokef(e + o, of + (nf - of) * t);
+        }
+        if (!g_tick) {
+            for (uint32_t o = 48; o < 52; ++o) rt::poke8(e + o, old[o]);
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- counters
+
+// The game's frame counters count steps: much of its logic times itself by
+// them (every n frames, blinking, cycles). cCt_Counter (fn_0200E6EC, two
+// counters at 101FF558, the second reset when called with 1) runs on ticks
+// only; the counters the logic adds to in place are put back after a frame
+// that isn't a tick: 101FF560 (by the play scene, at 025B0178),
+// 10474AC4, 1048D0A8 (by the step itself) and 1046D9D4 to 1046D9E0 (by
+// the environment, fn_0246C08C).
+constexpr uint32_t kCounter = 0x0200E6EC;
+constexpr uint32_t kStepCounters[] = {0x101FF560, 0x10474AC4, 0x1048D0A8, 0x1046D9D4, 0x1046D9D8, 0x1046D9DC, 0x1046D9E0};
+bool counter(rt::Cpu& c) {
+    if (g_tick) rt::call_original(c, kCounter);
+    return true;
+}
+
 // ---------------------------------------------------------------- the step
 
 constexpr uint32_t kGameStep = 0x025F16EC;
@@ -385,21 +630,32 @@ bool game_step(rt::Cpu& c) {
     g_tick_time += g_step;
     g_tick = g_tick_time >= 1.0 - 1e-9;
     if (g_tick) g_tick_time -= 1.0;
-    if (g_frames % 3000 == 0) g_turns.clear();
+    if (g_frames % 3000 == 0) {
+        g_turns.clear();
+        const std::lock_guard g(g_angle_mutex);
+        g_angle_parts.clear();
+    }
     static auto report = now;
     static uint64_t frames_was = 0;
     if (now - report >= std::chrono::seconds(5)) {
         const double secs = std::chrono::duration<double>(now - report).count();
         const double frames = double(std::max<uint64_t>(1, g_frames - frames_was));
-        rt::log("frame rate: %.1f frames a second, the game's logic on each at %.3f of a 30 Hz step; %.0f animations and %.0f particles a frame",
-                double(g_frames - frames_was) / secs, g_step, double(g_animations.exchange(0)) / frames, double(g_particles.exchange(0)) / frames);
+        rt::log("frame rate: %.1f frames a second, the game's logic on each at %.3f of a 30 Hz step; a frame: %.0f animations, %.0f particles, %.0f actor moves, %.0f eases",
+                double(g_frames - frames_was) / secs, g_step, double(g_animations.exchange(0)) / frames, double(g_particles.exchange(0)) / frames,
+                double(g_moves.exchange(0)) / frames, double(g_eases.exchange(0)) / frames);
         report = now, frames_was = g_frames;
         const std::lock_guard g(g_rates_mutex);
         if (g_rates.size() > 100000) g_rates.clear();  // controllers long gone
     }
-    if (find_between_at() && g_frames == find_between_at()) keep_memory();
+    static bool found_once = false;
+    const bool finding = find_between_at() && g_frames >= find_between_at() && !g_tick && !found_once;
+    if (finding) keep_memory(), found_once = true;
+    uint32_t counted[std::size(kStepCounters)];
+    for (size_t i = 0; i < std::size(kStepCounters); ++i) counted[i] = rt::peek32(kStepCounters[i]);
     rt::call_original(c, kGameStep);
-    if (find_between_at() && g_frames == find_between_at()) compare_memory("one frame's logic");
+    if (!g_tick)
+        for (size_t i = 0; i < std::size(kStepCounters); ++i) rt::poke32(kStepCounters[i], counted[i]);
+    if (finding) compare_memory("one frame's logic (not a tick)");
     return true;
 }
 
@@ -423,6 +679,17 @@ void install_frame_rate(const char* program_sha256) {
             rt::override_function(kProcesses, &processes<kProcesses>);
             rt::override_function(kChildProcesses, &processes<kChildProcesses>);
             rt::override_function(kEmitterCalc, &emitter_calc);
+            rt::override_function(kCounter, &counter);
+            rt::override_function(kCalcSpeed, &calc_speed);
+            rt::override_function(kPosMoveF, &pos_move_f);
+            rt::override_function(kAddCalc2, &add_calc2);
+            rt::override_function(kAddCalc0, &add_calc0);
+            rt::override_function(kAddCalc, &add_calc);
+            rt::override_function(kChaseF, &chase_f);
+            rt::override_function(kAddCalcAngleS2, &add_calc_angle_s2);
+            rt::override_function(kAddCalcAngleS, &add_calc_angle_s);
+            timers_all(std::make_index_sequence<std::size(kTimers)>{});
+            rt::override_function(kClouds, &clouds);
             rt::log("frame rate: %u frames a second; the game's logic on every frame, scaled to its time", rate);
         }
     }
