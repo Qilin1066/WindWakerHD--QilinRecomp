@@ -366,7 +366,9 @@ std::vector<Command>& target(size_t core) {
     return g_open_list[core] ? g_lists[g_open_list[core]].commands : g_frame;
 }
 
+std::atomic<uint64_t> g_recorded{0};  // drawing calls recorded so far (gx2::commands_recorded)
 void record(rt::Cpu& c, const char* name) {
+    g_recorded.fetch_add(1, std::memory_order_relaxed);
     Command k{name, {}, {}, {}, {}};
     std::memcpy(k.r, &c.r[3], sizeof k.r);
     for (int i = 0; i < 8; ++i) k.f[i] = c.ps0[1 + i];
@@ -1144,6 +1146,8 @@ void provide_gx2() { rt::provide(kGx2); }
 void set_present_sink(void (*sink)(uint32_t tv, uint32_t drc, uint64_t frame)) { g_present = sink; }
 
 namespace gx2 {
+uint64_t commands_recorded() { return g_recorded.load(std::memory_order_relaxed); }
+
 void set_renderer(void (*render)(const Frame&)) { g_renderer = render; }
 std::vector<uint8_t> fetch_streams(uint32_t fetch_shader) {
     const std::lock_guard g(g_mutex);

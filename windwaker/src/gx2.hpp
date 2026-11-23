@@ -46,6 +46,10 @@ struct Frame {
 // headless tests check them).
 void set_renderer(void (*render)(const Frame&));
 
+// The drawing calls recorded since the program started (for finding which
+// of the game's functions draw: frame_rate.cpp).
+uint64_t commands_recorded();
+
 // A fetch shader's attribute streams (GX2AttribStream, 0x20 bytes each, as
 // the game gave them, big-endian), by the fetch shader's address; empty if
 // it isn't one GX2InitFetchShaderEx made.
