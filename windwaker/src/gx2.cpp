@@ -195,29 +195,38 @@ void GX2SetDRCScale(rt::Cpu& c) {
 
 // QILIN_SWAP_INTERVAL=n: the game's own (two for this game) overridden, for
 // finding out how its logic keeps time.
+uint32_t refresh_ticks();
 void GX2SetSwapInterval(rt::Cpu& c) {
     static const uint32_t forced = [] {
         const char* e = std::getenv("QILIN_SWAP_INTERVAL");
         return e && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
     }();
-    g_swap_interval = forced ? forced : std::max<uint32_t>(c.r[3], 1);
+    g_swap_interval = (forced ? forced : std::max<uint32_t>(c.r[3], 1)) * refresh_ticks();
     if (forced) rt::log("GX2: swap interval %u (the game asked for %u)", forced, c.r[3]);
 }
 
 // The display's refreshes, at 60 Hz from GX2Init: the number of the one
 // at or before `t`, and when refresh `n` happens. QILIN_FRAME_RATE=n (a
-// multiple of 15, 30 to 240): refreshes at 2n Hz, so the game (swapping every
-// second refresh) is paced to n frames a second. Its logic is a fixed step
-// a frame, so for now it runs n/30 times as fast: for finding what has to be
-// scaled (roadmap step 8).
+// multiple of 15, 30 to 240): the game (swapping every second refresh) paced
+// to n frames a second, with the refreshes counted in eighths
+// (refresh_ticks; the swap interval scaled to match), so a frame that comes
+// late is shown within a sixteenth of a frame, not at the next refresh.
+// The game's logic keeps its speed by the clock (frame_rate.cpp).
+uint32_t refresh_ticks() {
+    static const uint32_t ticks = [] {
+        const char* e = std::getenv("QILIN_FRAME_RATE");
+        return e && *e ? 8u : 1u;
+    }();
+    return ticks;
+}
 kernel::Clock::duration refresh_period() {
     static const kernel::Clock::duration period = [] {
         double hz = 60.0;
         if (const char* e = std::getenv("QILIN_FRAME_RATE"); e && *e) {
             const unsigned n = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
             if (n < 30 || n > 240 || n % 15) rt::fatal(nullptr, "QILIN_FRAME_RATE=%s: a multiple of 15 from 30 to 240", e);
-            hz = 2.0 * n;
-            rt::log("GX2: paced to %u frames a second (refreshes at %.0f Hz)", n, hz);
+            hz = 2.0 * n * refresh_ticks();
+            rt::log("GX2: paced to %u frames a second", n);
         }
         return std::chrono::duration_cast<kernel::Clock::duration>(std::chrono::duration<double>(1.0 / hz));
     }();

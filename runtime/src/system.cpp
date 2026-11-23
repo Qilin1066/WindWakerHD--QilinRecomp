@@ -377,7 +377,7 @@ Cpu new_cpu() {
 
 uint8_t* guest_base() { return g->memory.base(); }
 
-bool take_written_pages(std::vector<uint32_t>& pages) { return g && g->memory.take_written_pages(pages); }
+bool take_written_pages(std::vector<uint32_t>& pages, uint32_t lo, uint32_t hi) { return g && g->memory.take_written_pages(pages, lo, hi); }
 
 // Indirect calls (virtual functions, callbacks) go through a direct-mapped
 // cache of recent targets in front of the binary search over every function:

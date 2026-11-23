@@ -142,7 +142,7 @@ void call(Cpu& c, uint32_t address);
 uint32_t function_containing(uint32_t address);
 
 // The guest pages written since the last call (GuestMemory::take_written_pages).
-bool take_written_pages(std::vector<uint32_t>& pages);
+bool take_written_pages(std::vector<uint32_t>& pages, uint32_t lo = 0, uint32_t hi = 0xFFFFFFFFu);
 
 // Run `fn` in place of the lifted function at `address` from now on (before
 // the program starts: the slots are read without a lock). It's given the

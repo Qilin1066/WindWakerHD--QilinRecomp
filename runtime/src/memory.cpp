@@ -52,15 +52,17 @@ bool GuestMemory::commit(uint32_t address, uint32_t size) {
 #endif
 }
 
-bool GuestMemory::take_written_pages(std::vector<uint32_t>& pages) {
+bool GuestMemory::take_written_pages(std::vector<uint32_t>& pages, uint32_t lo, uint32_t hi) {
     pages.clear();
 #if defined(_WIN32)
     if (!base_ || !watched_) return false;
+    if (hi <= lo) return true;
     std::vector<PVOID> at(65536);
-    for (uint8_t* from = base_;;) {
+    uint8_t* const end = base_ + (uint64_t(hi) + 4095) / 4096 * 4096;
+    for (uint8_t* from = base_ + (lo & ~4095u);;) {
         ULONG_PTR count = at.size();
         DWORD granularity = 0;
-        const uint64_t left = uint64_t(base_ + kSpace - from);
+        const uint64_t left = uint64_t(end - from);
         if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, from, SIZE_T(left), at.data(), &count, &granularity) != 0) return false;
         for (ULONG_PTR i = 0; i < count; ++i) pages.push_back(uint32_t(static_cast<uint8_t*>(at[i]) - base_));
         if (count < at.size()) return true;

@@ -22,10 +22,11 @@ public:
     bool commit(uint32_t address, uint32_t size);  // back a range with zeroed, writable memory
     uint8_t* base() const { return base_; }
 
-    // The guest pages (4 KB, by address) written since the last call, found
-    // by the host's own tracking (Windows: write watching). False if the
+    // The guest pages (4 KB, by address) from `lo` to `hi` written since the
+    // last call that covered them, found by the host's own tracking (Windows:
+    // write watching; the time it takes goes by the range). False if the
     // host can't tell (then nothing is known of what was written).
-    bool take_written_pages(std::vector<uint32_t>& pages);
+    bool take_written_pages(std::vector<uint32_t>& pages, uint32_t lo = 0, uint32_t hi = 0xFFFFFFFFu);
 
 private:
     uint8_t* base_ = nullptr;
