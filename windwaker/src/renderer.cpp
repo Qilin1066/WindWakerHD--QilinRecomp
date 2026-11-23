@@ -63,6 +63,16 @@ Words copy_of(const gx2::Command& k, int which, uint32_t bytes) {
     const uint32_t* from = k.data + k.structs[which];
     return Words(from, from + bytes / 4);
 }
+// The same into words kept from before (their memory reused: no allocation
+// a command once the state has had one of each).
+void copy_into(Words& to, const gx2::Command& k, int which, uint32_t bytes) {
+    if (!k.has(which)) {
+        to.clear();
+        return;
+    }
+    const uint32_t* from = k.data + k.structs[which];
+    to.assign(from, from + bytes / 4);
+}
 
 enum class Kind : uint8_t { Float, Uint, Sint, Depth, DepthStencil };
 struct Format {
@@ -926,15 +936,15 @@ struct Renderer::Impl {
             set_context(k.r[0], false);
         } else if (name == "GX2SetColorBuffer") {
             if (k.r[1] >= 8) rt::fatal(nullptr, "renderer: GX2SetColorBuffer to target %u", k.r[1]);
-            st->colour[k.r[1]] = copy_of(k, 0, 0x9C);
+            copy_into(st->colour[k.r[1]], k, 0, 0x9C);
         } else if (name == "GX2SetDepthBuffer") {
-            st->depth = copy_of(k, 0, 0xAC);
+            copy_into(st->depth, k, 0, 0xAC);
         } else if (name == "GX2SetFetchShader") {
-            st->fetch = copy_of(k, 0, 0x20);
+            copy_into(st->fetch, k, 0, 0x20);
         } else if (name == "GX2SetVertexShader") {
-            st->vs.shader = copy_of(k, 0, 0x134);
+            copy_into(st->vs.shader, k, 0, 0x134);
         } else if (name == "GX2SetPixelShader") {
-            st->ps.shader = copy_of(k, 0, 0xE8);
+            copy_into(st->ps.shader, k, 0, 0xE8);
         } else if (name == "GX2SetGeometryShader") {
             if (k.r[0]) rt::fatal(nullptr, "renderer: the game sets a geometry shader (its files have none)");
         } else if (name == "GX2SetVertexUniformReg" || name == "GX2SetPixelUniformReg") {
@@ -950,11 +960,11 @@ struct Renderer::Impl {
             stage_of().blocks[k.r[0]] = {k.r[2], k.r[1]};
         } else if (name == "GX2SetVertexTexture" || name == "GX2SetPixelTexture") {
             if (k.r[1] >= 18) rt::fatal(nullptr, "renderer: %s on unit %u", k.name, k.r[1]);
-            stage_of().textures[k.r[1]] = copy_of(k, 0, 0x9C);
+            copy_into(stage_of().textures[k.r[1]], k, 0, 0x9C);
             stage_of().units_version = ++units_versions;
         } else if (name == "GX2SetVertexSampler" || name == "GX2SetPixelSampler") {
             if (k.r[1] >= 18) rt::fatal(nullptr, "renderer: %s on unit %u", k.name, k.r[1]);
-            stage_of().samplers[k.r[1]] = copy_of(k, 0, 0x0C);
+            copy_into(stage_of().samplers[k.r[1]], k, 0, 0x0C);
             stage_of().units_version = ++units_versions;
         } else if (name == "GX2SetVertexSamplerBorderColor" || name == "GX2SetPixelSamplerBorderColor") {
             // (unit, red, green, blue, alpha)
@@ -1857,7 +1867,88 @@ struct Renderer::Impl {
 
     // GX2DrawEx(mode, count, base vertex, instances) and
     // GX2DrawIndexedEx(mode, count, index type, indices, base vertex, instances).
+    // QILIN_RENDER_TIMES=1: where the renderer's time goes, a frame's
+    // average by phase, logged every 300 frames.
+    const bool timing = [] {
+        const char* e = std::getenv("QILIN_RENDER_TIMES");
+        return e && *e && *e != '0';
+    }();
+    enum Phase { kSetUp, kTextures, kRecords, kBegin, kState, kDraw, kOther, kLoop, kSubmit, kPhases };
+    double phase_ms[kPhases] = {};
+    uint64_t phase_frames = 0;
+    std::chrono::steady_clock::time_point mark{};
+    void lap(Phase p) {
+        if (!timing) return;
+        const auto now = std::chrono::steady_clock::now();
+        phase_ms[p] += std::chrono::duration<double, std::milli>(now - mark).count();
+        mark = now;
+    }
+
+    // The dynamic state the command buffer has, so each draw sets only what
+    // changes (have_dynamic false: nothing set yet in this command buffer).
+    struct DynamicState {
+        VkViewport viewport{};
+        VkRect2D scissor{};
+        VkCullModeFlags cull = 0;
+        VkFrontFace front = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        VkBool32 discard = VK_FALSE;
+        float line_width = 1.0f;
+        bool depth_test = false, depth_write = false, stencil_test = false, bias_enable = false;
+        VkCompareOp depth_compare = VK_COMPARE_OP_NEVER;
+        std::array<uint32_t, 4> stencil_front{}, stencil_back{};  // fail, pass, depth fail, compare
+        std::array<uint32_t, 6> masks{};  // compare front, back; write front, back; reference front, back
+        std::array<float, 4> blend{};
+        std::array<float, 3> bias{};
+    };
+    DynamicState dynamic;
+    bool have_dynamic = false;
+    // A draw's attachments, kept from draw to draw (their memory reused).
+    std::vector<VkFormat> scratch_formats;
+    std::vector<uint32_t> scratch_used;
+    std::vector<VkImageView> scratch_views, scratch_resolves;
+    std::vector<VkResolveModeFlagBits> scratch_modes;
+    void set_dynamic(const DynamicState& w) {
+        DynamicState& h = dynamic;
+        const bool all = !have_dynamic;
+        auto same_viewport = [](const VkViewport& a, const VkViewport& b) {
+            return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height && a.minDepth == b.minDepth && a.maxDepth == b.maxDepth;
+        };
+        if (all || !same_viewport(h.viewport, w.viewport)) vkCmdSetViewport(cmd, 0, 1, &w.viewport);
+        if (all || h.scissor.offset.x != w.scissor.offset.x || h.scissor.offset.y != w.scissor.offset.y || h.scissor.extent.width != w.scissor.extent.width ||
+            h.scissor.extent.height != w.scissor.extent.height)
+            vkCmdSetScissor(cmd, 0, 1, &w.scissor);
+        if (all || h.cull != w.cull) vkCmdSetCullMode(cmd, w.cull);
+        if (all || h.front != w.front) vkCmdSetFrontFace(cmd, w.front);
+        if (all || h.topology != w.topology) vkCmdSetPrimitiveTopology(cmd, w.topology);
+        if (all) vkCmdSetPrimitiveRestartEnable(cmd, VK_FALSE), vkCmdSetDepthBoundsTestEnable(cmd, VK_FALSE);
+        if (all || h.discard != w.discard) vkCmdSetRasterizerDiscardEnable(cmd, w.discard);
+        if (all || h.line_width != w.line_width) vkCmdSetLineWidth(cmd, w.line_width);
+        if (all || h.depth_test != w.depth_test) vkCmdSetDepthTestEnable(cmd, w.depth_test);
+        if (all || h.depth_write != w.depth_write) vkCmdSetDepthWriteEnable(cmd, w.depth_write);
+        if (all || h.depth_compare != w.depth_compare) vkCmdSetDepthCompareOp(cmd, w.depth_compare);
+        if (all || h.stencil_test != w.stencil_test) vkCmdSetStencilTestEnable(cmd, w.stencil_test);
+        auto op = [](uint32_t v) { return static_cast<VkStencilOp>(v); };
+        auto cmp = [](uint32_t v) { return static_cast<VkCompareOp>(v); };
+        if (all || h.stencil_front != w.stencil_front)
+            vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_FRONT_BIT, op(w.stencil_front[0]), op(w.stencil_front[1]), op(w.stencil_front[2]), cmp(w.stencil_front[3]));
+        if (all || h.stencil_back != w.stencil_back)
+            vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_BACK_BIT, op(w.stencil_back[0]), op(w.stencil_back[1]), op(w.stencil_back[2]), cmp(w.stencil_back[3]));
+        if (all || h.masks[0] != w.masks[0]) vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, w.masks[0]);
+        if (all || h.masks[1] != w.masks[1]) vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, w.masks[1]);
+        if (all || h.masks[2] != w.masks[2]) vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, w.masks[2]);
+        if (all || h.masks[3] != w.masks[3]) vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, w.masks[3]);
+        if (all || h.masks[4] != w.masks[4]) vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, w.masks[4]);
+        if (all || h.masks[5] != w.masks[5]) vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, w.masks[5]);
+        if (all || h.blend != w.blend) vkCmdSetBlendConstants(cmd, w.blend.data());
+        if (all || h.bias_enable != w.bias_enable) vkCmdSetDepthBiasEnable(cmd, w.bias_enable);
+        if (all || h.bias != w.bias) vkCmdSetDepthBias(cmd, w.bias[0], w.bias[1], w.bias[2]);
+        h = w;
+        have_dynamic = true;
+    }
+
     void draw(const gx2::Command& k, bool indexed) {
+        if (timing) mark = std::chrono::steady_clock::now();
         const Registers& r = st->reg;
         const uint32_t mode = k.r[0], count = k.r[1];
         const uint32_t base = indexed ? k.r[4] : k.r[2], instances = std::max<uint32_t>(indexed ? k.r[5] : k.r[3], 1);
@@ -1909,10 +2000,12 @@ struct Renderer::Impl {
             draw_log += line + "\n";
         }
         // The attachments: the colour buffers whose channels are written, and the depth buffer.
-        std::vector<VkFormat> formats;
-        std::vector<uint32_t> used;
-        std::vector<VkImageView> views, resolves;  // with MSAA: the multisampled images', and the targets' own to resolve into
-        std::vector<VkResolveModeFlagBits> modes;
+        std::vector<VkFormat>& formats = scratch_formats;
+        std::vector<uint32_t>& used = scratch_used;
+        std::vector<VkImageView>& views = scratch_views;  // with MSAA: the multisampled images'
+        std::vector<VkImageView>& resolves = scratch_resolves;  // and the targets' own to resolve into
+        std::vector<VkResolveModeFlagBits>& modes = scratch_modes;
+        formats.clear(), used.clear(), views.clear(), resolves.clear(), modes.clear();
         uint32_t width = 8192, height = 8192;
         const Module vs = shader(st->vs.shader, false), ps = shader(st->ps.shader, true);
         // The pass's targets; all must have the same samples, so where they
@@ -2008,12 +2101,15 @@ struct Renderer::Impl {
             ++skipped;
             return;  // nothing it could change
         }
+        lap(kSetUp);
         // Records, textures (before rendering begins: they can make images).
         // The scale these targets are drawn at (all of a pass's share it, as they share a size).
         draw_scale = !bound_colour.empty() ? bound_colour[0].t->factor : bound_depth ? bound_depth->t->factor : scale;
         Units vs_units, ps_units;
         const VkDescriptorSet sets[2] = {textures(st->vs, vs_units), textures(st->ps, ps_units)};
+        lap(kTextures);
         const VkDeviceAddress records[2] = {record(st->vs, false, vs_units), record(st->ps, true, ps_units)};
+        lap(kRecords);
         // Begin rendering, unless what's under way has these attachments.
         if (!pass.active || pass.colour != views || pass.depth != depth_view || pass.width != width || pass.height != height) {
             end_pass();
@@ -2059,54 +2155,55 @@ struct Renderer::Impl {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
             bound = p;
         }
+        lap(kBegin);
         // Dynamic state. GX2's viewport has y down from the top with clip
         // space's y up: a negative height flips it.
         // Both in the game's pixels: times the internal scale.
         const float ks = draw_scale;
         const VkViewport vp{r.viewport[0] * ks, (r.viewport[1] + r.viewport[3]) * ks, r.viewport[2] * ks, -r.viewport[3] * ks,
                             std::clamp(r.viewport[4], 0.0f, 1.0f), std::clamp(r.viewport[5], 0.0f, 1.0f)};
-        vkCmdSetViewport(cmd, 0, 1, &vp);
         const uint32_t sx = std::min(scaled_floor(r.scissor[0]), width), sy = std::min(scaled_floor(r.scissor[1]), height);
         const uint32_t ex = std::min(scaled_floor(r.scissor[0] + r.scissor[2]), width), ey = std::min(scaled_floor(r.scissor[1] + r.scissor[3]), height);
         const VkRect2D sc{{int32_t(sx), int32_t(sy)}, {ex > sx ? ex - sx : 0, ey > sy ? ey - sy : 0}};
-        vkCmdSetScissor(cmd, 0, 1, &sc);
         // QILIN_RENDER_DEBUG: "nodepth" (no depth tests), "nocull" (no culling): for finding what hides a draw.
-        static const std::string debug = [] {
+        static const bool no_cull = [] {
             const char* e = std::getenv("QILIN_RENDER_DEBUG");
-            return std::string(e ? e : "");
+            return e && std::string_view(e).find("nocull") != std::string_view::npos;
         }();
-        const uint32_t pm = debug.find("nocull") != std::string::npos ? r.pa_su_sc_mode_cntl & ~3u : r.pa_su_sc_mode_cntl;
-        vkCmdSetCullMode(cmd, VkCullModeFlags((pm & 1 ? VK_CULL_MODE_FRONT_BIT : 0) | (pm & 2 ? VK_CULL_MODE_BACK_BIT : 0)));
-        // FACE: 0 counter-clockwise. The negative-height viewport keeps
-        // OpenGL's winding, which is GX2's.
-        vkCmdSetFrontFace(cmd, (pm >> 2) & 1 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
-        vkCmdSetPrimitiveTopology(cmd, topology);
-        vkCmdSetPrimitiveRestartEnable(cmd, VK_FALSE);
-        vkCmdSetRasterizerDiscardEnable(cmd, r.rasteriser ? VK_FALSE : VK_TRUE);
-        vkCmdSetLineWidth(cmd, std::clamp(r.line_width * draw_scale, 1.0f, gpu.wide_lines ? gpu.max_line_width : 1.0f));
+        static const bool no_depth = [] {
+            const char* e = std::getenv("QILIN_RENDER_DEBUG");
+            return e && std::string_view(e).find("nodepth") != std::string_view::npos;
+        }();
+        const uint32_t pm = no_cull ? r.pa_su_sc_mode_cntl & ~3u : r.pa_su_sc_mode_cntl;
         const uint32_t dc = r.db_depth_control;
-        vkCmdSetDepthTestEnable(cmd, depth_view && ((dc >> 1) & 1) && debug.find("nodepth") == std::string::npos);
-        vkCmdSetDepthWriteEnable(cmd, depth_view && ((dc >> 2) & 1));
-        vkCmdSetDepthCompareOp(cmd, compare(dc >> 4));
-        vkCmdSetDepthBoundsTestEnable(cmd, VK_FALSE);
-        vkCmdSetStencilTestEnable(cmd, stencil && (dc & 1));
         const bool back = (dc >> 7) & 1;
         const uint32_t bf = back ? 12 : 0;  // the back face's fields are 12 bits above the front's
-        vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil_op(dc >> 11), stencil_op(dc >> 14), stencil_op(dc >> 17), compare(dc >> 8));
-        vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_BACK_BIT, stencil_op(dc >> (11 + bf)), stencil_op(dc >> (14 + bf)), stencil_op(dc >> (17 + bf)),
-                          compare(dc >> (8 + bf)));
         const uint32_t fm = r.db_stencilrefmask, bm = back ? r.db_stencilrefmask_bf : r.db_stencilrefmask;
-        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, (fm >> 8) & 0xFF);
-        vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, (bm >> 8) & 0xFF);
-        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, (fm >> 16) & 0xFF);
-        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, (bm >> 16) & 0xFF);
-        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, fm & 0xFF);
-        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, bm & 0xFF);
-        const float bc[4] = {u2f(r.blend_constant[0]), u2f(r.blend_constant[1]), u2f(r.blend_constant[2]), u2f(r.blend_constant[3])};
-        vkCmdSetBlendConstants(cmd, bc);
-        vkCmdSetDepthBiasEnable(cmd, ((pm >> 11) & 3) != 0);
+        // What the draw needs, set only where it differs from what this
+        // command buffer has (dynamic state lasts the command buffer, across
+        // its rendering and its pipelines): about 26 calls a draw otherwise.
+        DynamicState want;
+        want.viewport = vp;
+        want.scissor = sc;
+        want.cull = VkCullModeFlags((pm & 1 ? VK_CULL_MODE_FRONT_BIT : 0) | (pm & 2 ? VK_CULL_MODE_BACK_BIT : 0));
+        // FACE: 0 counter-clockwise. The negative-height viewport keeps
+        // OpenGL's winding, which is GX2's.
+        want.front = (pm >> 2) & 1 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        want.topology = topology;
+        want.discard = r.rasteriser ? VK_FALSE : VK_TRUE;
+        want.line_width = std::clamp(r.line_width * draw_scale, 1.0f, gpu.wide_lines ? gpu.max_line_width : 1.0f);
+        want.depth_test = depth_view && ((dc >> 1) & 1) && !no_depth;
+        want.depth_write = depth_view && ((dc >> 2) & 1);
+        want.depth_compare = compare(dc >> 4);
+        want.stencil_test = stencil && (dc & 1);
+        want.stencil_front = {stencil_op(dc >> 11), stencil_op(dc >> 14), stencil_op(dc >> 17), compare(dc >> 8)};
+        want.stencil_back = {stencil_op(dc >> (11 + bf)), stencil_op(dc >> (14 + bf)), stencil_op(dc >> (17 + bf)), compare(dc >> (8 + bf))};
+        want.masks = {(fm >> 8) & 0xFF, (bm >> 8) & 0xFF, (fm >> 16) & 0xFF, (bm >> 16) & 0xFF, fm & 0xFF, bm & 0xFF};
+        want.blend = {u2f(r.blend_constant[0]), u2f(r.blend_constant[1]), u2f(r.blend_constant[2]), u2f(r.blend_constant[3])};
+        want.bias_enable = ((pm >> 11) & 3) != 0;
         // POLY_OFFSET_FRONT_SCALE as the slope factor in 1/16ths, OFFSET the constant (open: to be checked by eye).
-        vkCmdSetDepthBias(cmd, u2f(r.poly_offset[1]), u2f(r.poly_offset[4]), u2f(r.poly_offset[0]) / 16.0f);
+        want.bias = {u2f(r.poly_offset[1]), u2f(r.poly_offset[4]), u2f(r.poly_offset[0]) / 16.0f};
+        set_dynamic(want);
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof records, records);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, sets, 0, nullptr);
         if (logging) {
@@ -2134,6 +2231,7 @@ struct Renderer::Impl {
                     draw_log += line;
                 }
         }
+        lap(kState);
         // The draw.
         if (indexed || remap != Remap::none) {
             const uint32_t type = indexed ? k.r[2] : 1;
@@ -2187,6 +2285,7 @@ struct Renderer::Impl {
             vkCmdDraw(cmd, count, instances, base, 0);
         }
         ++draws;
+        lap(kDraw);
     }
 
     // ------------------------------------------------------------ the frame
@@ -2468,6 +2567,7 @@ struct Renderer::Impl {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
+        have_dynamic = false;
         if (!dummies_ready) make_dummies();
         {
             const Upload z = upload(256);
@@ -2491,8 +2591,11 @@ struct Renderer::Impl {
         }
         draw_log.clear();
         bool tv_new = false, drc_new = false;
+        const auto loop_start = std::chrono::steady_clock::now();
         for (const gx2::Command& k : f.commands) {
             const std::string_view name = k.name;
+            const bool is_draw = name == "GX2DrawEx" || name == "GX2DrawIndexedEx";
+            const auto command_start = timing && !is_draw ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (logging && !name.starts_with("GX2Draw")) {
                 char line[160];
                 std::snprintf(line, sizeof line, "  %s %08X %08X %08X %08X\n", k.name, k.r[0], k.r[1], k.r[2], k.r[3]);
@@ -2521,8 +2624,11 @@ struct Renderer::Impl {
             } else if (!apply(k, name)) {
                 note(std::string(name) + ": not carried out yet");
             }
+            if (timing && !is_draw) phase_ms[kOther] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - command_start).count();
         }
         end_pass();
+        const auto submit_start = std::chrono::steady_clock::now();
+        if (timing) phase_ms[kLoop] += std::chrono::duration<double, std::milli>(submit_start - loop_start).count();
         // The pictures made this frame, ready for the window; a picture not
         // copied to this frame stays as it was.
         for (auto* ring : {&tv, &drc}) {
@@ -2553,6 +2659,19 @@ struct Renderer::Impl {
         }
         published.frame = f.number;
         published.draws = draws;
+        if (timing) {
+            phase_ms[kSubmit] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submit_start).count();
+            if (++phase_frames == 300) {
+                const double n = double(phase_frames);
+                rt::log("renderer times (ms a frame): the commands %.2f = draws [set-up and targets %.2f, textures %.2f, shader records %.2f, "
+                        "begin rendering and pipeline %.2f, dynamic state %.2f, indices and the draw %.2f] + the other commands %.2f; "
+                        "ending and submitting %.2f",
+                        phase_ms[kLoop] / n, phase_ms[kSetUp] / n, phase_ms[kTextures] / n, phase_ms[kRecords] / n, phase_ms[kBegin] / n, phase_ms[kState] / n,
+                        phase_ms[kDraw] / n, phase_ms[kOther] / n, phase_ms[kSubmit] / n);
+                std::fill(std::begin(phase_ms), std::end(phase_ms), 0.0);
+                phase_frames = 0;
+            }
+        }
         if (pipelines.size() != saved_pipelines && std::chrono::steady_clock::now() - saved_at > std::chrono::seconds(30)) save_cache();
         if (logging) {
             rt::log("renderer: frame %llu saved in %s", static_cast<unsigned long long>(f.number), dump_folder().c_str());

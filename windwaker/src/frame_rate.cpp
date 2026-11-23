@@ -463,12 +463,10 @@ bool chase_f(rt::Cpu& c) {
     return true;
 }
 
-std::unordered_map<uint32_t, double> g_angle_parts;  // the fraction of a unit an angle is owed
-std::mutex g_angle_mutex;
+thread_local std::unordered_map<uint32_t, double> g_angle_parts;  // the fraction of a unit an angle is owed (the game's thread's)
 // The angle at a moved on by d (a fraction of the frame's work), the
 // fraction kept; the angle as it is now.
 int16_t turn_angle(uint32_t a, double d) {
-    const std::lock_guard g(g_angle_mutex);
     double& part = g_angle_parts[a];
     const double want = d + part;
     const double whole = std::trunc(want);
@@ -517,7 +515,6 @@ bool add_calc_angle_s(rt::Cpu& c) {
     // The shortest step towards it, stopping there.
     const double d = (diff >= 0 ? shortest : -shortest) * g_step;
     {
-        const std::lock_guard g(g_angle_mutex);
         const double want = d + g_angle_parts[a];
         if ((diff >= 0 && want >= diff) || (diff < 0 && want <= diff)) {
             g_angle_parts.erase(a);
@@ -786,7 +783,6 @@ bool game_step(rt::Cpu& c) {
     if (g_tick) g_tick_time -= 1.0;
     if (g_frames % 3000 == 0) {
         g_turns.clear();
-        const std::lock_guard g(g_angle_mutex);
         g_angle_parts.clear();
     }
     static auto report = now;

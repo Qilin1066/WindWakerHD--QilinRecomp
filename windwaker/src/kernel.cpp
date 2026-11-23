@@ -298,6 +298,7 @@ void thread_main(void* arg) {
     rt::Cpu c = rt::new_cpu();
     init_context(c);
     rt::set_thread_cpu(&c);
+    rt::fast_fp_thread();
     tl_thread = t;
     {
         auto lk = lock();

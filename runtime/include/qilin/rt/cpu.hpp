@@ -236,6 +236,35 @@ inline double estimate_of_zero(double v) {
 inline double nan2(double a, double b) { return is_nan(a) ? quiet(a) : is_nan(b) ? quiet(b) : default_nan(); }
 inline double nan3(double a, double b, double c) { return is_nan(a) || is_nan(b) ? nan2(a, b) : is_nan(c) ? quiet(c) : default_nan(); }
 
+// a * b + c with one rounding: the FMA instruction where the build has it
+// (GCC and Clang inline std::fma then; MSVC needs the intrinsic).
+QILIN_INLINE double fused(double a, double b, double c) {
+#if defined(_MSC_VER) && !defined(__clang__) && defined(__AVX2__)
+    return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)));
+#else
+    return std::fma(a, b, c);
+#endif
+}
+
+#if defined(QILIN_FAST_FP)
+inline namespace fast {
+// QILIN_FAST_FP (the game's build; QILIN_EXACT_FP=ON turns it off): the
+// host's own single-precision arithmetic, without Broadway's 25-bit frC,
+// its NaN payloads or its halfway cases; the game's threads have the CPU
+// flush subnormals to zero (rt::fast_fp_thread), which is FPSCR[NI]'s
+// effect. A result can differ from the console's in its last bit.
+inline double flush(double d) { return d; }
+inline double single(double v) { return static_cast<double>(static_cast<float>(v)); }
+inline double round25(double d) { return d; }
+inline double add(double a, double b) { return a + b; }
+inline double sub(double a, double b) { return a - b; }
+inline double mul(double a, double b) { return a * b; }
+inline double div(double a, double b) { return a / b; }
+inline double madd(double a, double c, double b, bool subtract) { return fused(a, c, subtract ? -b : b); }
+inline double madd_single(double a, double c, double b, bool subtract) { return fused(a, c, subtract ? -b : b); }
+}  // namespace fast
+#else
+inline namespace exact {
 // FPSCR[NI]: a subnormal double result is a signed zero.
 inline double flush(double d) { return (bits(d) & kExp) ? d : from_bits(bits(d) & kSign); }
 
@@ -261,16 +290,6 @@ inline double round25(double d) {
         round >>= shift;
     }
     return from_bits((i & keep) + (i & round));
-}
-
-// a * b + c with one rounding: the FMA instruction where the build has it
-// (GCC and Clang inline std::fma then; MSVC needs the intrinsic).
-QILIN_INLINE double fused(double a, double b, double c) {
-#if defined(_MSC_VER) && !defined(__clang__) && defined(__AVX2__)
-    return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)));
-#else
-    return std::fma(a, b, c);
-#endif
 }
 
 inline double add(double a, double b) {
@@ -316,6 +335,8 @@ inline double madd_single(double a, double c, double b, bool subtract) {
     }
     return is_nan(r) ? nan3(a, b, c) : check_inf(r, a * 0.0 + b, c);
 }
+}  // namespace exact
+#endif
 inline double neg_unless_nan(double d) { return is_nan(d) ? d : -d; }
 
 // fctiw / fctiwz: the integer in the low word, 0xFFF80000 above it (and the

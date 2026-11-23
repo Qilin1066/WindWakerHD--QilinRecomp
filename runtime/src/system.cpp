@@ -18,7 +18,31 @@
 
 #include "qilin/rt/memory.hpp"
 
+#if defined(_MSC_VER)
+#include <float.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+#endif
+
 namespace qilin::rt {
+
+namespace {
+bool g_fast_fp = false;
+}
+void set_fast_fp(bool on) { g_fast_fp = on; }
+void fast_fp_thread() {
+    if (!g_fast_fp) return;
+#if defined(_MSC_VER)
+    unsigned int was = 0;
+    _controlfp_s(&was, _DN_FLUSH, _MCW_DN);
+#elif defined(__x86_64__) || defined(__i386__)
+    _mm_setcsr(_mm_getcsr() | 0x8040u);  // flush to zero, denormals are zero
+#elif defined(__aarch64__)
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    __asm__ volatile("msr fpcr, %0" : : "r"(fpcr | (uint64_t{1} << 24)));  // FZ
+#endif
+}
 namespace {
 
 std::atomic<std::FILE*> g_log_file{nullptr};
