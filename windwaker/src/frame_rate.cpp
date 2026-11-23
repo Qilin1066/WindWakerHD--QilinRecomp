@@ -154,6 +154,12 @@ void compare_memory(const char* what) {
             char rate_text[48] = "";
             if (now == was + 1 && was < 0x01000000) {
                 kind = "+1", ++counted;
+            } else if (now + 1 == was && was < 0x01000000 && was != 0) {
+                kind = "-1", ++counted;
+            } else if ((addr & 2) == 0 && (now >> 16) + 1 == (was >> 16) && (now & 0xFFFF) == (was & 0xFFFF)) {
+                kind = "-1 (16-bit, high)", ++counted;
+            } else if ((now & 0xFFFF) + 1 == (was & 0xFFFF) && (now >> 16) == (was >> 16)) {
+                kind = "-1 (16-bit, low)", ++counted;
             } else if (std::isfinite(fw) && std::isfinite(fn) && std::abs(fw) < 1e6f) {
                 for (int off : {-12, -8, -4, 4, 8, 12}) {
                     const float rate = std::bit_cast<float>(rt::peek32(uint32_t(int64_t(addr) + off)));
@@ -175,7 +181,7 @@ void compare_memory(const char* what) {
         std::snprintf(item, sizeof item, " %08X:%u", b, n);
         hist += item;
     }
-    rt::log("between: %s: %u words changed (%u floats stepped by a neighbour, %u words up by one); by 64 KiB block:%s", what, changed, stepped,
+    rt::log("between: %s: %u words changed (%u floats stepped by a neighbour, %u words up or down by one); by 64 KiB block:%s", what, changed, stepped,
             counted, hist.c_str());
     rt::log("%s", sample.c_str());
 }
@@ -580,6 +586,29 @@ bool link_move(rt::Cpu& c) {
     return true;
 }
 
+// ---------------------------------------------------------------- the swim meter
+
+// The swim meter's per-frame method (fn_026E743C, in a table at 1010741C)
+// shows the stamina left (the game's state +0x5B4C) over its most (+0x5B50)
+// and, while it drains (+0x5BB0), takes one from it: on ticks only, so it
+// drains 30 a second whatever the frame rate; the gauge is drawn from it on
+// every frame.
+constexpr uint32_t kSwimMeter = 0x026E743C, kStaminaLeft = 0x5B4C;
+uint32_t state_of(rt::Cpu& c) {  // fn_025200D8: the game's state
+    const uint32_t r3 = c.r[3];
+    rt::call(c, 0x025200D8);
+    const uint32_t info = c.r[3];
+    c.r[3] = r3;
+    return info;
+}
+bool swim_meter(rt::Cpu& c) {
+    const uint32_t info = state_of(c);
+    const uint32_t before = rt::peek32(info + kStaminaLeft);
+    rt::call_original(c, kSwimMeter);
+    if (!g_tick && rt::peek32(info + kStaminaLeft) + 1 == before) rt::poke32(info + kStaminaLeft, before);
+    return true;
+}
+
 // ---------------------------------------------------------------- the clouds
 
 // fn_0256A44C moves the clouds (the environment, fn_02555D10, +2720 its
@@ -652,7 +681,8 @@ constexpr uint32_t kGameStep = 0x025F16EC;
 // five seconds, at any frame rate (at 30 too): the game's speed, read from
 // its own state.
 struct Travel {
-    double link = 0, eye = 0;
+    double link = 0, eye = 0, drained = 0;
+    uint32_t stamina_was = 0;
     float link_was[3] = {}, eye_was[3] = {};
     bool have = false;
 };
@@ -662,6 +692,9 @@ void measure(rt::Cpu& c) {
     rt::call(c, 0x025200D8);
     const uint32_t info = c.r[3];
     c.r[3] = r3;
+    const uint32_t stamina = rt::peek32(info + 0x5B4C);
+    if (stamina < g_travel.stamina_was) g_travel.drained += g_travel.stamina_was - stamina;
+    g_travel.stamina_was = stamina;
     const uint32_t link = rt::peek32(info + 0x5804), camera = rt::peek32(info + 0x5AF8);
     if (link < 0x10000000 || camera < 0x10000000 || !rt::mapped(link, 0x400) || !rt::mapped(camera, 0x200)) {
         g_travel.have = false;
@@ -685,8 +718,9 @@ void measure(rt::Cpu& c) {
     const auto now = std::chrono::steady_clock::now();
     if (now - report >= std::chrono::seconds(5)) {
         const double secs = std::chrono::duration<double>(now - report).count();
-        rt::log("measure: Link went %.1f units a second, the camera's eye %.1f", g_travel.link / secs, g_travel.eye / secs);
-        g_travel.link = g_travel.eye = 0;
+        rt::log("measure: Link went %.1f units a second, the camera's eye %.1f; swim stamina drained %.1f a second", g_travel.link / secs,
+                g_travel.eye / secs, g_travel.drained / secs);
+        g_travel.link = g_travel.eye = g_travel.drained = 0;
         report = now;
     }
 }
@@ -768,7 +802,14 @@ bool game_step(rt::Cpu& c) {
         if (g_rates.size() > 100000) g_rates.clear();  // controllers long gone
     }
     static bool found_once = false;
-    const bool finding = find_between_at() && g_frames >= find_between_at() && !g_tick && !found_once;
+    static const double find_seconds = [] {
+        const char* e = std::getenv("QILIN_FIND_BETWEEN_SECONDS");
+        return e && *e ? std::strtod(e, nullptr) : 0.0;
+    }();
+    static const auto started = now;
+    const bool due = (find_between_at() && g_frames >= find_between_at()) ||
+                     (find_seconds > 0 && std::chrono::duration<double>(now - started).count() >= find_seconds);
+    const bool finding = due && !g_tick && !found_once;
     if (finding) keep_memory(), found_once = true;
     uint32_t counted[std::size(kStepCounters)];
     for (size_t i = 0; i < std::size(kStepCounters); ++i) counted[i] = rt::peek32(kStepCounters[i]);
@@ -821,6 +862,7 @@ void install_frame_rate(const char* program_sha256) {
             timers_all(std::make_index_sequence<std::size(kTimers)>{});
             rt::override_function(kClouds, &clouds);
             rt::override_function(kLinkMove, &link_move);
+            rt::override_function(kSwimMeter, &swim_meter);
             rt::log("frame rate: %u frames a second; the game's logic on every frame, scaled to its time", rate);
         }
     }
