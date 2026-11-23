@@ -764,14 +764,14 @@ void measure(rt::Cpu& c) {
 }
 bool g_measuring = false;
 
-// QILIN_ACTOR_FIELDS=t: for three seconds from t seconds in, every process's
-// logic (fpcEx_Execute, fn_025DF508, the process at [r3 + 12]) watched: its
-// first 0x800 bytes before and after, and for each process kind (+8) and
+// QILIN_ACTOR_FIELDS=t[,seconds]: for three seconds (or as given) from t
+// seconds in, every process's logic (fpcEx_Execute, fn_025DF508, the
+// process at [r3 + 12]) watched: its first 0x1400 bytes before and after, and for each process kind (+8) and
 // offset how much the word changed a frame on average (as a float where it
 // looks like one, else as a number), logged at the end. A run at 30 against
 // one at a higher rate, kind by kind and offset by offset: a field changing
 // as much a frame at both is still stepped a whole step a frame.
-constexpr uint32_t kProcessExecute = 0x025DF508, kWatchedBytes = 0x800;
+constexpr uint32_t kProcessExecute = 0x025DF508, kWatchedBytes = 0x1400;
 struct FieldStat {
     double sum = 0;
     uint32_t frames = 0;
@@ -779,7 +779,7 @@ struct FieldStat {
 };
 std::map<std::pair<uint32_t, uint32_t>, FieldStat> g_field_stats;  // (kind, offset)
 std::map<uint32_t, uint32_t> g_kind_frames;                         // frames a kind was seen
-double g_actor_from = 0;
+double g_actor_from = 0, g_actor_for = 3.0;
 std::chrono::steady_clock::time_point g_actor_start{};
 bool g_actor_logged = false;
 std::vector<uint32_t> g_actor_kept;
@@ -793,7 +793,10 @@ std::vector<uint32_t> g_actor_kept;
 // scaled by s. Nothing else of theirs is touched: pointers, numbers and
 // states are never in a table. While such a process runs, the per-function
 // conversions (easing, movement) pass through, so nothing is scaled twice.
-//   476 the camera; 194, 68, 89, 173, 255 actors (by their process kind,
+// Not for a process that sets its fields outright from something else each
+// frame (kind 68, the King of Red Lions moored, set from the sea's waves):
+// scaling that only makes it trail; what drives it is to be paced.
+//   476 the camera; 194, 89, 173, 255 actors (by their process kind,
 // +8); with the 16-bit angles of theirs seen turning steadily at 30 (the
 // turn times s, the fraction kept).
 struct KindFields {
@@ -803,7 +806,6 @@ struct KindFields {
 };
 const std::vector<KindFields> kScaledKinds = {
     {255, {}, {0x30E, 0x322}},  // turning at 799 a step: its facing, its model's
-    {68, {0x37C, 0x380, 0x384, 0x390, 0x394, 0x398, 0x56C, 0x570, 0x588, 0x5E0, 0x5E4, 0x5E8, 0x5F8, 0x608, 0x618, 0x6EC, 0x6F0, 0x6F8, 0x700, 0x70C}, {0x644, 0x646}},
     {89, {0x110, 0x114, 0x118, 0x11C, 0x120, 0x124, 0x194, 0x198, 0x19C, 0x314, 0x318, 0x31C, 0x588, 0x58C, 0x590, 0x594, 0x598, 0x59C}, {0x554, 0x556, 0x568}},
     {173, {0x4AC, 0x4B0, 0x4B4, 0x4B8, 0x4BC, 0x4C0, 0x4C4, 0x4C8, 0x4CC, 0x4D0, 0x4D4, 0x4D8, 0x4DC, 0x4E0, 0x4E4, 0x4E8, 0x4EC, 0x4F0, 0x4F4, 0x4F8, 0x4FC, 0x500, 0x504, 0x508, 0x50C, 0x510, 0x514, 0x518, 0x51C, 0x520, 0x524, 0x528, 0x52C, 0x530, 0x534, 0x538, 0x53C, 0x540, 0x544, 0x548, 0x54C, 0x550, 0x554, 0x558, 0x55C, 0x560, 0x564, 0x568, 0x56C, 0x570, 0x574, 0x578, 0x57C, 0x580, 0x584, 0x588, 0x58C, 0x59C, 0x5A0, 0x5A4, 0x5A8, 0x5AC, 0x5B0, 0x5B4, 0x5B8, 0x5BC, 0x5C0, 0x5C4, 0x5C8, 0x5D8, 0x5DC, 0x5E0, 0x5E4, 0x5E8, 0x5EC, 0x5F0, 0x5F4, 0x5F8, 0x5FC, 0x600, 0x604, 0x608, 0x60C, 0x610, 0x614, 0x618, 0x61C, 0x620, 0x624, 0x628, 0x62C, 0x630, 0x634, 0x638, 0x63C, 0x640, 0x644, 0x648, 0x64C, 0x650, 0x654, 0x658, 0x65C, 0x660, 0x664, 0x668, 0x66C, 0x670, 0x674, 0x678, 0x67C, 0x680, 0x684, 0x688, 0x68C, 0x690, 0x694, 0x698, 0x69C, 0x6A0, 0x6A4, 0x6A8, 0x6AC, 0x6B0, 0x6B4, 0x6B8, 0x6C8, 0x6CC, 0x6D0, 0x6D4, 0x6D8, 0x6DC, 0x6E0, 0x6E4, 0x6E8, 0x6EC, 0x6F0, 0x6F4, 0x6F8, 0x6FC, 0x700, 0x704, 0x708, 0x70C, 0x710, 0x714, 0x718, 0x71C, 0x720, 0x724, 0x728, 0x72C, 0x730, 0x734, 0x738, 0x73C, 0x740, 0x744, 0x748, 0x74C, 0x750, 0x754, 0x758, 0x75C, 0x760, 0x764, 0x768, 0x76C, 0x770, 0x774, 0x778, 0x77C, 0x780, 0x784, 0x788, 0x78C, 0x790, 0x794, 0x798, 0x79C, 0x7A0, 0x7A4, 0x7A8, 0x7AC, 0x7B0, 0x7B4, 0x7B8, 0x7BC, 0x7C0, 0x7C4, 0x7C8, 0x7CC, 0x7D0, 0x7D4, 0x7D8, 0x7DC, 0x7E0, 0x7E4, 0x7E8, 0x7EC, 0x7F0, 0x7F4, 0x7F8, 0x7FC}},
     {194, {0x314, 0x31C, 0x33C, 0x37C, 0x384}},
@@ -879,10 +881,10 @@ bool tools_execute(rt::Cpu& c) {
         if (p >= 0x10000000 && rt::mapped(p, 16)) watch_fields(p);
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_actor_start).count();
-    const bool on = secs >= g_actor_from && secs < g_actor_from + 3.0 && !(g_frames > 0 && !g_tick && false);
+    const bool on = secs >= g_actor_from && secs < g_actor_from + g_actor_for && !(g_frames > 0 && !g_tick && false);
     const uint32_t process = rt::peek32(c.r[3] + 12);
     if (!on || g_actor_logged || process < 0x10000000 || !rt::mapped(process, kWatchedBytes)) {
-        if (secs >= g_actor_from + 3.0 && !g_actor_logged && !g_field_stats.empty()) {
+        if (secs >= g_actor_from + g_actor_for && !g_actor_logged && !g_field_stats.empty()) {
             g_actor_logged = true;
             std::string out;
             for (const auto& [key, f] : g_field_stats) {
@@ -1076,7 +1078,11 @@ void install_frame_rate(const char* program_sha256) {
         }
     }
     const char* actor_fields = std::getenv("QILIN_ACTOR_FIELDS");
-    if (actor_fields && *actor_fields) g_actor_from = std::strtod(actor_fields, nullptr);
+    if (actor_fields && *actor_fields) {  // t[,seconds]
+        char* end = nullptr;
+        g_actor_from = std::strtod(actor_fields, &end);
+        if (end && *end == ',') g_actor_for = std::strtod(end + 1, nullptr);
+    }
     else g_actor_from = 1e9;  // never
     g_actor_start = std::chrono::steady_clock::now();
     g_tools_on = (actor_fields && *actor_fields) || !g_watch_fields.empty();
