@@ -35,6 +35,7 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
+option(QILIN_EXACT_FP "The game's lifted code with Broadway's exact floating point (slower) instead of the host's" OFF)
 option(QILIN_FP_NAN_TRAP "Call qilin::rt::fp::new_nan() wherever lifted code makes a NaN from operands that aren't (for a debugger)" OFF)
 if(QILIN_FP_NAN_TRAP)
     add_compile_definitions(QILIN_FP_NAN_TRAP)
@@ -496,6 +497,11 @@ if(QILIN_GAME)
         message(FATAL_ERROR "the game needs the host platform layer: configure with QILIN_HOST=ON")
     endif()
     qilin_add_program(windwakerhd "${QILIN_GAME}" ${QILIN_LIFT_FILES} WINDOW)
+    # The host's own floating point in the game's code (QILIN_FAST_FP: the
+    # efficiency first); the tests and the test programs keep Broadway's exact.
+    if(NOT QILIN_EXACT_FP)
+        target_compile_definitions(windwakerhd PRIVATE QILIN_FAST_FP=1)
+    endif()
     # The game's shaders, translated from its content (docs/graphics.md) and
     # put beside the executable, where the renderer reads them.
     set(qilin_shaders ${CMAKE_CURRENT_BINARY_DIR}/windwakerhd.shaders)

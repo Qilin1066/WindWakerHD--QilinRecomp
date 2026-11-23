@@ -158,6 +158,13 @@ void log(const char* format, ...) QILIN_PRINTF(1, 2);
 // The name the messages start with ("windwakerhd").
 void set_program_name(const char* name);
 
+// The fast floating point (QILIN_FAST_FP): the program says so at its
+// start (set_fast_fp), and each guest thread then has the CPU flush
+// subnormal results and operands to zero (fast_fp_thread), as Broadway's
+// non-IEEE mode does.
+void set_fast_fp(bool on);
+void fast_fp_thread();
+
 // Guest memory from native code, in the guest's byte order.
 inline uint8_t* guest_ptr(uint32_t a) { return guest_base() + a; }
 inline uint32_t peek32(uint32_t a) {

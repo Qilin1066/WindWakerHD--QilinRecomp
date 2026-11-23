@@ -364,6 +364,9 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
 int main(int argc, char** argv) {
     using namespace qilin;
     rt::set_program_name(QILIN_GAME_NAME);
+#if defined(QILIN_FAST_FP)
+    rt::set_fast_fp(true);
+#endif
 #if defined(_WIN32)
     // Windows wakes timed waits on a 15.6 ms tick unless asked for 1 ms: the
     // console's alarms and sleeps are finer than that.
