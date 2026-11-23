@@ -51,6 +51,25 @@ Measured g_measured[] = {
     {0x025DE748, "fpcM: execute (logic)"}, {0x025DE33C, "fpcM: draw"}, {0x025D4284, "fpcM: after (scene, overlap, camera)"},
     {0x0200E6EC, "step: cCt_Counter"},
     {0x0274CB20, "manager: frame begin"}, {0x0274D180, "manager: frame end (render, swap)"},
+    {0x02035B88, "task vtable: 02035B88"},
+    {0x02035678, "task vtable: 02035678"},
+    {0x02748FE0, "task vtable: 02748FE0"},
+    {0x02035A78, "task vtable: 02035A78"},
+    {0x02035C70, "task vtable: 02035C70"},
+    {0x027496CC, "task vtable: 027496CC"},
+    {0x02745C18, "task vtable: 02745C18"},
+    {0x027460E8, "task vtable: 027460E8"},
+    {0x02745CD0, "task vtable: 02745CD0"},
+    {0x027460EC, "task vtable: 027460EC"},
+    {0x02745D84, "task vtable: 02745D84"},
+    {0x0203593C, "task vtable: 0203593C"},
+    {0x020355D0, "task vtable: 020355D0"},
+    {0x0274C8C8, "task vtable: 0274C8C8"},
+    {0x0274CF38, "task vtable: 0274CF38"},
+    {0x0274D130, "task vtable: 0274D130"},
+    {0x0274D264, "task vtable: 0274D264"},
+    {0x02034FFC, "task vtable: 02034FFC"},
+    {0x020352AC, "task vtable: 020352AC"},
     {0x0274CE10, "manager: render a"}, {0x0274CEA4, "manager: render b"}, {0x020350C4, "task: end (ProcUI, manager end)"},
 };
 
@@ -136,16 +155,17 @@ bool game_step(rt::Cpu& c) {
 
 void install_frame_rate(const char* program_sha256) {
     if (std::strcmp(program_sha256, kBczpV0) != 0) return;
+    // The profile first: the frame rate's override of the game step replaces its measuring there.
+    if (const char* e = std::getenv("QILIN_FRAME_PROFILE"); e && *e && *e != '0') {
+        measure_all(std::make_index_sequence<std::size(g_measured)>{});
+        rt::log("frame rate: the frame's calls are measured (QILIN_FRAME_PROFILE)");
+    }
     if (const char* e = std::getenv("QILIN_FRAME_RATE"); e && *e) {
         const unsigned rate = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
         if (rate >= 30 && rate <= 240 && rate % 15 == 0 && rate != 30) {
             rt::override_function(kGameStep, &game_step);
             rt::log("frame rate: %u frames a second; the game's steps by the clock", rate);
         }
-    }
-    if (const char* e = std::getenv("QILIN_FRAME_PROFILE"); e && *e && *e != '0') {
-        measure_all(std::make_index_sequence<std::size(g_measured)>{});
-        rt::log("frame rate: the frame's calls are measured (QILIN_FRAME_PROFILE)");
     }
 }
 
