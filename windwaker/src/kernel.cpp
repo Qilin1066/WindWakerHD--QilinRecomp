@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <csignal>
 #include <cstring>
 #include <memory>
@@ -102,6 +103,11 @@ std::mutex g_lock;
 Thread* g_owner[kCores] = {};
 std::vector<Thread*> g_ready;
 std::atomic<size_t> g_ready_count{0};
+// For each core, the best (lowest) priority of the ready threads that may run
+// on it (INT_MAX: none), kept by dispatch(): a running thread checks it at
+// every Cafe OS call without the lock, which a thread calling millions of
+// times a second otherwise held the others up on.
+std::atomic<int> g_ready_best[kCores];
 std::vector<std::unique_ptr<Thread>> g_all;       // never freed: a thread outlives its OSThread
 std::unordered_map<uint32_t, Thread*> g_by_guest;  // the latest thread created at each OSThread
 uint64_t g_seq = 0;
@@ -146,6 +152,12 @@ void dispatch() {
         t->cv.notify_one();
     }
     g_ready_count.store(g_ready.size(), std::memory_order_relaxed);
+    for (int core = 0; core < kCores; ++core) {
+        int best = INT_MAX;
+        for (const Thread* r : g_ready)
+            if (may_run_on(r, core)) best = std::min(best, r->priority);
+        g_ready_best[core].store(best, std::memory_order_relaxed);
+    }
 }
 
 void make_ready(Thread* t) {
@@ -789,6 +801,9 @@ void preempt(rt::Cpu&) {
     if (g_pause.load(std::memory_order_relaxed) && t) park(t);
     if (g_ready_count.load(std::memory_order_relaxed) == 0) return;
     if (!t || !t->interrupts) return;
+    // Nothing better waits for this core (its core and priority change only
+    // while it isn't running): no need of the lock.
+    if (const int core = t->core; core >= 0 && core < kCores && g_ready_best[core].load(std::memory_order_relaxed) >= t->priority) return;
     auto lk = lock();
     if (t->core < 0) return;
     for (const Thread* r : g_ready) {
@@ -805,6 +820,7 @@ void yield() {
     Thread* t = tl_thread;
     if (t && g_pause.load(std::memory_order_relaxed)) park(t);
     if (!t || g_ready_count.load(std::memory_order_relaxed) == 0) return;
+    if (const int core = t->core; core >= 0 && core < kCores && g_ready_best[core].load(std::memory_order_relaxed) > t->priority) return;
     auto lk = lock();
     for (const Thread* r : g_ready) {
         if (may_run_on(r, t->core) && r->priority <= t->priority) {
@@ -949,7 +965,7 @@ static void profile_main(void*) {
 #endif
     std::map<uint32_t, uint64_t> by_function, by_caller;
     std::map<uintptr_t, uint64_t> by_host;  // host code, by 256-byte block from the executable's start
-    std::map<std::string, uint64_t> by_thread;
+    std::map<std::string, uint64_t> by_thread, by_ready, by_owner, by_wait;  // running; ready but waiting for a core
     uint64_t ticks = 0, busy = 0, outside = 0;
     auto last = std::chrono::steady_clock::now();
     std::vector<std::pair<Thread*, uint32_t>> running;
@@ -959,8 +975,16 @@ static void profile_main(void*) {
         running.clear();
         {
             const std::lock_guard g(g_lock);
-            for (const auto& t : g_all)
+            for (const auto& t : g_all) {
                 if (t->state == State::Running && t->cpu) running.push_back({t.get(), t->cpu->lr});
+                if (t->core >= 0 && g_owner[t->core] == t.get())
+                    ++by_owner[std::format("core {}: {} ({})", t->core, t->system ? t->label : std::format("thread {}", t->id),
+                                           t->state == State::Running ? "running" : "not running")];
+                if (t->state == State::Waiting || t->state == State::Sleeping)
+                    ++by_wait[std::format("{} {} {:08X}", t->system ? t->label : std::format("thread {}", t->id),
+                                          t->state == State::Sleeping ? "sleeping/outside" : t->what, t->object)];
+                if (t->state == State::Ready) ++by_ready[t->system ? t->label : std::format("thread {} (cores {:x}, priority {})", t->id, t->affinity, t->priority)];
+            }
         }
         for (const auto& [t, lr] : running) {
             const uintptr_t last_pc = sample_pc(t);
@@ -969,7 +993,7 @@ static void profile_main(void*) {
                 ++by_function[f];
             } else {  // in a host function: the lifted function that called it
                 ++by_caller[rt::function_containing(lr)];
-                if (const uintptr_t pc = last_pc) ++by_host[(pc - image_base()) & ~uintptr_t{255}];
+                if (const uintptr_t pc = last_pc) ++by_host[(pc - image_base()) & ~uintptr_t{15}];
                 ++outside;
             }
             ++by_thread[t->system ? t->label : std::format("thread {}", t->id)];
@@ -982,6 +1006,20 @@ static void profile_main(void*) {
                                        100.0 * double(outside) / double(busy ? busy : 1));
         for (const auto& [name, n] : by_thread) line += std::format(" {} {:.0f}%", name, 100.0 * double(n) / double(busy ? busy : 1));
         rt::log("%s", line.c_str());
+        {
+            std::string ready = "profile: waiting for a core (share of the time):";
+            for (const auto& [name, n] : by_ready) ready += std::format(" {} {:.0f}%", name, 100.0 * double(n) / double(ticks ? ticks : 1));
+            rt::log("%s", ready.c_str());
+            std::string owners = "profile: the cores held by:";
+            for (const auto& [name, n] : by_owner) owners += std::format(" [{} {:.0f}%]", name, 100.0 * double(n) / double(ticks ? ticks : 1));
+            rt::log("%s", owners.c_str());
+            std::vector<std::pair<uint64_t, std::string>> w;
+            for (const auto& [name, n] : by_wait) w.push_back({n, name});
+            std::sort(w.rbegin(), w.rend());
+            std::string waits = "profile: waiting:";
+            for (size_t i = 0; i < w.size() && i < 60; ++i) waits += std::format(" [{} {:.0f}%]", w[i].second, 100.0 * double(w[i].first) / double(ticks ? ticks : 1));
+            rt::log("%s", waits.c_str());
+        }
         auto top = [&](const std::map<uint32_t, uint64_t>& m, const char* what, size_t count) {
             std::vector<std::pair<uint64_t, uint32_t>> v;
             for (const auto& [f, n] : m) v.push_back({n, f});
@@ -999,7 +1037,7 @@ static void profile_main(void*) {
                 rt::log("profile:   %5.1f%%  host code at +%08llX", 100.0 * double(v[i].first) / double(busy ? busy : 1),
                         static_cast<unsigned long long>(v[i].second));
         }
-        by_function.clear(), by_caller.clear(), by_host.clear(), by_thread.clear(), ticks = busy = outside = 0;
+        by_function.clear(), by_caller.clear(), by_host.clear(), by_thread.clear(), by_ready.clear(), by_owner.clear(), by_wait.clear(), ticks = busy = outside = 0;
     }
 }
 
