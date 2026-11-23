@@ -31,6 +31,18 @@ Every rendered frame advances game time by s = 30 / rate (in 30 Hz steps). **Con
 - **The skeleton** (`frame_rate.cpp`, with `QILIN_FRAME_RATE=n`): game time advances by the clock (s, at most one step a frame); the game step runs whole when game time crosses a step, and on the frames between only *MtxInit* and *fpcDw_Handler*, so the HD renderer renders a frame of the current state. Checked: the title runs at its own speed (its heavy scene starts after the same number of steps as at 30). Nothing moves between steps yet: the continuous state is the next part.
 - **Speed is the other half.** On the owner's PC (200% internal resolution) a frame costs about 30 ms of CPU, the HD render stage and our renderer (13.6 ms) one after the other (the game waits for the GPU each frame), so the title renders at 30 at best and there's no time for frames between. True rates above 30 need that cost cut: first, `GX2DrawDone` not waiting for the renderer to finish (it needs only what the frame reads kept), then the renderer's own time (roadmap step 2).
 
+## Speed (2026-11-23, the owner's PC: Ryzen 7 5800X, GTX 1080 Ti, 200% internal resolution; the title)
+
+The target is 135 frames a second (7.4 ms a frame). Where it stands: **95 a second** (`QILIN_FRAME_RATE=135`, a build with zig's Clang 22), the game at its own speed. What it took, from 30:
+
+- The game waited in `GX2DrawDone` (after its swap) for the frame just handed over to be drawn, 13 ms a frame: now the renderer keeps a copy of what the frame reads of guest memory as it takes it, and releases the game then (`Renderer::capture`).
+- Textures were hashed again on every invalidation (the game invalidates whole ranges each frame): now only when the host's write tracking shows a page under them written (`rt::take_written_pages`, Windows).
+- GX2's recording compared names on each of its 17,000 calls a frame and copied commands; own-thread calls (`OSGetCoreId` and the like) took the scheduler's lock.
+- Pacing let a late frame flip only at the next virtual refresh: now within a sixteenth of a frame.
+- **Clang makes the game's own code 35% faster than MSVC** (the game side alone, frames not drawn: 105 a second against 78): `build-zig`, configured with zig's Clang and Visual Studio's Ninja (zig's `ar`/`ranlib` through two one-line .cmd wrappers, `CMAKE_CXX_SCAN_FOR_MODULES=OFF`, the dependencies' sources from `build-game/_deps` by `FETCHCONTENT_SOURCE_DIR_*`, not its whole folder).
+
+A frame now (`QILIN_FRAME_PROFILE=1`, per call): the HD render stage `fn_02034FFC` (the task's draw: all 17,000 GX2 calls) 7.1 ms; the calculation `fn_0203593C` 3.2 ms, of which the processes' draw 2.1 ms every frame and their logic 2.9 ms on whole steps; `fn_0274CF38` 1.5 ms; `fn_0274D130` 1.9 ms, no drawing calls. The renderer, on its own thread alongside, 7.4 ms. **Next:** the render stage's cost per GX2 call, then the draw pass; the renderer's own time.
+
 ## Open
 
 - Which of `fn_0203593C`'s calls render (the HD layers: `fn_02729330` is in the 3D layer's code, `fn_0271A27C`, `fn_0255E858`) and which are logic or sound.
