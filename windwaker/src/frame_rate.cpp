@@ -162,7 +162,7 @@ void install_frame_rate(const char* program_sha256) {
     }
     if (const char* e = std::getenv("QILIN_FRAME_RATE"); e && *e) {
         const unsigned rate = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
-        if (rate >= 30 && rate <= 240 && rate % 15 == 0 && rate != 30) {
+        if (rate > 30 && rate <= 480) {
             rt::override_function(kGameStep, &game_step);
             rt::log("frame rate: %u frames a second; the game's steps by the clock", rate);
         }
