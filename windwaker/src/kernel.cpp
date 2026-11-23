@@ -1,7 +1,8 @@
 // The scheduler and coreinit's thread functions (kernel.hpp says how they work).
 #include <cstdlib>
 #include <map>
-#include <format>
+#include <cstdarg>
+#include <cstdio>
 #include "kernel.hpp"
 
 #include <algorithm>
@@ -890,12 +891,39 @@ bool interrupts_enabled() { return tl_thread->interrupts; }
 // thread spends in a host function, a Cafe OS call say, counted against the
 // lifted function that called it, from the Cpu's lr).
 namespace {
+// printf into a string (runtime code: no std::format, which the oldest macOS
+// the runtime runs on lacks: CMakeLists.txt).
+std::string text(const char* format, ...) QILIN_PRINTF(1, 2);
+std::string text(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    char small[256];
+    va_list again;
+    va_copy(again, args);
+    const int n = std::vsnprintf(small, sizeof small, format, args);
+    va_end(args);
+    std::string out;
+    if (n >= 0 && size_t(n) < sizeof small) {
+        out = small;
+    } else if (n > 0) {
+        out.resize(size_t(n) + 1);
+        std::vsnprintf(out.data(), out.size(), format, again);
+        out.resize(size_t(n));
+    }
+    va_end(again);
+    return out;
+}
+std::string thread_name(const Thread* t) { return t->system ? t->label : text("thread %u", t->id); }
 #if !defined(_WIN32)
 thread_local Thread* tl_sampled = nullptr;
 constexpr int kSampleSignal = SIGPROF;
 void on_sample(int, siginfo_t*, void* context) {
     if (Thread* t = tl_sampled) {
-#if defined(__x86_64__)
+#if defined(__APPLE__) && defined(__x86_64__)
+        t->sampled_pc.store(uintptr_t(static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__rip), std::memory_order_release);
+#elif defined(__APPLE__) && defined(__aarch64__)
+        t->sampled_pc.store(uintptr_t(static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__pc), std::memory_order_release);
+#elif defined(__x86_64__)
         t->sampled_pc.store(uintptr_t(static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]), std::memory_order_release);
 #elif defined(__aarch64__)
         t->sampled_pc.store(uintptr_t(static_cast<ucontext_t*>(context)->uc_mcontext.pc), std::memory_order_release);
@@ -978,12 +1006,10 @@ static void profile_main(void*) {
             for (const auto& t : g_all) {
                 if (t->state == State::Running && t->cpu) running.push_back({t.get(), t->cpu->lr});
                 if (t->core >= 0 && g_owner[t->core] == t.get())
-                    ++by_owner[std::format("core {}: {} ({})", t->core, t->system ? t->label : std::format("thread {}", t->id),
-                                           t->state == State::Running ? "running" : "not running")];
+                    ++by_owner[text("core %d: %s (%s)", t->core, thread_name(t.get()).c_str(), t->state == State::Running ? "running" : "not running")];
                 if (t->state == State::Waiting || t->state == State::Sleeping)
-                    ++by_wait[std::format("{} {} {:08X}", t->system ? t->label : std::format("thread {}", t->id),
-                                          t->state == State::Sleeping ? "sleeping/outside" : t->what, t->object)];
-                if (t->state == State::Ready) ++by_ready[t->system ? t->label : std::format("thread {} (cores {:x}, priority {})", t->id, t->affinity, t->priority)];
+                    ++by_wait[text("%s %s %08X", thread_name(t.get()).c_str(), t->state == State::Sleeping ? "sleeping/outside" : t->what, t->object)];
+                if (t->state == State::Ready) ++by_ready[t->system ? t->label : text("thread %u (cores %x, priority %d)", t->id, t->affinity, t->priority)];
             }
         }
         for (const auto& [t, lr] : running) {
@@ -996,28 +1022,28 @@ static void profile_main(void*) {
                 if (const uintptr_t pc = last_pc) ++by_host[(pc - image_base()) & ~uintptr_t{15}];
                 ++outside;
             }
-            ++by_thread[t->system ? t->label : std::format("thread {}", t->id)];
+            ++by_thread[thread_name(t)];
             ++busy;
         }
         if (std::chrono::steady_clock::now() - last < std::chrono::seconds(10)) continue;
         last = std::chrono::steady_clock::now();
-        std::string line = std::format("profile: {} samples in {} ms (threads running at once, on average: {:.2f}; {:.0f}% in host functions); by thread:",
-                                       busy, ticks, ticks ? double(busy) / double(ticks) : 0.0,
-                                       100.0 * double(outside) / double(busy ? busy : 1));
-        for (const auto& [name, n] : by_thread) line += std::format(" {} {:.0f}%", name, 100.0 * double(n) / double(busy ? busy : 1));
+        std::string line = text("profile: %llu samples in %llu ms (threads running at once, on average: %.2f; %.0f%% in host functions); by thread:",
+                                static_cast<unsigned long long>(busy), static_cast<unsigned long long>(ticks), ticks ? double(busy) / double(ticks) : 0.0,
+                                100.0 * double(outside) / double(busy ? busy : 1));
+        for (const auto& [name, n] : by_thread) line += text(" %s %.0f%%", name.c_str(), 100.0 * double(n) / double(busy ? busy : 1));
         rt::log("%s", line.c_str());
         {
             std::string ready = "profile: waiting for a core (share of the time):";
-            for (const auto& [name, n] : by_ready) ready += std::format(" {} {:.0f}%", name, 100.0 * double(n) / double(ticks ? ticks : 1));
+            for (const auto& [name, n] : by_ready) ready += text(" %s %.0f%%", name.c_str(), 100.0 * double(n) / double(ticks ? ticks : 1));
             rt::log("%s", ready.c_str());
             std::string owners = "profile: the cores held by:";
-            for (const auto& [name, n] : by_owner) owners += std::format(" [{} {:.0f}%]", name, 100.0 * double(n) / double(ticks ? ticks : 1));
+            for (const auto& [name, n] : by_owner) owners += text(" [%s %.0f%%]", name.c_str(), 100.0 * double(n) / double(ticks ? ticks : 1));
             rt::log("%s", owners.c_str());
             std::vector<std::pair<uint64_t, std::string>> w;
             for (const auto& [name, n] : by_wait) w.push_back({n, name});
             std::sort(w.rbegin(), w.rend());
             std::string waits = "profile: waiting:";
-            for (size_t i = 0; i < w.size() && i < 60; ++i) waits += std::format(" [{} {:.0f}%]", w[i].second, 100.0 * double(w[i].first) / double(ticks ? ticks : 1));
+            for (size_t i = 0; i < w.size() && i < 60; ++i) waits += text(" [%s %.0f%%]", w[i].second.c_str(), 100.0 * double(w[i].first) / double(ticks ? ticks : 1));
             rt::log("%s", waits.c_str());
         }
         auto top = [&](const std::map<uint32_t, uint64_t>& m, const char* what, size_t count) {
