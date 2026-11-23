@@ -37,6 +37,9 @@ if ($failed) {
     Compress-Archive -Path $failed.FullName -DestinationPath $zip -Force
     Write-Host "The driver refused $($failed.Count / 2) shader pair(s): send Claude $zip too" -ForegroundColor Yellow
 }
+# The executable's map, for the profile's host addresses.
+$map = Join-Path $root "build-game\Release\windwakerhd.map"
+if (Test-Path $map) { Copy-Item $map (Join-Path $logs "windwakerhd_$stamp.map") }
 # Frames saved with F9 (each draw, its shaders and pictures): moved here.
 $frames = Join-Path $env:LOCALAPPDATA "qilin\windwakerhd\frames"
 if (Test-Path $frames) {
