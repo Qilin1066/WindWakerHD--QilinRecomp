@@ -35,6 +35,17 @@
 #include "cafe.hpp"
 #include "gx2.hpp"
 #include "kernel.hpp"
+#include "qilin/rt/profile.hpp"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include "qilin/rt/system.hpp"
 
 namespace windwaker {
@@ -879,7 +890,139 @@ void gpu_wait_idle() {
     if (g_renderer) gpu_thread().wait_idle();
 }
 
+// QILIN_WATCH=address (hex, guest): on Windows, the page holding it is made
+// read-only at each frame's end, and the first write to it after is logged
+// with the lifted function that made it (the page is then writable again
+// until the next frame's end). Every 300 frames: the writers so far, and
+// whether they wrote the watched word itself. For finding what updates the
+// game's per-frame state (roadmap step 8).
+#if defined(_WIN32)
+namespace watch {
+uint32_t g_address = 0;
+uint8_t* g_page = nullptr;
+std::mutex g_mutex;
+std::map<std::pair<uint32_t, bool>, unsigned> g_writers;  // (function, the watched word itself), count
+thread_local bool tl_stepping = false;  // this thread is past a write, to protect the page again after it
+LONG CALLBACK on_fault(EXCEPTION_POINTERS* e) {
+    const EXCEPTION_RECORD& r = *e->ExceptionRecord;
+#if defined(_M_X64)
+    if (r.ExceptionCode == EXCEPTION_SINGLE_STEP && tl_stepping) {
+        tl_stepping = false;
+        DWORD old;
+        VirtualProtect(g_page, 4096, PAGE_READONLY, &old);
+        e->ContextRecord->EFlags &= ~0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+#endif
+    if (r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 2 || r.ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
+    const auto at = reinterpret_cast<uint8_t*>(r.ExceptionInformation[1]);
+    if (!g_page || at < g_page || at >= g_page + 4096) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD old;
+    VirtualProtect(g_page, 4096, PAGE_READWRITE, &old);
+#if defined(_M_X64)
+    const uintptr_t pc = e->ContextRecord->Rip;
+#else
+    const uintptr_t pc = e->ContextRecord->Pc;
+#endif
+    const uint32_t guest = uint32_t(at - rt::guest_ptr(0));
+    {
+        const std::lock_guard g(g_mutex);
+        ++g_writers[{rt::function_at_host(pc), (guest & ~3u) == (g_address & ~3u)}];
+    }
+#if defined(_M_X64)
+    // Past this one write (single-stepped), the page is protected again: every write is seen.
+    tl_stepping = true;
+    e->ContextRecord->EFlags |= 0x100u;
+#endif
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+void arm(uint64_t frame) {
+    static const uint32_t address = [] {
+        const char* e = std::getenv("QILIN_WATCH");
+        return e && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 16)) : 0u;
+    }();
+    if (!address) return;
+    if (!g_page) {
+        g_address = address;
+        g_page = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(rt::guest_ptr(address)) & ~uintptr_t{4095});
+        AddVectoredExceptionHandler(1, on_fault);
+        rt::log("watch: writes to the page of %08X", address);
+    }
+    DWORD old;
+    VirtualProtect(g_page, 4096, PAGE_READONLY, &old);
+    if (frame % 300 == 0) {
+        const std::lock_guard g(g_mutex);
+        std::string line;
+        for (const auto& [k, n] : g_writers) {
+            char item[64];
+            std::snprintf(item, sizeof item, " fn_%08X%s x%u", k.first, k.second ? "(the word)" : "", n);
+            line += item;
+        }
+        rt::log("watch: writers to the page of %08X:%s", address, line.c_str());
+    }
+}
+}  // namespace watch
+#endif
+
+// QILIN_FIND_STEPS=n: at frame n the guest's memory is kept, and at frame
+// n+1 every float that grew by exactly the value of a float near it (an
+// animation's frame += rate, a position += speed) is logged with the
+// offset of that step, for finding the game's per-frame state (roadmap
+// step 8, docs/frame-loop.md). Big-endian words.
+void find_steps(uint64_t frame) {
+    static const uint64_t at = [] {
+        const char* e = std::getenv("QILIN_FIND_STEPS");
+        return e && *e ? std::strtoull(e, nullptr, 10) : 0ull;
+    }();
+    if (!at || (frame != at && frame != at + 1)) return;
+    static std::vector<std::pair<uint32_t, std::vector<uint32_t>>> kept;  // (start, words) of each mapped range
+    constexpr uint32_t kPage = 0x10000;
+    if (frame == at) {
+        for (uint64_t a = 0x10000000; a < 0x60000000; a += kPage) {
+            const uint32_t p = uint32_t(a);
+            if (!rt::mapped(p, kPage)) continue;
+            if (kept.empty() || kept.back().first + kept.back().second.size() * 4 != p) kept.push_back({p, {}});
+            for (uint32_t i = 0; i < kPage; i += 4) kept.back().second.push_back(rt::peek32(p + i));
+        }
+        rt::log("steps: kept %zu ranges at frame %llu", kept.size(), static_cast<unsigned long long>(frame));
+        return;
+    }
+    std::map<int, unsigned> by_offset;
+    std::string sample;
+    unsigned found = 0;
+    for (const auto& [start, words] : kept) {
+        for (size_t i = 2; i + 2 < words.size(); ++i) {
+            const uint32_t addr = start + uint32_t(i * 4);
+            const float was = std::bit_cast<float>(words[i]), now = std::bit_cast<float>(rt::peek32(addr));
+            if (!(std::isfinite(was) && std::isfinite(now)) || was == now || std::abs(was) > 1e5f) continue;
+            for (int off : {-8, -4, 4, 8}) {
+                const float rate = std::bit_cast<float>(rt::peek32(uint32_t(int64_t(addr) + off)));
+                if (!(rate >= 0.05f && rate <= 4.0f) || std::abs(now - (was + rate)) > 1e-5f * std::max(1.0f, std::abs(now))) continue;
+                ++by_offset[off];
+                if (++found <= 300) {
+                    char line[256];
+                    std::snprintf(line, sizeof line, "  %08X %g -> %g (rate %g at %+d) | %08X %08X %08X %08X %08X %08X\n", addr, double(was), double(now),
+                                  double(rate), off, rt::peek32(addr - 16), rt::peek32(addr - 12), rt::peek32(addr - 8), rt::peek32(addr - 4),
+                                  rt::peek32(addr), rt::peek32(addr + 4));
+                    sample += line;
+                }
+                break;
+            }
+        }
+    }
+    std::string hist;
+    for (const auto& [off, n] : by_offset) hist += " " + std::to_string(off) + ":" + std::to_string(n);
+    rt::log("steps: %u floats stepped by a neighbour between frames %llu and %llu; by the step's offset:%s", found,
+            static_cast<unsigned long long>(at), static_cast<unsigned long long>(frame), hist.c_str());
+    rt::log("%s", sample.c_str());
+    kept.clear();
+}
+
 void end_frame() {
+    find_steps(g_frames + 1);
+#if defined(_WIN32)
+    watch::arm(g_frames + 1);
+#endif
     if (g_renderer) {
         gx2::Frame f;
         {
