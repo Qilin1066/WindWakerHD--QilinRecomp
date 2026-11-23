@@ -4,6 +4,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+- **Frame rates above 30, the game at its own speed** (`QILIN_FRAME_RATE=n`, 30 to 480, for now an environment variable): the game's logic steps by the clock, a whole 30 Hz step when game time crosses one, and the frames between are rendered for real. The title holds 144 frames a second on the owner's PC (Ryzen 7 5800X, GTX 1080 Ti, 200% internal resolution), about 160 uncapped. Between whole steps nothing moves yet: the per-frame scaling of the game's movement and animation is the next part (`docs/frame-loop.md`).
+- Overridable lifted functions (`rt::override_function`, `rt::call_original`), and tools for finding the game's per-frame state: `QILIN_FIND_STEPS`, `QILIN_WATCH`, `QILIN_FRAME_PROFILE`, `QILIN_PROFILE_THREAD`; the profiler samples the renderer's thread and names modules outside the executable.
+
+### Changed
+- **The Windows build uses Clang** (zig's, from Python's `ziglang` package, installed for you with pip), in `build-clang`: the game's own code runs about a third faster than with Visual Studio's compiler. `-Msvc`, or no Python, keeps Visual Studio's (in `build-game`).
+- The lifter reads back only the volatile registers after a call to a function that keeps the calling convention, and copies small leaf functions into the files that call them.
+
 ### Changed
 - The renderer draws each frame on a thread of its own while the game goes on with the next (as the console's GPU works beside its CPU), a frame behind at most; GX2DrawDone waits for it.
 - **No dynamic resolution** (the owner's choice): the game's 3D layers render at 1920x1080 always, the console's native size. The game fell to 1280x720 (the title started there, and gameplay drops to it when it measures a frame's GPU time as slow); an instruction patch, applied as the executable is lifted (`recomp/src/patches.cpp`, `docs/runtime.md`), turns its dynamic-resolution flag off. The title now builds 1920x1080 targets and 960x540 light buffers.

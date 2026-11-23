@@ -8,7 +8,12 @@
 # On Windows, "Play Wind Waker HD.bat" and "Update Wind Waker HD.bat" in the
 # project's folder run it for you: double-click them. It needs Visual Studio
 # 2022 17.10 or newer (with "Desktop development with C++") and finds its
-# CMake and Git itself, from any window. -Game is your copy: a .wua, a dump's
+# CMake, Ninja and Git itself, from any window. On Windows it compiles with
+# Clang, from zig (Python's "ziglang" package, installed for you with pip if
+# Python is there and it isn't): the game's code runs about a third faster
+# than with Visual Studio's compiler. Without Python, or with -Msvc, it uses
+# Visual Studio's compiler (in build-game; Clang's build is in build-clang).
+# -Game is your copy: a .wua, a dump's
 # folder (the one holding code and content) or the .rpx. With no -Game it uses
 # the one it used last (build-game\game-path.txt), else asks with a file
 # picker. -Run starts the game after; -Pull fetches the latest code first;
@@ -20,7 +25,8 @@ param(
     [switch]$Run,
     [switch]$Pull,
     [switch]$ChooseGame,
-    [switch]$Play      # start the game if it's built (Play Wind Waker HD.bat); else build it, then start it
+    [switch]$Play,     # start the game if it's built (Play Wind Waker HD.bat); else build it, then start it
+    [switch]$Msvc      # Visual Studio's compiler, not Clang
 )
 $ErrorActionPreference = "Stop"
 trap {   # any failure: say what in one red line, and end with an error code
@@ -29,13 +35,44 @@ trap {   # any failure: say what in one red line, and end with an error code
     exit 1
 }
 $root = Split-Path -Parent $PSScriptRoot
-$build = Join-Path $root "build-game"
-$gameFile = Join-Path $build "game-path.txt"
 $onWindows = ($PSVersionTable.PSEdition -eq "Desktop") -or $IsWindows   # Windows PowerShell 5.1 has no $IsWindows
 
+# Clang from zig on Windows (a Python package), unless asked for Visual
+# Studio's compiler or there's no Python to get it with.
+$zig = ""
+if ($onWindows -and -not $Msvc) {
+    $python = ""
+    foreach ($candidate in @("python", "py")) {
+        if (Get-Command $candidate -ErrorAction SilentlyContinue) { $python = $candidate; break }
+    }
+    if ($python) {
+        $zig = (& $python -c "import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), 'zig.exe'))" 2>$null)
+        if (-not $zig -or -not (Test-Path $zig)) {
+            Write-Host "== Getting Clang (zig, from Python's package index)" -ForegroundColor Cyan
+            & $python -m pip install --user --quiet ziglang
+            $zig = (& $python -c "import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), 'zig.exe'))" 2>$null)
+        }
+        if (-not $zig -or -not (Test-Path $zig)) { $zig = "" }
+    }
+    if (-not $zig) { Write-Host "Clang (zig) isn't available (it needs Python): using Visual Studio's compiler, which makes a slower game." -ForegroundColor Yellow }
+}
+$build = if ($zig) { Join-Path $root "build-clang" } else { Join-Path $root "build-game" }
+$gameFile = Join-Path $build "game-path.txt"
+# The copy of the game used last, by either build.
+if (-not (Test-Path $gameFile)) {
+    foreach ($other in @("build-game", "build-clang")) {
+        $was = Join-Path (Join-Path $root $other) "game-path.txt"
+        if (Test-Path $was) {
+            New-Item -ItemType Directory -Force $build | Out-Null
+            Copy-Item $was $gameFile
+            break
+        }
+    }
+}
+
 if ($Play) {
-    $built = Join-Path $build "Release\windwakerhd.exe"
-    if ((Test-Path $built) -and (Test-Path $gameFile)) {
+    $built = @((Join-Path $build "windwakerhd.exe"), (Join-Path $build "Release\windwakerhd.exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($built -and (Test-Path $gameFile)) {
         $last = (Get-Content $gameFile -Raw).Trim()
         Start-Process -FilePath $built -ArgumentList "`"$last`"" -WorkingDirectory (Split-Path -Parent $built)
         exit 0
@@ -71,6 +108,13 @@ if ($onWindows) {
     if (-not $vs) { throw "Visual Studio 2022 wasn't found. Install it (the free Community edition) with 'Desktop development with C++'." }
     if (-not $haveCmake) { throw "CMake wasn't found. In the Visual Studio Installer, add 'C++ CMake tools for Windows'." }
     if (-not $haveGit) { throw "Git wasn't found. Install Git for Windows (git-scm.com), or add 'Git for Windows' in the Visual Studio Installer." }
+    $ninja = if ($ide) { Join-Path $ide "CMake\Ninja\ninja.exe" } else { "" }
+    if ($zig -and -not (Test-Path $ninja)) {
+        Write-Host "Ninja (part of Visual Studio's CMake tools) wasn't found: using Visual Studio's compiler." -ForegroundColor Yellow
+        $zig = ""
+        $build = Join-Path $root "build-game"
+        $gameFile = Join-Path $build "game-path.txt"
+    }
 } elseif (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
     throw "CMake isn't installed."
 }
@@ -104,19 +148,33 @@ if ($onWindows) {
     $os = Get-CimInstance Win32_OperatingSystem
     $memoryGB = [int][math]::Floor($os.TotalVisibleMemorySize / 1MB)
     $freeGB = [int][math]::Floor($os.FreePhysicalMemory / 1MB)
-    $byMemory = [int][math]::Floor(($freeGB - 2) / 3)
+    $byMemory = [int][math]::Floor(($freeGB - 2) / 3)  # (Clang needs less, but the same margin does no harm)
     $jobs = [int][math]::Max(1, [math]::Min([int]$cores, $byMemory))
     Write-Host "Compiling $jobs files at once ($cores cores; $freeGB of $memoryGB GB of memory free)"
     # Given to MSBuild at build time (CL_MPCount), not to CMake: a count in
     # the compiler's options would rebuild the whole game whenever it changed.
-    $configure += "-DQILIN_MSVC_JOBS=0"
+    if (-not $zig) { $configure += "-DQILIN_MSVC_JOBS=0" }
 }
 $started = Get-Date
-if ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
+if ($zig -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) {
+    # zig's archiver and its index maker, as the single programs CMake wants.
+    New-Item -ItemType Directory -Force $build | Out-Null
+    $ar = Join-Path $build "zig-ar.cmd"
+    $ranlib = Join-Path $build "zig-ranlib.cmd"
+    Set-Content -Path $ar -Value "@`"$zig`" ar %*" -Encoding ASCII
+    Set-Content -Path $ranlib -Value "@`"$zig`" ranlib %*" -Encoding ASCII
+    $configure += @("-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=$ninja", "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_C_COMPILER=$zig", "-DCMAKE_C_COMPILER_ARG1=cc", "-DCMAKE_CXX_COMPILER=$zig", "-DCMAKE_CXX_COMPILER_ARG1=c++",
+        "-DCMAKE_AR=$ar", "-DCMAKE_RANLIB=$ranlib", "-DCMAKE_CXX_SCAN_FOR_MODULES=OFF")
+} elseif ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) {
+    $configure += @("-G", "Visual Studio 17 2022", "-A", "x64")
+}
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 Invoke-Step "Configuring" "cmake" $configure
 Set-Content -Path $gameFile -Value $Game -Encoding UTF8
-Invoke-Step "Building The Wind Waker HD (the first time lifts and compiles the whole game: a long while)" "cmake" $(@("--build", $build, "--config", "Release", "--target", "windwakerhd", "--parallel") + $(if ($onWindows) { @("--", "/p:CL_MPCount=$jobs") } else { @() }))
+$buildArgs = @("--build", $build, "--config", "Release", "--target", "windwakerhd", "--parallel")
+if ($zig) { $buildArgs += "$jobs" } elseif ($onWindows) { $buildArgs += @("--", "/p:CL_MPCount=$jobs") }
+Invoke-Step "Building The Wind Waker HD (the first time lifts and compiles the whole game: a long while)" "cmake" $buildArgs
 $exe = if ($onWindows) { ".exe" } else { "" }
 $built = @((Join-Path $build "Release/windwakerhd$exe"), (Join-Path $build "windwakerhd$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $built) { throw "built, but windwakerhd$exe isn't where it should be" }
