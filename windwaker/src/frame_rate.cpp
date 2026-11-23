@@ -553,6 +553,33 @@ void timers_all(std::index_sequence<I...>) {
     (rt::override_function(kTimers[I].address, &timer<I>), ...);
 }
 
+// ---------------------------------------------------------------- Link
+
+// Link moves himself (fn_023FDA74: his own posMove, fn_023FCBA0, in its
+// modes, then the collision, which can set his position outright). The
+// frame's change to his position is scaled by s (the collision has passed
+// the whole step's end, and the shorter move lies along it), and the
+// change to his vertical speed when it's no more than gravity (a jump or a
+// knock sets it outright and stays whole). Measured before (QILIN_LINK_FIELDS):
+// his position moved a whole step's distance a frame at 144 while his
+// animation's frames moved s of a step.
+constexpr uint32_t kLinkMove = 0x023FDA74;
+bool link_move(rt::Cpu& c) {
+    const uint32_t link = c.r[3];
+    float pos[3];
+    for (int k = 0; k < 3; ++k) pos[k] = peekf(link + 788 + 4 * k);
+    const float vy = peekf(link + 832), gravity = peekf(link + 884);
+    rt::call_original(c, kLinkMove);
+    const float t = static_cast<float>(g_step);
+    for (int k = 0; k < 3; ++k) {
+        const float now = peekf(link + 788 + 4 * k);
+        if (std::isfinite(now) && std::isfinite(pos[k])) pokef(link + 788 + 4 * k, pos[k] + (now - pos[k]) * t);
+    }
+    const float vy_now = peekf(link + 832);
+    if (std::isfinite(vy_now) && std::abs(vy_now - vy) <= std::abs(gravity) * 1.01f) pokef(link + 832, vy + (vy_now - vy) * t);
+    return true;
+}
+
 // ---------------------------------------------------------------- the clouds
 
 // fn_0256A44C moves the clouds (the environment, fn_02555D10, +2720 its
@@ -620,6 +647,99 @@ bool counter(rt::Cpu& c) {
 
 constexpr uint32_t kGameStep = 0x025F16EC;
 
+// QILIN_MEASURE=1: how far Link (the game's state +0x5804, his position at
+// +0x314) and the camera's eye (+0x5AF8, +0xDC) go a second, logged every
+// five seconds, at any frame rate (at 30 too): the game's speed, read from
+// its own state.
+struct Travel {
+    double link = 0, eye = 0;
+    float link_was[3] = {}, eye_was[3] = {};
+    bool have = false;
+};
+Travel g_travel;
+void measure(rt::Cpu& c) {
+    const uint32_t r3 = c.r[3];
+    rt::call(c, 0x025200D8);
+    const uint32_t info = c.r[3];
+    c.r[3] = r3;
+    const uint32_t link = rt::peek32(info + 0x5804), camera = rt::peek32(info + 0x5AF8);
+    if (link < 0x10000000 || camera < 0x10000000 || !rt::mapped(link, 0x400) || !rt::mapped(camera, 0x200)) {
+        g_travel.have = false;
+        return;
+    }
+    float l[3], e[3];
+    for (int k = 0; k < 3; ++k) l[k] = peekf(link + 0x314 + 4 * k), e[k] = peekf(camera + 0xDC + 4 * k);
+    if (g_travel.have) {
+        double dl = 0, de = 0;
+        for (int k = 0; k < 3; ++k) {
+            dl += double(l[k] - g_travel.link_was[k]) * double(l[k] - g_travel.link_was[k]);
+            de += double(e[k] - g_travel.eye_was[k]) * double(e[k] - g_travel.eye_was[k]);
+        }
+        if (dl < 1000.0 * 1000.0) g_travel.link += std::sqrt(dl);  // not a warp
+        if (de < 1000.0 * 1000.0) g_travel.eye += std::sqrt(de);
+    }
+    std::memcpy(g_travel.link_was, l, sizeof l);
+    std::memcpy(g_travel.eye_was, e, sizeof e);
+    g_travel.have = true;
+    static auto report = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - report >= std::chrono::seconds(5)) {
+        const double secs = std::chrono::duration<double>(now - report).count();
+        rt::log("measure: Link went %.1f units a second, the camera's eye %.1f", g_travel.link / secs, g_travel.eye / secs);
+        g_travel.link = g_travel.eye = 0;
+        report = now;
+    }
+}
+bool g_measuring = false;
+
+// QILIN_LINK_FIELDS=t: from t seconds in, for three frames, every word of
+// Link's object (the game's state +0x5804, 0x6000 bytes) the frame's logic
+// changed: to compare a run at 30 with one at a higher rate, field by field.
+std::vector<uint32_t> g_link_kept;
+uint32_t g_link_at = 0;
+int g_link_logged = 0;
+bool link_fields_due() {
+    static const double at = [] {
+        const char* e = std::getenv("QILIN_LINK_FIELDS");
+        return e && *e ? std::strtod(e, nullptr) : 0.0;
+    }();
+    static const auto start = std::chrono::steady_clock::now();
+    return at > 0 && g_link_logged < 3 && std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= at;
+}
+void link_fields_before(rt::Cpu& c) {
+    if (!link_fields_due()) return;
+    const uint32_t r3 = c.r[3];
+    rt::call(c, 0x025200D8);
+    g_link_at = rt::peek32(c.r[3] + 0x5804);
+    c.r[3] = r3;
+    g_link_kept.clear();
+    if (g_link_at < 0x10000000 || !rt::mapped(g_link_at, 0x6000)) return;
+    for (uint32_t o = 0; o < 0x6000; o += 4) g_link_kept.push_back(rt::peek32(g_link_at + o));
+}
+void link_fields_after() {
+    if (g_link_kept.empty()) return;
+    std::string out;
+    for (uint32_t o = 0; o < 0x6000; o += 4) {
+        const uint32_t was = g_link_kept[o / 4], now = rt::peek32(g_link_at + o);
+        if (was == now) continue;
+        char item[96];
+        std::snprintf(item, sizeof item, " %X:%08X>%08X(%g>%g)", o, was, now, double(std::bit_cast<float>(was)), double(std::bit_cast<float>(now)));
+        out += item;
+    }
+    rt::log("link fields frame %llu (s %.3f):%s", static_cast<unsigned long long>(g_frames.load()), g_step, out.c_str());
+    g_link_kept.clear();
+    ++g_link_logged;
+}
+bool measure_only(rt::Cpu& c) {  // at 30: the step as it is, measured
+    link_fields_before(c);
+    rt::call_original(c, kGameStep);
+    link_fields_after();
+    const uint32_t result = c.r[3];
+    measure(c);
+    c.r[3] = result;
+    return true;
+}
+
 bool game_step(rt::Cpu& c) {
     const auto now = std::chrono::steady_clock::now();
     g_step = g_last_frame == std::chrono::steady_clock::time_point{}
@@ -652,10 +772,17 @@ bool game_step(rt::Cpu& c) {
     if (finding) keep_memory(), found_once = true;
     uint32_t counted[std::size(kStepCounters)];
     for (size_t i = 0; i < std::size(kStepCounters); ++i) counted[i] = rt::peek32(kStepCounters[i]);
+    link_fields_before(c);
     rt::call_original(c, kGameStep);
+    link_fields_after();
     if (!g_tick)
         for (size_t i = 0; i < std::size(kStepCounters); ++i) rt::poke32(kStepCounters[i], counted[i]);
     if (finding) compare_memory("one frame's logic (not a tick)");
+    if (g_measuring) {
+        const uint32_t result = c.r[3];
+        measure(c);
+        c.r[3] = result;
+    }
     return true;
 }
 
@@ -668,10 +795,13 @@ void install_frame_rate(const char* program_sha256) {
         measure_all(std::make_index_sequence<std::size(g_measured)>{});
         rt::log("frame rate: the frame's calls are measured (QILIN_FRAME_PROFILE)");
     }
+    if (const char* e = std::getenv("QILIN_MEASURE"); e && *e && *e != '0') g_measuring = true;
+    bool stepped = false;
     if (const char* e = std::getenv("QILIN_FRAME_RATE"); e && *e) {
         const unsigned rate = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
         if (rate > 30 && rate <= 480) {
             rt::override_function(kGameStep, &game_step);
+            stepped = true;
             rt::override_function(kFrameCtrlUpdate, &frame_ctrl_update);
             rt::override_function(kAgeStep, &age_step);
             rt::override_function(kVelocityStep, &velocity_step);
@@ -690,9 +820,11 @@ void install_frame_rate(const char* program_sha256) {
             rt::override_function(kAddCalcAngleS, &add_calc_angle_s);
             timers_all(std::make_index_sequence<std::size(kTimers)>{});
             rt::override_function(kClouds, &clouds);
+            rt::override_function(kLinkMove, &link_move);
             rt::log("frame rate: %u frames a second; the game's logic on every frame, scaled to its time", rate);
         }
     }
+    if (g_measuring && !stepped) rt::override_function(kGameStep, &measure_only);
 }
 
 }  // namespace windwaker

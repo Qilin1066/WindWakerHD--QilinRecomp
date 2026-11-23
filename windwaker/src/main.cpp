@@ -47,6 +47,48 @@
 #include "qilin/host/pad.hpp"
 #include "qilin/host/paths.hpp"
 #include "settings.hpp"
+
+namespace {
+
+// QILIN_INPUT_SCRIPT (automated runs, with QILIN_TEST_WINDOW): keys held at
+// set times as if on the keyboard, "start:key:seconds,..." (seconds from the
+// program's start; the key as the controls name it: K, Return, W), so a run
+// needs no window to have the focus.
+struct Scripted {
+    double from, to;
+    std::string key;
+};
+const std::vector<Scripted>& input_script() {
+    static const std::vector<Scripted> script = [] {
+        std::vector<Scripted> v;
+        const char* e = std::getenv("QILIN_INPUT_SCRIPT");
+        std::string text = e ? e : "";
+        size_t at = 0;
+        while (at < text.size()) {
+            const size_t end = std::min(text.find(',', at), text.size());
+            const std::string item = text.substr(at, end - at);
+            const size_t a = item.find(':'), b = item.rfind(':');
+            if (a != std::string::npos && b != a) {
+                const double from = std::strtod(item.substr(0, a).c_str(), nullptr);
+                v.push_back({from, from + std::strtod(item.substr(b + 1).c_str(), nullptr), item.substr(a + 1, b - a - 1)});
+            }
+            at = end + 1;
+        }
+        return v;
+    }();
+    return script;
+}
+bool scripted_down(const std::string& key) {
+    static const auto start = std::chrono::steady_clock::now();
+    const auto& script = input_script();
+    if (script.empty()) return false;
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    for (const Scripted& k : script)
+        if (now >= k.from && now < k.to && k.key == key) return true;
+    return false;
+}
+
+}  // namespace
 #endif
 
 #if defined(_WIN32)
@@ -237,7 +279,7 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             display.left_stick(lx, ly);
             display.right_stick(rx, ry);
             windwaker::GamePadInput in = windwaker::compose(
-                settings, buttons, [&](const std::string& key) { return display.key_down(display.key_code(key.c_str())); }, lx, ly,
+                settings, buttons, [&](const std::string& key) { return display.key_down(display.key_code(key.c_str())) || scripted_down(key); }, lx, ly,
                 rx, ry);
             in.touched = touching;
             in.touch_x = u;
