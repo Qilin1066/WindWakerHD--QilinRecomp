@@ -41,7 +41,9 @@ if ($failed) {
 $frames = Join-Path $env:LOCALAPPDATA "qilin\windwakerhd\frames"
 if (Test-Path $frames) {
     $kept = Join-Path $logs "frames_$stamp"
-    Move-Item $frames $kept -Force
+    # Copied then removed: Move-Item can't take a folder to another drive.
+    Copy-Item $frames $kept -Recurse -Force
+    if ($?) { Remove-Item $frames -Recurse -Force }
     Write-Host "Frames saved with F9 are in $kept" -ForegroundColor Yellow
 }
 Write-Host ""

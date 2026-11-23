@@ -11,6 +11,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - **The game is given a Wii U Pro Controller** (the owner's choice): `controller = pro` in `[controls]`, the default. The player's controls feed a Pro Controller on padscore's channel 0 (`WPADProbe`, `KPADReadEx` with wut's `KPADStatus` layout, `WPADControlMotor` for rumble, a full battery); the GamePad stays attached but idle, as on a console; the GamePad's screen, touch and motion are off. Press A at Controller Selection and the game takes the Pro Controller. `controller = gamepad` (the settings' Controls page) brings the GamePad back.
 
 ### Fixed
+- **Menus, text boxes and the speech arrow drawn as stripes**: a small 2D-tiled texture from the game's files keeps its 2D tiling, padded to a macro tile, however small it is (all 435 of the game's 2D-tiled layout textures are so, by the sizes their files record); it was read 1D-tiled. A macro tile is also wider for 1- and 2-byte elements (128 and 64), as the files show. `GX2CalcSurfaceSizeAndAlignment` still lays out a small first level 1D-tiled (laid out 2D, the game's heaps overflow) and now says so in the surface's tile mode.
+- Test Wind Waker HD.bat now moves the F9 frames into the logs folder (PowerShell can't move a folder to another drive: copied, then removed).
 - Frames are no longer held to 12.5 a second: a swap is shown at the first refresh at least two after the last one's, as the console's display does it, not two refreshes after the swap is asked for (which added up to 33 ms to every late frame).
 - The frame-time readout (F3) no longer says "waiting for frames" when the game runs below the screen's refresh rate.
 - Choosing the Pro Controller no longer stops the game with "call to 0270CED0, which isn't the start of a function": the recompiler now treats a lone `blr` straight after another `blr` as an empty function (a C++ empty virtual method reached only through its vtable). Twelve were missing.
@@ -23,6 +25,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - `KPADReadEx` on a channel with nothing on it reports an invalid controller (-2), not "no samples" (-1), which had the game read a stale sample's extension type.
 
 ### Added
+- The profiler (`QILIN_PROFILE=1`, which Test Wind Waker HD.bat sets) samples each running thread's host instruction pointer and reports the lifted functions the time is spent in, and how much goes to host functions (Cafe OS calls) and from where. Before, it reported the last import each thread had called, which said little.
+- Frame dumps (F9) also write the one-channel float and depth buffers raw (`.r16f`, `.r32f`, `.d32f`), which an 8-bit picture clamps, and each draw's first four constant registers.
 - F9 saves the next frame for bug reports (each draw's state and shaders, its pictures and textures) in the settings folder's `frames`; Test Wind Waker HD.bat moves them into the logs folder.
 - `QILIN_PROFILE=1`: a sampling profiler. Every millisecond it notes, for each guest thread holding a core, the function its last call came from; every ten seconds the log gets the busiest twenty and each thread's share. `Test Wind Waker HD.bat` turns it on.
 - The renderer's log line every 300 frames says where a frame's time goes: the frame (swap to swap, average and slowest), the renderer's own CPU time, and its wait for the GPU; the rest is the game's code.

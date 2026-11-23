@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <csignal>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -22,6 +23,7 @@
 
 #include "cafe.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/profile.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace windwaker::kernel {
@@ -85,6 +87,13 @@ struct Thread {
     bool cancel_disabled = false;
     std::condition_variable cv;
     rt::Cpu* cpu = nullptr;  // while the thread runs, for QILIN_PROFILE's sampler (under g_lock)
+#if defined(_WIN32)
+    HANDLE host = nullptr;  // for the sampler: its host thread (never closed: a thread outlives its OSThread)
+#else
+    pthread_t host{};
+    bool has_host = false;
+    std::atomic<uintptr_t> sampled_pc{0};  // the sampler's signal handler writes the thread's pc here
+#endif
 };
 
 namespace {
@@ -270,6 +279,7 @@ void call_guest(rt::Cpu& c, uint32_t fn, uint32_t r3, uint32_t r4, uint32_t sp =
     c.r[1] = saved_sp;
 }
 
+void note_host_thread(Thread* t);  // the profiler's (below)
 void thread_main(void* arg) {
     Thread* t = static_cast<Thread*>(arg);
     rt::Cpu c = rt::new_cpu();
@@ -279,6 +289,7 @@ void thread_main(void* arg) {
     {
         auto lk = lock();
         t->cpu = &c;
+        note_host_thread(t);
         wait_granted(lk, t);
     }
     struct Forget {  // the sampler mustn't see this Cpu once it's gone
@@ -858,41 +869,126 @@ bool interrupts_enabled() { return tl_thread->interrupts; }
 // function its last call was made from (the Cpu's LR: the caller of what
 // runs now, or the guest function that called into the runtime); every ten
 // seconds the busiest are logged, with each thread's share of the samples.
+// QILIN_PROFILE's sampler: each running thread's host instruction pointer,
+// a thousand times a second, as the lifted function it is in (the time a
+// thread spends in a host function, a Cafe OS call say, counted against the
+// lifted function that called it, from the Cpu's lr).
+namespace {
+#if !defined(_WIN32)
+thread_local Thread* tl_sampled = nullptr;
+constexpr int kSampleSignal = SIGPROF;
+void on_sample(int, siginfo_t*, void* context) {
+    if (Thread* t = tl_sampled) {
+#if defined(__x86_64__)
+        t->sampled_pc.store(uintptr_t(static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]), std::memory_order_release);
+#elif defined(__aarch64__)
+        t->sampled_pc.store(uintptr_t(static_cast<ucontext_t*>(context)->uc_mcontext.pc), std::memory_order_release);
+#else
+        (void)context;
+        t->sampled_pc.store(1, std::memory_order_release);
+#endif
+    }
+}
+#endif
+bool g_profiling = false;
+void note_host_thread(Thread* t) {
+    if (!g_profiling) return;
+#if defined(_WIN32)
+    if (!t->host)
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->host,
+                        THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
+#else
+    t->host = pthread_self();
+    t->has_host = true;
+    tl_sampled = t;
+#endif
+}
+// The host pc of a thread (0: not sampled).
+uintptr_t sample_pc(Thread* t) {
+#if defined(_WIN32)
+    if (!t->host || SuspendThread(t->host) == DWORD(-1)) return 0;
+    CONTEXT ctx{};
+    ctx.ContextFlags = CONTEXT_CONTROL;
+    uintptr_t pc = 0;
+#if defined(_M_X64)
+    if (GetThreadContext(t->host, &ctx)) pc = uintptr_t(ctx.Rip);
+#elif defined(_M_ARM64)
+    if (GetThreadContext(t->host, &ctx)) pc = uintptr_t(ctx.Pc);
+#endif
+    ResumeThread(t->host);
+    return pc;
+#else
+    if (!t->has_host) return 0;
+    t->sampled_pc.store(0, std::memory_order_relaxed);
+    if (pthread_kill(t->host, kSampleSignal) != 0) return 0;
+    for (int i = 0; i < 2000; ++i) {  // the handler runs within microseconds
+        if (const uintptr_t pc = t->sampled_pc.load(std::memory_order_acquire)) return pc;
+        std::this_thread::yield();
+    }
+    return 0;
+#endif
+}
+
+}  // namespace
+
 static void profile_main(void*) {
-    std::map<uint32_t, uint64_t> by_function;
+#if !defined(_WIN32)
+    struct sigaction sa{};
+    sa.sa_sigaction = on_sample;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(kSampleSignal, &sa, nullptr);
+#endif
+    std::map<uint32_t, uint64_t> by_function, by_caller;
     std::map<std::string, uint64_t> by_thread;
-    uint64_t ticks = 0, busy = 0;
+    uint64_t ticks = 0, busy = 0, outside = 0;
     auto last = std::chrono::steady_clock::now();
+    std::vector<std::pair<Thread*, uint32_t>> running;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         ++ticks;
+        running.clear();
         {
             const std::lock_guard g(g_lock);
-            for (const auto& t : g_all) {
-                if (t->state != State::Running || !t->cpu) continue;
-                const uint32_t lr = t->cpu->lr;
-                ++by_function[rt::function_containing(lr)];
-                ++by_thread[t->system ? t->label : std::format("thread {}", t->id)];
-                ++busy;
+            for (const auto& t : g_all)
+                if (t->state == State::Running && t->cpu) running.push_back({t.get(), t->cpu->lr});
+        }
+        for (const auto& [t, lr] : running) {
+            const uint32_t f = rt::function_at_host(sample_pc(t));
+            if (f) {
+                ++by_function[f];
+            } else {  // in a host function: the lifted function that called it
+                ++by_caller[rt::function_containing(lr)];
+                ++outside;
             }
+            ++by_thread[t->system ? t->label : std::format("thread {}", t->id)];
+            ++busy;
         }
         if (std::chrono::steady_clock::now() - last < std::chrono::seconds(10)) continue;
         last = std::chrono::steady_clock::now();
-        std::vector<std::pair<uint64_t, uint32_t>> top;
-        for (const auto& [f, n] : by_function) top.push_back({n, f});
-        std::sort(top.rbegin(), top.rend());
-        std::string line = std::format("profile: {} samples in {} ms (threads running at once, on average: {:.2f}); by thread:", busy, ticks,
-                                       ticks ? double(busy) / double(ticks) : 0.0);
+        std::string line = std::format("profile: {} samples in {} ms (threads running at once, on average: {:.2f}; {:.0f}% in host functions); by thread:",
+                                       busy, ticks, ticks ? double(busy) / double(ticks) : 0.0,
+                                       100.0 * double(outside) / double(busy ? busy : 1));
         for (const auto& [name, n] : by_thread) line += std::format(" {} {:.0f}%", name, 100.0 * double(n) / double(busy ? busy : 1));
         rt::log("%s", line.c_str());
-        for (size_t i = 0; i < top.size() && i < 20; ++i)
-            rt::log("profile:   %5.1f%%  called from fn_%08X", 100.0 * double(top[i].first) / double(busy ? busy : 1), top[i].second);
-        by_function.clear(), by_thread.clear(), ticks = busy = 0;
+        auto top = [&](const std::map<uint32_t, uint64_t>& m, const char* what, size_t count) {
+            std::vector<std::pair<uint64_t, uint32_t>> v;
+            for (const auto& [f, n] : m) v.push_back({n, f});
+            std::sort(v.rbegin(), v.rend());
+            for (size_t i = 0; i < v.size() && i < count; ++i)
+                rt::log("profile:   %5.1f%%  %s fn_%08X", 100.0 * double(v[i].first) / double(busy ? busy : 1), what, v[i].second);
+        };
+        top(by_function, "in", 25);
+        top(by_caller, "in a host function called from", 10);
+        by_function.clear(), by_caller.clear(), by_thread.clear(), ticks = busy = outside = 0;
     }
 }
 
 void adopt_main(rt::Cpu& c, uint32_t guest, uint32_t stack_low, uint32_t stack_high) {
-    if (const char* p = std::getenv("QILIN_PROFILE"); p && *p && *p != '0') start_host_thread(profile_main, nullptr);
+    if (const char* p = std::getenv("QILIN_PROFILE"); p && *p && *p != '0') {
+        g_profiling = true;
+        start_host_thread(profile_main, nullptr);
+    }
     auto lk = lock();
     Thread* t = new_thread();
     t->cpu = &c;
@@ -915,6 +1011,7 @@ void adopt_main(rt::Cpu& c, uint32_t guest, uint32_t stack_low, uint32_t stack_h
     t->state = State::Running;
     put_state(t);
     tl_thread = t;
+    note_host_thread(t);
     rt::set_thread_cpu(&c);
 }
 

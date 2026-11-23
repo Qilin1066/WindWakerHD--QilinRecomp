@@ -1,6 +1,7 @@
 // The guest machine: memory, dispatcher, the registry of native functions, fatal errors.
 // Runtime code: no std::format (macOS 10.15, see CMakeLists.txt).
 #include "qilin/rt/system.hpp"
+#include "qilin/rt/profile.hpp"
 #include "qilin/rt/report.hpp"
 
 #include <algorithm>
@@ -405,6 +406,23 @@ uint32_t function_containing(uint32_t address) {
     const auto& f = g->program.functions;
     const auto it = std::upper_bound(f.begin(), f.end(), address, [](uint32_t a, const FunctionEntry& e) { return a < e.address; });
     return it == f.begin() ? 0 : std::prev(it)->address;
+}
+
+uint32_t function_at_host(uintptr_t pc) {
+    if (!g) return 0;
+    // The lifted functions by where their host code starts; a function's
+    // code is taken to run to the next one's start (or 1 MB at most).
+    static const std::vector<std::pair<uintptr_t, uint32_t>> by_host = [] {
+        std::vector<std::pair<uintptr_t, uint32_t>> v;
+        for (const FunctionEntry& e : g->program.functions) v.push_back({reinterpret_cast<uintptr_t>(e.fn), e.address});
+        std::sort(v.begin(), v.end());
+        return v;
+    }();
+    const auto it = std::upper_bound(by_host.begin(), by_host.end(), std::pair{pc, UINT32_MAX});
+    if (it == by_host.begin()) return 0;
+    const auto& [start, address] = *std::prev(it);
+    if (pc - start > (1u << 20) || (it == by_host.end() && pc - start > 4096)) return 0;
+    return address;
 }
 
 void set_log_file(std::FILE* file) { g_log_file.store(file, std::memory_order_release); }
