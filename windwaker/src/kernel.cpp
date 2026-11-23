@@ -832,6 +832,20 @@ void yield() {
     }
 }
 
+// The host's sleeps wake up to a millisecond or two late (Windows, even at
+// its 1 ms timer resolution): a wait for the next refresh, a fraction of a
+// millisecond away, lost a millisecond a frame. Slept until shortly before,
+// then yielding until the time.
+void precise_sleep_until(Clock::time_point when) {
+    constexpr auto kMargin = std::chrono::microseconds(1500);
+    for (;;) {
+        const auto now = Clock::now();
+        if (now >= when) return;
+        if (when - now > kMargin) std::this_thread::sleep_until(when - kMargin);
+        else std::this_thread::yield();
+    }
+}
+
 void sleep_until(Clock::time_point when) {
     Thread* t = tl_thread;
     auto lk = lock();
@@ -840,7 +854,7 @@ void sleep_until(Clock::time_point when) {
     ++g_sleepers;
     release(t);
     lk.unlock();
-    std::this_thread::sleep_until(when);
+    precise_sleep_until(when);
     lk.lock();
     --g_sleepers;
     make_ready(t);
