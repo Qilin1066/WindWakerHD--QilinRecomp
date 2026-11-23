@@ -794,32 +794,46 @@ void carry_out(const std::vector<Command>& commands) {
 }
 
 // The frame's end: carried out, shown, counted, reported once a second, and cleared.
-void (*g_renderer)(const gx2::Frame&) = nullptr;
+void (*g_renderer)(gx2::Frame&&) = nullptr;
+int (*g_between)() = nullptr;
 // The renderer's thread: the console's GPU, a frame behind the program at
 // most. The program hands a frame over at its swap and goes on with the
 // next while this one is drawn (as the console's CPU does), waiting only if
-// the frame before is still being drawn, or at GX2DrawDone.
+// the frame before is still being drawn, or at GX2DrawDone. Between game
+// frames it makes the pictures interpolated between the last two (when the
+// settings ask for more than 30 a second): those read none of the game's
+// memory, so the program doesn't wait for them, and a game frame handed
+// over is taken as soon as the picture under way is done.
 struct GpuThread {
     std::mutex m;
     std::condition_variable cv;
     std::optional<gx2::Frame> next;  // handed over, not started
-    bool busy = false;               // a frame being drawn
+    bool busy = false;               // a game frame being drawn
     void run() {
+        // QILIN_SKIP_RENDER=1: frames not drawn, for timing the game's own code.
+        static const bool skip = [] {
+            const char* e = std::getenv("QILIN_SKIP_RENDER");
+            return e && *e && *e != '0';
+        }();
         for (;;) {
             gx2::Frame f;
             {
                 std::unique_lock l(m);
-                cv.wait(l, [&] { return next.has_value(); });
+                while (!next) {
+                    l.unlock();
+                    const int made = !skip && g_between ? g_between() : 0;
+                    l.lock();
+                    // Nothing more until the next frame (0), or not yet (2):
+                    // look again in a millisecond (the last picture shown, the
+                    // time for the next one come).
+                    if (made == 0 && !next) cv.wait(l, [&] { return next.has_value(); });
+                    else if (made == 2 && !next) cv.wait_for(l, std::chrono::milliseconds(1));
+                }
                 f = std::move(*next);
                 next.reset();
                 busy = true;
             }
-            // QILIN_SKIP_RENDER=1: frames not drawn, for timing the game's own code.
-            static const bool skip = [] {
-                const char* e = std::getenv("QILIN_SKIP_RENDER");
-                return e && *e && *e != '0';
-            }();
-            if (!skip) g_renderer(f);
+            if (!skip) g_renderer(std::move(f));
             {
                 const std::lock_guard l(m);
                 busy = false;
@@ -975,7 +989,10 @@ void provide_gx2() { rt::provide(kGx2); }
 void set_present_sink(void (*sink)(uint32_t tv, uint32_t drc, uint64_t frame)) { g_present = sink; }
 
 namespace gx2 {
-void set_renderer(void (*render)(const Frame&)) { g_renderer = render; }
+void set_renderer(void (*render)(Frame&&), int (*between)()) {
+    g_renderer = render;
+    g_between = between;
+}
 std::vector<uint8_t> fetch_streams(uint32_t fetch_shader) {
     const std::lock_guard g(g_mutex);
     const auto it = g_fetch.find(fetch_shader);
