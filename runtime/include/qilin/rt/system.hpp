@@ -22,11 +22,19 @@
 
 namespace qilin::rt {
 
+// A native function run in place of a lifted one (override_function): true
+// if it did the function's work, false to run the lifted code after all.
+using GuestOverride = bool (*)(Cpu&);
+
 // What qilin lift generates (functions.hpp, table.cpp).
 struct FunctionEntry {
     uint32_t address;
     GuestFn fn;
+    GuestOverride* override_slot;  // the lifted function's (an import's thunk: null)
 };
+
+// Each lifted function starts with this, for the override set on it (if any).
+bool run_override(Cpu& c, GuestOverride o, uint32_t function);
 // Something the executable imports from a Cafe OS library. `address` is the
 // import's own address in the executable (what a pointer to it holds); a
 // function's entry in the function table is a thunk into the registry.
@@ -131,6 +139,15 @@ uint8_t* guest_base();
 void call(Cpu& c, uint32_t address);
 // The start of the function holding `address`, or 0.
 uint32_t function_containing(uint32_t address);
+
+// Run `fn` in place of the lifted function at `address` from now on (before
+// the program starts: the slots are read without a lock). It's given the
+// guest's registers as the function would be; call_original from it runs
+// the lifted code. Stops if `address` isn't a lifted function.
+void override_function(uint32_t address, GuestOverride fn);
+// The lifted code of the function at `address`, bypassing its override once
+// (from an override, to wrap the original).
+void call_original(Cpu& c, uint32_t address);
 
 [[noreturn]] void fatal(Cpu* c, const char* format, ...) QILIN_PRINTF(2, 3);
 void log(const char* format, ...) QILIN_PRINTF(1, 2);

@@ -400,6 +400,31 @@ void call(Cpu& c, uint32_t address) {
     it->fn(c);
 }
 
+namespace {
+thread_local uint32_t tl_bypass = 0;  // call_original's function: its override is skipped once
+}  // namespace
+
+bool run_override(Cpu& c, GuestOverride o, uint32_t function) {
+    if (tl_bypass == function) {
+        tl_bypass = 0;
+        return false;
+    }
+    return o(c);
+}
+
+void override_function(uint32_t address, GuestOverride fn) {
+    const auto& f = g->program.functions;
+    const auto it = std::lower_bound(f.begin(), f.end(), address, [](const FunctionEntry& x, uint32_t a) { return x.address < a; });
+    if (it == f.end() || it->address != address || !it->override_slot)
+        fatal(nullptr, "override of %08X, which isn't a lifted function", address);
+    *it->override_slot = fn;
+}
+
+void call_original(Cpu& c, uint32_t address) {
+    tl_bypass = address;
+    call(c, address);
+}
+
 uint32_t function_containing(uint32_t address) {
     if (!g) return 0;
     if (address - kNativeBase < kNativeEnd - kNativeBase) return address & ~7u;

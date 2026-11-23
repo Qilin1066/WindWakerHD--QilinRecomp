@@ -16,6 +16,21 @@ How a frame of The Wind Waker HD (Europe, v0) is made, for a true unlocked frame
 
 The design that keeps the game correct (the console's state, no softlocks; the GameCube 60 fps hack, which ran the logic faster with things scaled, softlocked on timers): **the world's logic steps at 30 Hz exactly; the extra frames are rendered for real between steps**, with what the player sees move computed for them: first the camera, then Link. An extra frame is the draw half of a frame without the logic half: *fpcDw_Handler* and the HD renderer's layers, with the camera's own update, and none of the pads, sound, *fpcEx_Handler*, *cCt_Counter* or the frame counter at `1048D0A8`.
 
+## The design (revised: everything at the true rate, the owner, 2026-11-23)
+
+Every rendered frame advances game time by s = 30 / rate (in 30 Hz steps). **Continuous state is stepped every frame by s**: positions by velocity × s, velocities by acceleration × s, per-step decays (drag, easing) to the power s, animation frames by rate × s, particles' ages, the camera. **Discrete state (whole-frame timers, state machines, spawning) advances on whole steps only**, on the frames where game time crosses one, so every timer fires at the time it does on the console and nothing can softlock on a timer run fast (the GameCube hack's failure). The continuous primitives the logic calls on a whole step are recorded, and run again, scaled, on the frames between.
+
+## Tools
+
+- `QILIN_FRAME_RATE=n`: the game paced to n frames a second (it runs n/30 as fast until the scaling is done).
+- Overrides: every lifted function checks an override slot at its entry; `rt::override_function(address, fn)` sets one at start-up, `rt::call_original` runs the lifted code from it (no relifting to replace or wrap a function).
+- `QILIN_FIND_STEPS=n`: floats that stepped by a neighbour's value between frames n and n+1 (the layouts of per-frame state).
+- `QILIN_WATCH=address` (Windows): every write to that address's page, by lifted function (page protection, single-stepping each write).
+
+## Found by the tools
+
+- **Particles (JParticle).** Particles are 0x128-byte objects. `fn_02826F80`: the age step, age (+120) += 1.0 (the literal at `101712B8`), clamped below by `10171278`, the normalised age (+128) = age / lifetime (+124), flag 2 at +204 when it's over. `fn_02826FE0`: velocity (+64..72) += acceleration (+76..84); field forces gathered into +88..96 (zeroed, then `fn_02824BA8`), + drift (+100..108); velocity × air resistance (+112); the step (+52..60) = (velocity + fields) × (+116 × +136). `fn_0282711C`: local position (+28..36) += the step; world position (+40..48) = local × the emitter's scale + base (+16..24). Reset by `fn_02826170`, made by `fn_028253D8`.
+
 ## Open
 
 - Which of `fn_0203593C`'s calls render (the HD layers: `fn_02729330` is in the 3D layer's code, `fn_0271A27C`, `fn_0255E858`) and which are logic or sound.
