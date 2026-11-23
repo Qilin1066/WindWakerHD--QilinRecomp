@@ -569,13 +569,16 @@ uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 // the Wii U's two pipes, four banks and 256-byte pipe interleave. A micro
 // tile is 8x8 elements (pixels, or 4x4 blocks of a compressed format); a
 // 2D-tiled macro tile is 32x16 elements (4 banks by 2 pipes of micro tiles),
-// aligned to its own size; a 1D-tiled surface is micro tiles in rows,
+// aligned to its own size (wider for elements under 4 bytes: 64 for 2-byte,
+// 128 for 1-byte); a 1D-tiled surface is micro tiles in rows,
 // aligned to the pipe interleave; a linear one is rows of 64 elements or
 // 256 bytes at least. Levels after the first are padded to powers of two,
-// and a level smaller than a macro tile in either dimension falls back to
-// 1D tiling. **Not yet checked against the console's figures** (the game's
-// texture files record them: docs/graphics.md); what's here is what the
-// game's own heaps assume, within a little.
+// and a level after the first smaller than a macro tile in either dimension
+// falls back to 1D tiling, the surface's tile mode then saying 1D. (The
+// game's texture files keep a small first level 2D-tiled, padded to a macro
+// tile, as all 435 of its 2D-tiled layout textures are: texture.cpp reads
+// them so. Laid out so here too, the game's own heaps overflow: a crash
+// before the first picture.)
 void GX2CalcSurfaceSizeAndAlignment(rt::Cpu& c) {
     using namespace surface;
     const uint32_t a = c.r[3];
@@ -604,10 +607,11 @@ void GX2CalcSurfaceSizeAndAlignment(rt::Cpu& c) {
             const uint32_t p = align_up(ew, std::max<uint32_t>(64, 256 / e->bytes));
             return {p, align_up(p * eh * e->bytes * samples * slices, 256), 256};
         }
-        const bool two_d = tile >= 4 && ew >= 32 && eh >= 16;  // smaller than a macro tile: 1D
+        const uint32_t macro_w = 32 * std::max<uint32_t>(1, 4 / (e->bytes * samples));
+        const bool two_d = tile >= 4 && ew >= macro_w && eh >= 16;  // smaller than a macro tile: 1D
         if (two_d) {
-            const uint32_t p = align_up(ew, 32), rows = align_up(eh, 16);
-            const uint32_t macro = 32 * 16 * element;
+            const uint32_t p = align_up(ew, macro_w), rows = align_up(eh, 16);
+            const uint32_t macro = macro_w * 16 * element;
             return {p, align_up(p * rows * element * (thick ? slices / 4 : slices), macro), std::max<uint32_t>(macro, 2048)};
         }
         const uint32_t p = align_up(ew, std::max<uint32_t>(8, 256 / (8 * element))), rows = align_up(eh, 8);
@@ -634,6 +638,13 @@ void GX2CalcSurfaceSizeAndAlignment(rt::Cpu& c) {
     }
     for (uint32_t l = levels; l < 14; ++l)
         if (l - 1 < 13 && l >= 1) rt::poke32(a + mip_offsets + 4 * (l - 1), 0);
+    // A 2D-tiled surface whose first level is smaller than a macro tile is
+    // laid out 1D-tiled here, and says so: the renderer reads a first level
+    // marked 2D as 2D however small (as the game's texture files have them).
+    if (tile >= 4 && !linear && !thick) {
+        const uint32_t ew = (w0 + e->block - 1) / e->block, eh = (h0 + e->block - 1) / e->block;
+        if (ew < 32 * std::max<uint32_t>(1, 4 / (e->bytes * samples)) || eh < 16) tile = 2;
+    }
     rt::poke32(a + tile_mode, tile);
     rt::poke32(a + image_size, image);
     rt::poke32(a + mipmap_size, mipmaps);

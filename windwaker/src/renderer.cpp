@@ -1252,6 +1252,13 @@ struct Renderer::Impl {
             w[abi::kBanks + 2 * b] = uint32_t(at), w[abi::kBanks + 2 * b + 1] = uint32_t(at >> 32);
             w[abi::kBankSizes + b] = address && size ? std::max<uint32_t>((size + 15) / 16, 1) : 1;
         }
+        if (logging) {  // the constant file's first four registers (the uniform-register mode's)
+            char line[200];
+            const auto c = [&](uint32_t i) { return double(std::bit_cast<float>(sg.consts[i])); };
+            std::snprintf(line, sizeof line, "    %s C0 %g %g %g %g | C1 %g %g %g %g | C2 %g %g %g %g | C3 %g %g %g %g\n", pixel ? "ps" : "vs", c(0), c(1),
+                          c(2), c(3), c(4), c(5), c(6), c(7), c(8), c(9), c(10), c(11), c(12), c(13), c(14), c(15));
+            draw_log += line;
+        }
         if (logging)
             for (uint32_t b = 0; b < 16; ++b)
                 if (sg.blocks[b].first) {
@@ -2123,6 +2130,44 @@ struct Renderer::Impl {
             vkFreeMemory(gpu.device, out.memory, nullptr);
             vkDestroyImage(gpu.device, tmp, nullptr);
             vkFreeMemory(gpu.device, mem, nullptr);
+        }
+        // The one-channel float and depth buffers as their raw values too
+        // (<name>.r16f / .r32f, level 0): a blit to 8 bits clamps them.
+        for (auto& [key, t] : targets) {
+            const VkFormat vf = t.format.vk;
+            const bool d32 = vf == VK_FORMAT_D32_SFLOAT || vf == VK_FORMAT_D32_SFLOAT_S8_UINT;
+            if (vf != VK_FORMAT_R16_SFLOAT && vf != VK_FORMAT_R32_SFLOAT && !d32) continue;
+            if (t.samples != VK_SAMPLE_COUNT_1_BIT) continue;
+            const uint32_t bytes = vf == VK_FORMAT_R16_SFLOAT ? 2 : 4;
+            Block out = make_block(VkDeviceSize(t.ew) * t.eh * bytes);
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            VkCommandBuffer c = slots[index].cmd;
+            check(vkResetCommandPool(gpu.device, slots[index].pool, 0), "vkResetCommandPool");
+            check(vkBeginCommandBuffer(c, &bi), "vkBeginCommandBuffer");
+            cmd = c;
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VkImageAspectFlags(d32 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, 1};
+            copy.imageExtent = {t.ew, t.eh, 1};
+            vkCmdCopyImageToBuffer(c, t.image, VK_IMAGE_LAYOUT_GENERAL, out.buffer, 1, &copy);
+            barrier();
+            check(vkEndCommandBuffer(c), "vkEndCommandBuffer");
+            VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+            cbi.commandBuffer = c;
+            VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            si.commandBufferInfoCount = 1;
+            si.pCommandBufferInfos = &cbi;
+            {
+                const std::lock_guard q(host::queue_mutex());
+                check(vkQueueSubmit2(gpu.queue, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit2");
+                vkQueueWaitIdle(gpu.queue);
+            }
+            char name[96];
+            std::snprintf(name, sizeof name, "/frame%llu_%08X_%ux%u_%ux%u.%s", static_cast<unsigned long long>(number), t.address, t.width,
+                          t.height, t.ew, t.eh, bytes == 2 ? "r16f" : (d32 ? "d32f" : "r32f"));
+            std::ofstream(dir + name, std::ios::binary).write(reinterpret_cast<const char*>(out.mapped), std::streamsize(VkDeviceSize(t.ew) * t.eh * bytes));
+            vkDestroyBuffer(gpu.device, out.buffer, nullptr);
+            vkFreeMemory(gpu.device, out.memory, nullptr);
         }
         rt::log("renderer: frame %llu's %zu pictures written to %s", static_cast<unsigned long long>(number), items.size(), dir.c_str());
     }

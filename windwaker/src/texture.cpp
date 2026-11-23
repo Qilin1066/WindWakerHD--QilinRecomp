@@ -162,7 +162,9 @@ namespace {
 
 // Where a level's elements are: its size and tiling, as
 // GX2CalcSurfaceSizeAndAlignment lays it out (levels after the first padded
-// to powers of two, 1D-tiled when smaller than a macro tile).
+// to powers of two, and 1D-tiled when smaller than a macro tile; the first
+// level keeps its 2D tiling however small, padded to a macro tile, as all
+// 435 2D-tiled textures in the game's layout files are).
 struct Layout {
     uint32_t tw, th, ts;      // the level's texels
     uint32_t tew, teh;        // its elements
@@ -189,15 +191,23 @@ std::optional<Layout> layout_of(const Surface& s, uint32_t level, const Format& 
         error = "tile mode " + std::to_string(s.tile);
         return std::nullopt;
     }
-    l.two_d = s.tile == 4 && ew >= 32 && eh >= 16;
+    // A macro tile's width: 32 elements, more for elements under 4 bytes
+    // (a micro tile's row of a 256-byte group).
+    const uint32_t macro_w = 32 * std::max<uint32_t>(1, 4 / f.bytes);
+    l.two_d = s.tile == 4 && (level == 0 || (ew >= macro_w && eh >= 16));
     if (l.linear) {
         l.pitch = align_up(ew, std::max<uint32_t>(64, 256 / f.bytes)), l.rows = eh;
     } else if (l.two_d) {
-        l.pitch = align_up(ew, 32), l.rows = align_up(eh, 16);
+        l.pitch = align_up(ew, macro_w), l.rows = align_up(eh, 16);
     } else {
         l.pitch = align_up(ew, std::max<uint32_t>(8, 256 / (8 * f.bytes))), l.rows = align_up(eh, 8);
     }
-    if (level == 0 && s.pitch) l.pitch = s.pitch;  // the surface's own (from the game's files)
+    // The surface's own pitch (the game's, from GX2CalcSurfaceSizeAndAlignment),
+    // but never less than a macro tile's for a 2D-tiled first level: a small
+    // texture from the game's files is 2D-tiled with tile mode 4, where
+    // GX2CalcSurfaceSizeAndAlignment (which the game calls before putting
+    // the file's tile mode back) gave a 1D pitch.
+    if (level == 0 && s.pitch) l.pitch = l.two_d ? std::max(s.pitch, l.pitch) : s.pitch;
     l.slices = slices, l.bytes = f.bytes;
     l.base = level == 0 ? s.image : level == 1 ? s.mipmaps : s.mipmaps + (level - 1 < 13 ? s.mip_offsets[level - 1] : 0);
     l.span = uint64_t(l.pitch) * l.rows * f.bytes * slices;
