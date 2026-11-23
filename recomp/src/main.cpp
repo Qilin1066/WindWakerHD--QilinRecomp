@@ -49,6 +49,8 @@
 #include "bytes.hpp"
 #include "cfg.hpp"
 #include "decoder.hpp"
+#include <cctype>
+#include <cstdlib>
 #include "image.hpp"
 #include "patches.hpp"
 #include "latte.hpp"
@@ -402,6 +404,63 @@ int cmd_lift(const Args& a) {
                               &m - image.imports.data(), m.name);
         table[m.address] = fn_name(m.address);
     }
+    // The functions that don't keep the calling convention, so that a call
+    // to one is followed by reading every register back: one with no stack
+    // frame of its own that writes a callee-saved register (r13-r31,
+    // f14-f31: the compiler's restore routines, longjmp), or that branches
+    // on into one. Every other function, and every import (the runtime's
+    // native code leaves the guest's callee-saved registers alone), keeps
+    // them, and a call to it is followed by reading back only the volatile
+    // ones.
+    std::set<uint32_t> breaks_abi;
+    {
+        auto reg = [](std::string_view t, char kind) -> int {
+            if (t.size() < 2 || t[0] != kind || !std::isdigit(static_cast<unsigned char>(t[1]))) return -1;
+            return std::atoi(std::string(t.substr(1)).c_str());
+        };
+        for (const auto& [start, f] : functions) {
+            bool frame = false, writes = false;
+            for (uint32_t pc : f.insns) {
+                const std::string d = ppc::disasm(cfg.insn(pc), pc);
+                const size_t sp = d.find(' ');
+                const std::string op = d.substr(0, sp);
+                const std::string args = sp == std::string::npos ? std::string() : d.substr(sp + 1);
+                const std::string first = args.substr(0, args.find(','));
+                if ((op == "stwu" || op == "stwux") && first == "r1") frame = true;
+                if (op == "lmw") writes = true;
+                // An update form's base register (d(rA), or rA in an indexed form).
+                const bool memory = op.starts_with("l") || op.starts_with("st") || op.starts_with("psq_");
+                if (memory && (op.ends_with("u") || op.ends_with("ux"))) {
+                    const size_t open = args.find('(');
+                    const std::string base = open != std::string::npos ? args.substr(open + 1, args.find(')') - open - 1)
+                                                                       : args.substr(args.find(',') + 1, args.find(',', args.find(',') + 1) - args.find(',') - 1);
+                    const int n = reg(base, 'r');
+                    if (n >= 13) writes = true;
+                }
+                // The destination, for everything but stores, compares, branches, traps and moves to special registers.
+                const bool no_dest = op.starts_with("st") || op.starts_with("psq_st") || op.starts_with("cmp") || op.starts_with("b") ||
+                                     op.starts_with("tw") || op.starts_with("mt") || op.starts_with("dcb") || op.starts_with("icb");
+                if (!no_dest) {
+                    if (const int n = reg(first, 'r'); n >= 13) writes = true;
+                    if (const int n = reg(first, 'f'); n >= 14) writes = true;
+                }
+            }
+            if (!frame && writes) breaks_abi.insert(start);
+        }
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (const auto& [start, f] : functions) {
+                if (breaks_abi.contains(start)) continue;
+                bool into = f.falls_into && breaks_abi.contains(f.falls_into);
+                for (uint32_t t : f.tails) into = into || breaks_abi.contains(t);
+                if (into) breaks_abi.insert(start), changed = true;
+            }
+        }
+        std::println("{} of {} functions don't keep the calling convention (calls to them read every register back)", breaks_abi.size(),
+                     functions.size());
+        if (const char* e = std::getenv("QILIN_LIST_ABI"); e && *e)
+            for (uint32_t b : breaks_abi) std::println("  breaks the calling convention: {}", fn_name(b));
+    }
     std::string chunk, unlifted;
     std::map<std::string, size_t> reasons;
     size_t lifted = 0, stubs = 0, lifted_insns = 0, n = 0, files = 0;
@@ -416,6 +475,11 @@ int cmd_lift(const Args& a) {
         header += std::format("void {}(::qilin::rt::Cpu& c);\n", fn_name(start));
         table[start] = fn_name(start);
         LiftInput input = lift_input(cfg, f);
+        input.keeps_abi = [&](uint32_t t) {
+            if (functions.contains(t)) return !breaks_abi.contains(t);
+            const ImageImport* m = image.import_at(t);
+            return m && !m->data;
+        };
         input.is_function = [&](uint32_t t) {
             if (functions.contains(t)) return true;
             const ImageImport* m = image.import_at(t);
