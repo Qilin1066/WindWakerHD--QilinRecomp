@@ -1289,7 +1289,7 @@ struct Renderer::Impl {
             w[abi::kBankSizes + b] = address && size ? std::max<uint32_t>((size + 15) / 16, 1) : 1;
         }
         if (logging) {  // the constant file's first four registers (the uniform-register mode's)
-            char line[200];
+            char line[512];  // room for every %g at its longest
             const auto c = [&](uint32_t i) { return double(std::bit_cast<float>(sg.consts[i])); };
             std::snprintf(line, sizeof line, "    %s C0 %g %g %g %g | C1 %g %g %g %g | C2 %g %g %g %g | C3 %g %g %g %g\n", pixel ? "ps" : "vs", c(0), c(1),
                           c(2), c(3), c(4), c(5), c(6), c(7), c(8), c(9), c(10), c(11), c(12), c(13), c(14), c(15));
@@ -1345,7 +1345,7 @@ struct Renderer::Impl {
                 e[5] = be(s + 0xC), e[6] = be(s + 0x18), e[7] = be(s + 0x1C);
                 e[8] = be(s + 0x10) == 1 ? std::max<uint32_t>(be(s + 0x14), 1) : 0;
                 if (logging) {
-                    char line[200];
+                    char line[512];  // room for every %.0f at its longest (a float to 3.4e38)
                     const uint32_t first = a.address + e[4];
                     std::snprintf(line, sizeof line, "    R%u sem %u: buf %u %08X size %u stride %u off %u fmt %03X mask %08X endian %u div %u | %08X %08X %08X %08X\n",
                                   i + 1, f.semantics[i], buffer, a.address, a.size, a.stride, e[4], e[5], e[6], e[7], e[8], rt::peek32(first),
