@@ -2196,8 +2196,9 @@ struct Renderer::Impl {
         want.depth_write = depth_view && ((dc >> 2) & 1);
         want.depth_compare = compare(dc >> 4);
         want.stencil_test = stencil && (dc & 1);
-        want.stencil_front = {stencil_op(dc >> 11), stencil_op(dc >> 14), stencil_op(dc >> 17), compare(dc >> 8)};
-        want.stencil_back = {stencil_op(dc >> (11 + bf)), stencil_op(dc >> (14 + bf)), stencil_op(dc >> (17 + bf)), compare(dc >> (8 + bf))};
+        auto u = [](auto v) { return static_cast<uint32_t>(v); };
+        want.stencil_front = {u(stencil_op(dc >> 11)), u(stencil_op(dc >> 14)), u(stencil_op(dc >> 17)), u(compare(dc >> 8))};
+        want.stencil_back = {u(stencil_op(dc >> (11 + bf))), u(stencil_op(dc >> (14 + bf))), u(stencil_op(dc >> (17 + bf))), u(compare(dc >> (8 + bf)))};
         want.masks = {(fm >> 8) & 0xFF, (bm >> 8) & 0xFF, (fm >> 16) & 0xFF, (bm >> 16) & 0xFF, fm & 0xFF, bm & 0xFF};
         want.blend = {u2f(r.blend_constant[0]), u2f(r.blend_constant[1]), u2f(r.blend_constant[2]), u2f(r.blend_constant[3])};
         want.bias_enable = ((pm >> 11) & 3) != 0;
