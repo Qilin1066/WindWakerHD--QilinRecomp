@@ -12,11 +12,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
 #include "gx2.hpp"
 #include "qilin/rt/system.hpp"
@@ -101,6 +106,255 @@ void measure_all(std::index_sequence<I...>) {
     (rt::override_function(g_measured[I].address, &measured<I>), ...);
 }
 
+// ---------------------------------------------------------------- particles (JParticle)
+
+// Between whole steps each live particle is shown at its state a fraction P
+// of the way into the next step: computed from its state after the last
+// step with the game's own equations, the step scaled by P (age + P,
+// velocity + acceleration P then drag to the power P, position + velocity
+// P, rotation + speed P), the fields' force taken as the last step's. The
+// whole step puts the state after the last step back first and runs the
+// game's own code, so the game's logic is exactly as on the console. Start
+// delays, children, deaths and the per-particle callbacks and processes
+// stay on whole steps. docs/frame-loop.md has the layouts.
+constexpr uint32_t kEmitterManagerCalc = 0x02821F3C;  // (manager, group): every emitter in a group
+constexpr uint32_t kParticlesCalc = 0x02820498, kChildrenCalc = 0x028205D4;  // an emitter's particles, its children
+constexpr uint32_t kEmitterWork = 0x104B5748;  // the emitter being calculated: +236 its scale
+
+float peekf(uint32_t a) { return std::bit_cast<float>(rt::peek32(a)); }
+void pokef(uint32_t a, float v) { rt::poke32(a, std::bit_cast<uint32_t>(v)); }
+
+struct Stepped {
+    uint32_t emitter;
+    bool children;
+    float scale[3];
+};
+struct Particle {
+    uint32_t at;
+    bool child;
+    float scale[3];
+    uint32_t words[12];   // +28: local position, global position, velocity, base velocity
+    uint32_t age, ratio;  // +120, +128
+    uint16_t rotation;    // +192
+};
+std::mutex g_particles_mutex;
+std::vector<std::pair<uint32_t, uint32_t>> g_groups;  // calculated in the last whole step
+std::vector<Stepped> g_stepped;
+std::vector<Particle> g_particles;  // as after the last whole step
+bool g_particles_taken = false;
+std::atomic<uint64_t> g_particles_shown{0};
+
+bool g_in_step = false;  // the game's step is running (not a frame between steps)
+
+// The play scene's draw method (fn_025AF860), which runs much of the
+// game's logic besides (collision, events, the environment's timers, the
+// particles): a whole step's work, so on the frames between steps it
+// isn't run.
+constexpr uint32_t kSceneDraw = 0x025AF860;
+std::atomic<uint64_t> g_scene_draws{0}, g_scene_skipped{0};
+uint32_t game_info(rt::Cpu& c) {  // fn_025200D8: the game's global state
+    rt::call(c, 0x025200D8);
+    return c.r[3];
+}
+bool scene_draw(rt::Cpu& c) {
+    if (!g_in_step) {
+        // Only its drawing half (from 025B01DC): the lights, the layers'
+        // processes drawn, and the draw lists set.
+        ++g_scene_skipped;
+        c.r[3] = 0x1047C89C;
+        rt::call(c, 0x025AF6F8);
+        c.r[3] = game_info(c) + 20940;
+        rt::call(c, 0x025C4324);
+        rt::call(c, 0x025DA76C);
+        for (uint32_t layer = c.r[3]; layer;) {
+            c.r[3] = rt::peek32(layer + 12);
+            rt::call(c, 0x025DF8C4);
+            c.r[3] = layer;
+            rt::call(c, 0x025DA790);
+            layer = c.r[3];
+        }
+        rt::call(c, 0x025986A4);
+        if (c.r[3] == 0) {
+            c.r[3] = rt::peek32(rt::peek32(game_info(c) + 23216) + 304);
+            rt::call(c, 0x025A4944);
+            for (uint32_t f : {0x02524CB4u, 0x02524DB4u, 0x02524EB4u, 0x02524FB4u, 0x025250B4u}) {
+                c.r[3] = game_info(c) + 4768;
+                rt::call(c, f);
+            }
+            c.r[3] = game_info(c) + 9892;
+            rt::call(c, 0x025187A0);
+            rt::call(c, 0x025BED4C);
+            c.r[3] = game_info(c) + 22532;
+            rt::call(c, 0x024EDDFC);
+        }
+        c.r[3] = 1;
+        return true;
+    }
+    ++g_scene_draws;
+    rt::call_original(c, kSceneDraw);
+    return true;
+}
+
+bool emitter_manager_calc(rt::Cpu& c) {
+    // Called from the play scene's draw (fn_025A8138 and its neighbours):
+    // only ever in a whole step.
+    if (!g_in_step) return true;
+    const uint32_t manager = c.r[3], group = c.r[4];
+    rt::call_original(c, kEmitterManagerCalc);
+    const std::lock_guard g(g_particles_mutex);
+    if (std::find(g_groups.begin(), g_groups.end(), std::pair{manager, group}) == g_groups.end()) g_groups.emplace_back(manager, group);
+    return true;
+}
+template <bool Children>
+bool particles_calc(rt::Cpu& c) {
+    const Stepped st{c.r[3], Children, {peekf(kEmitterWork + 236), peekf(kEmitterWork + 240), peekf(kEmitterWork + 244)}};
+    rt::call_original(c, Children ? kChildrenCalc : kParticlesCalc);
+    const std::lock_guard g(g_particles_mutex);
+    g_stepped.push_back(st);
+    return true;
+}
+
+// Each node of the game's lists: +0 the object, +12 the next node.
+template <class F>
+void each_in_list(uint32_t node, F&& f) {
+    for (unsigned n = 0; node && n < (1u << 20); ++n, node = rt::peek32(node + 12)) f(rt::peek32(node));
+}
+
+// The particles as the last whole step left them, the first frame after it.
+void take_particles() {
+    g_particles.clear();
+    std::unordered_set<uint32_t> live;
+    for (auto [manager, group] : g_groups) each_in_list(rt::peek32(manager + 80 + group * 12), [&](uint32_t e) { live.insert(e); });
+    for (const Stepped& st : g_stepped) {
+        if (!live.contains(st.emitter)) continue;  // deleted later in the step
+        each_in_list(rt::peek32(st.emitter + (st.children ? 440 : 428)), [&](uint32_t p) {
+            if (rt::peek8(p + 268) != 0 || (rt::peek32(p + 204) & 0x82) != 0) return;  // waiting to start, or ending
+            Particle x{};
+            x.at = p;
+            x.child = st.children;
+            for (unsigned k = 0; k < 3; ++k) x.scale[k] = st.scale[k];
+            for (unsigned i = 0; i < 12; ++i) x.words[i] = rt::peek32(p + 28 + 4 * i);
+            x.age = rt::peek32(p + 120);
+            x.ratio = rt::peek32(p + 128);
+            x.rotation = rt::peek16(p + 192);
+            g_particles.push_back(x);
+        });
+    }
+}
+
+void restore_particles() {
+    for (const Particle& x : g_particles) {
+        for (unsigned i = 0; i < 12; ++i) rt::poke32(x.at + 28 + 4 * i, x.words[i]);
+        rt::poke32(x.at + 120, x.age);
+        rt::poke32(x.at + 128, x.ratio);
+        rt::poke16(x.at + 192, x.rotation);
+    }
+}
+
+void show_particles(double progress) {
+    const float t = static_cast<float>(progress);
+    for (const Particle& x : g_particles) {
+        const uint32_t p = x.at;
+        auto word = [&](unsigned offset) { return std::bit_cast<float>(x.words[(offset - 28) / 4]); };
+        const float age_was = std::bit_cast<float>(x.age);
+        const float age = std::max(0.0f, age_was + t), life = peekf(p + 124);
+        pokef(p + 120, age);
+        pokef(p + 128, age >= life ? 1.0f : age / life);
+        // A child's velocity is stepped once it's a whole step old (fn_028205D4).
+        const bool moves = !x.child || static_cast<int>(age_was + 1.0f) != 0;
+        const float drag = peekf(p + 112), moment = peekf(p + 116) * peekf(p + 136);
+        const float dragged = drag > 0.0f ? std::pow(drag, t) : 1.0f + (drag - 1.0f) * t;
+        for (unsigned k = 0; k < 3; ++k) {
+            float velocity = word(52 + 4 * k);
+            if (moves) {
+                const float base = (word(64 + 4 * k) + peekf(p + 76 + 4 * k) * t) * dragged;
+                pokef(p + 64 + 4 * k, base);
+                velocity = (base + peekf(p + 88 + 4 * k)) * moment;
+                pokef(p + 52 + 4 * k, velocity);
+            }
+            // Moved from where the step left it (its base can be rewritten after
+            // the step, as a particle ends: rebuilt from that, it would jump).
+            const float moved = velocity * t;
+            pokef(p + 28 + 4 * k, word(28 + 4 * k) + moved);
+            pokef(p + 40 + 4 * k, std::fma(moved, x.scale[k], word(40 + 4 * k)));
+        }
+        const int speed = static_cast<int16_t>(rt::peek16(p + 194));
+        rt::poke16(p + 192, static_cast<uint16_t>(x.rotation + std::lround(speed * progress)));
+    }
+    g_particles_shown += g_particles.size();
+}
+
+// ---------------------------------------------------------------- finding what draws step
+
+// QILIN_FIND_BETWEEN=n: the guest's memory kept before the n-th frame
+// between steps (after the particles are shown) and compared after it: what
+// changed was changed by the draw half or the rest of the HD frame, which
+// run every rendered frame, so anything there that is the game's state
+// moving on runs too fast. Logged: the changed words by 64 KiB block, and
+// floats that moved by a neighbour's value and words that went up by one.
+struct Kept {
+    uint32_t start;
+    std::vector<uint32_t> words;
+};
+std::vector<Kept> g_kept;
+uint64_t find_between_at() {
+    static const uint64_t at = [] {
+        const char* e = std::getenv("QILIN_FIND_BETWEEN");
+        return e && *e ? std::strtoull(e, nullptr, 10) : 0ull;
+    }();
+    return at;
+}
+void keep_memory() {
+    constexpr uint32_t kPage = 0x10000;
+    g_kept.clear();
+    for (uint64_t a = 0x10000000; a < 0x60000000; a += kPage) {
+        const uint32_t p = uint32_t(a);
+        if (!rt::mapped(p, kPage)) continue;
+        if (g_kept.empty() || g_kept.back().start + g_kept.back().words.size() * 4 != p) g_kept.push_back({p, {}});
+        for (uint32_t i = 0; i < kPage; i += 4) g_kept.back().words.push_back(rt::peek32(p + i));
+    }
+}
+void compare_memory(const char* what) {
+    std::map<uint32_t, unsigned> blocks;
+    std::string sample;
+    unsigned changed = 0, stepped = 0, counted = 0;
+    for (const Kept& k : g_kept)
+        for (size_t i = 2; i + 2 < k.words.size(); ++i) {
+            const uint32_t addr = k.start + uint32_t(i * 4), now = rt::peek32(addr), was = k.words[i];
+            if (now == was) continue;
+            ++changed;
+            ++blocks[addr & ~0xFFFFu];
+            const float fw = std::bit_cast<float>(was), fn = std::bit_cast<float>(now);
+            const char* kind = nullptr;
+            char rate_text[48] = "";
+            if (now == was + 1 && was < 0x01000000) {
+                kind = "+1", ++counted;
+            } else if (std::isfinite(fw) && std::isfinite(fn) && std::abs(fw) < 1e6f) {
+                for (int off : {-12, -8, -4, 4, 8, 12}) {
+                    const float rate = std::bit_cast<float>(rt::peek32(uint32_t(int64_t(addr) + off)));
+                    if (!(std::abs(rate) >= 1e-4f && std::abs(rate) <= 1e3f) || std::abs(fn - (fw + rate)) > 1e-5f * std::max(1.0f, std::abs(fn))) continue;
+                    kind = "+rate", ++stepped;
+                    std::snprintf(rate_text, sizeof rate_text, " (rate %g at %+d)", double(rate), off);
+                    break;
+                }
+            }
+            if (kind && sample.size() < 40000) {
+                char line[200];
+                std::snprintf(line, sizeof line, "  %08X %s: %08X -> %08X (%g -> %g)%s\n", addr, kind, was, now, double(fw), double(fn), rate_text);
+                sample += line;
+            }
+        }
+    std::string hist;
+    for (const auto& [b, n] : blocks) {
+        char item[32];
+        std::snprintf(item, sizeof item, " %08X:%u", b, n);
+        hist += item;
+    }
+    rt::log("between: %s: %u words changed (%u floats stepped by a neighbour, %u words up by one); by 64 KiB block:%s", what, changed, stepped,
+            counted, hist.c_str());
+    rt::log("%s", sample.c_str());
+}
+
 // ---------------------------------------------------------------- the step
 
 // Game time, in 30 Hz steps: each rendered frame adds s, the real time since
@@ -129,18 +383,40 @@ bool game_step(rt::Cpu& c) {
     static uint64_t whole_was = 0, between_was = 0;
     if (now - report >= std::chrono::seconds(5)) {
         const double secs = std::chrono::duration<double>(now - report).count();
-        rt::log("frame rate: %.1f game steps a second (30 is the game's speed), %.1f frames a second", double(g_whole - whole_was) / secs,
-                double(g_whole + g_between - whole_was - between_was) / secs);
+        const uint64_t between = g_between - between_was;
+        rt::log("frame rate: %.1f game steps a second (30 is the game's speed), %.1f frames a second; %.0f particles stepped a frame between",
+                double(g_whole - whole_was) / secs, double(g_whole + g_between - whole_was - between_was) / secs,
+                between ? double(g_particles_shown.exchange(0)) / double(between) : 0.0);
+        rt::log("frame rate: the play scene's logic run %llu times, its drawing alone %llu", static_cast<unsigned long long>(g_scene_draws.exchange(0)),
+                static_cast<unsigned long long>(g_scene_skipped.exchange(0)));
         report = now, whole_was = g_whole, between_was = g_between;
     }
     g_game_time += g_step;
     if (g_game_time >= 1.0 - 1e-9) {
         g_game_time -= 1.0;
         ++g_whole;
+        {
+            const std::lock_guard g(g_particles_mutex);
+            if (g_particles_taken) restore_particles();
+            g_particles_taken = false;
+            g_particles.clear();
+            g_groups.clear();
+            g_stepped.clear();
+        }
+        g_in_step = true;
         rt::call_original(c, kGameStep);
+        g_in_step = false;
         return true;
     }
     ++g_between;
+    {
+        const std::lock_guard g(g_particles_mutex);
+        if (!g_particles_taken) take_particles();
+        g_particles_taken = true;
+        show_particles(g_game_time);
+    }
+    const bool finding = find_between_at() && g_between == find_between_at();
+    if (finding) keep_memory();
     // The draw half alone. Registers the step's caller relies on are the
     // ones the guest's calling convention keeps (r1, r13-r31, f14-f31): the
     // functions called keep them themselves.
@@ -148,6 +424,7 @@ bool game_step(rt::Cpu& c) {
     c.r[3] = kDrawIterator;
     c.r[4] = kDrawIteratorArg;
     rt::call(c, kDrawHandler);
+    if (finding) compare_memory("the draw half (fpcDw_Handler)");
     return true;
 }
 
@@ -164,6 +441,10 @@ void install_frame_rate(const char* program_sha256) {
         const unsigned rate = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
         if (rate > 30 && rate <= 480) {
             rt::override_function(kGameStep, &game_step);
+            rt::override_function(kEmitterManagerCalc, &emitter_manager_calc);
+            rt::override_function(kSceneDraw, &scene_draw);
+            rt::override_function(kParticlesCalc, &particles_calc<false>);
+            rt::override_function(kChildrenCalc, &particles_calc<true>);
             rt::log("frame rate: %u frames a second; the game's steps by the clock", rate);
         }
     }
