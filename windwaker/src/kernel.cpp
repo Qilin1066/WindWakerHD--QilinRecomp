@@ -487,8 +487,11 @@ void OSDetachThread(rt::Cpu& c) {
 
 [[noreturn]] void OSExitThread(rt::Cpu& c) { throw ThreadExit{c.r[3]}; }
 
+// The calling thread's own state, read without the lock: its core changes
+// only while it isn't running, and only it sets its specific values (the
+// game calls these thousands of times a frame; the lock made them a fifth
+// of its threads' time, waiting for each other).
 void OSGetCurrentThread(rt::Cpu& c) {
-    auto lk = lock();
     c.r[3] = current()->guest;
 }
 
@@ -559,7 +562,6 @@ void OSGetThreadAffinity(rt::Cpu& c) {
 }
 
 void OSSetThreadSpecific(rt::Cpu& c) {
-    auto lk = lock();
     if (c.r[3] >= 16) rt::fatal(&c, "OSSetThreadSpecific(%u): there are 16", c.r[3]);
     Thread* t = current();
     t->specific[c.r[3]] = c.r[4];
@@ -567,7 +569,6 @@ void OSSetThreadSpecific(rt::Cpu& c) {
 }
 
 void OSGetThreadSpecific(rt::Cpu& c) {
-    auto lk = lock();
     if (c.r[3] >= 16) rt::fatal(&c, "OSGetThreadSpecific(%u): there are 16", c.r[3]);
     c.r[3] = current()->specific[c.r[3]];
 }
@@ -624,13 +625,11 @@ void OSSleepTicks(rt::Cpu& c) {
 }
 
 void OSGetCoreId(rt::Cpu& c) {
-    auto lk = lock();
     c.r[3] = static_cast<uint32_t>(current()->core);
 }
 void OSGetCoreCount(rt::Cpu& c) { c.r[3] = kCores; }
 void OSGetMainCoreId(rt::Cpu& c) { c.r[3] = kMainCore; }
 void OSIsMainCore(rt::Cpu& c) {
-    auto lk = lock();
     c.r[3] = current()->core == kMainCore;
 }
 
@@ -962,7 +961,7 @@ uintptr_t sample_pc(Thread* t) {
     CONTEXT ctx{};
     ctx.ContextFlags = CONTEXT_CONTROL;
     uintptr_t pc = 0;
-#if defined(_M_X64)
+#if defined(_M_X64) || defined(__x86_64__)
     if (GetThreadContext(t->host, &ctx)) pc = uintptr_t(ctx.Rip);
 #elif defined(_M_ARM64)
     if (GetThreadContext(t->host, &ctx)) pc = uintptr_t(ctx.Pc);
@@ -981,7 +980,71 @@ uintptr_t sample_pc(Thread* t) {
 #endif
 }
 
+// Host threads sampled too (profile_host_thread): the renderer's, say.
+// Windows only for now.
+#if defined(_WIN32)
+std::mutex g_host_mutex;
+std::vector<std::pair<std::string, HANDLE>> g_host_threads;
+std::map<std::pair<std::string, uintptr_t>, uint64_t> g_host_samples;  // (thread, pc from the image's start, 16-byte aligned)
+std::map<std::string, uint64_t> g_host_ticks;
+void sample_host_threads() {
+    const std::lock_guard g(g_host_mutex);
+    for (const auto& [name, h] : g_host_threads) {
+        if (SuspendThread(h) == DWORD(-1)) continue;
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        uintptr_t pc = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+        if (GetThreadContext(h, &ctx)) pc = uintptr_t(ctx.Rip);
+#elif defined(_M_ARM64)
+        if (GetThreadContext(h, &ctx)) pc = uintptr_t(ctx.Pc);
+#endif
+        ResumeThread(h);
+        ++g_host_ticks[name];
+        if (pc) ++g_host_samples[{name, (pc - image_base()) & ~uintptr_t{15}}];
+    }
+}
+void report_host_threads() {
+    const std::lock_guard g(g_host_mutex);
+    for (const auto& [name, ticks] : g_host_ticks) {
+        std::vector<std::pair<uint64_t, uintptr_t>> v;
+        for (const auto& [k, n] : g_host_samples)
+            if (k.first == name) v.push_back({n, k.second});
+        std::sort(v.rbegin(), v.rend());
+        for (size_t i = 0; i < v.size() && i < 25; ++i) {
+            const uintptr_t pc = image_base() + v[i].second;
+            HMODULE m = nullptr;
+            char path[MAX_PATH] = "?";
+            const char* module = nullptr;
+            uintptr_t at = v[i].second;
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(pc), &m) && m &&
+                m != reinterpret_cast<HMODULE>(image_base())) {
+                GetModuleFileNameA(m, path, sizeof path);
+                const char* slash = std::strrchr(path, '\\');
+                module = slash ? slash + 1 : path;
+                at = pc - reinterpret_cast<uintptr_t>(m);
+            }
+            rt::log("profile: %s thread: %5.1f%%  %s +%llX", name.c_str(), 100.0 * double(v[i].first) / double(ticks), module ? module : "host code at",
+                    static_cast<unsigned long long>(at));
+        }
+    }
+    g_host_samples.clear();
+    g_host_ticks.clear();
+}
+#endif
+
 }  // namespace
+
+void profile_host_thread(const char* name) {
+#if defined(_WIN32)
+    HANDLE h = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h, THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, 0)) return;
+    const std::lock_guard g(g_host_mutex);
+    g_host_threads.push_back({name, h});
+#else
+    (void)name;
+#endif
+}
 
 static void profile_main(void*) {
 #if !defined(_WIN32)
@@ -1012,7 +1075,20 @@ static void profile_main(void*) {
                 if (t->state == State::Ready) ++by_ready[t->system ? t->label : text("thread %u (cores %x, priority %d)", t->id, t->affinity, t->priority)];
             }
         }
+        // QILIN_PROFILE_THREAD=n: the functions of guest thread n alone (the threads' shares still all).
+        static const long only = [] {
+            const char* e = std::getenv("QILIN_PROFILE_THREAD");
+            return e && *e ? std::strtol(e, nullptr, 10) : -1L;
+        }();
+#if defined(_WIN32)
+        sample_host_threads();
+#endif
         for (const auto& [t, lr] : running) {
+            if (only >= 0 && (t->system || long(t->id) != only)) {
+                ++by_thread[thread_name(t)];
+                ++busy;
+                continue;
+            }
             const uintptr_t last_pc = sample_pc(t);
             const uint32_t f = rt::function_at_host(last_pc);
             if (f) {
@@ -1055,13 +1131,32 @@ static void profile_main(void*) {
         };
         top(by_function, "in", 25);
         top(by_caller, "in a host function called from", 10);
+#if defined(_WIN32)
+        report_host_threads();
+#endif
         {  // the host code itself, by its address from the executable's start (look it up in windwakerhd.map)
             std::vector<std::pair<uint64_t, uintptr_t>> v;
             for (const auto& [a, n] : by_host) v.push_back({n, a});
             std::sort(v.rbegin(), v.rend());
             for (size_t i = 0; i < v.size() && i < 15; ++i)
+            {
+#if defined(_WIN32)
+                // Code outside the executable: the module it's in, and where in it.
+                const uintptr_t pc = image_base() + v[i].second;
+                HMODULE m = nullptr;
+                char name[MAX_PATH] = "?";
+                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       reinterpret_cast<LPCSTR>(pc), &m) && m && m != reinterpret_cast<HMODULE>(image_base())) {
+                    GetModuleFileNameA(m, name, sizeof name);
+                    const char* base = std::strrchr(name, '\\');
+                    rt::log("profile:   %5.1f%%  host code in %s at +%llX", 100.0 * double(v[i].first) / double(busy ? busy : 1), base ? base + 1 : name,
+                            static_cast<unsigned long long>(pc - reinterpret_cast<uintptr_t>(m)));
+                    continue;
+                }
+#endif
                 rt::log("profile:   %5.1f%%  host code at +%08llX", 100.0 * double(v[i].first) / double(busy ? busy : 1),
                         static_cast<unsigned long long>(v[i].second));
+            }
         }
         by_function.clear(), by_caller.clear(), by_host.clear(), by_thread.clear(), by_ready.clear(), by_owner.clear(), by_wait.clear(), ticks = busy = outside = 0;
     }

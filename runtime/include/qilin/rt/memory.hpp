@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace qilin::rt {
 
@@ -21,8 +22,14 @@ public:
     bool commit(uint32_t address, uint32_t size);  // back a range with zeroed, writable memory
     uint8_t* base() const { return base_; }
 
+    // The guest pages (4 KB, by address) written since the last call, found
+    // by the host's own tracking (Windows: write watching). False if the
+    // host can't tell (then nothing is known of what was written).
+    bool take_written_pages(std::vector<uint32_t>& pages);
+
 private:
     uint8_t* base_ = nullptr;
+    bool watched_ = false;  // the reservation tracks writes
 };
 
 }  // namespace qilin::rt

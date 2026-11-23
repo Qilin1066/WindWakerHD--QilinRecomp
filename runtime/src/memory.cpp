@@ -28,7 +28,10 @@ GuestMemory::~GuestMemory() {
 bool GuestMemory::reserve() {
     if (base_) return true;
 #if defined(_WIN32)
-    void* p = VirtualAlloc(nullptr, kSpace, MEM_RESERVE, PAGE_NOACCESS);
+    // With the writes to it tracked (take_written_pages), if Windows allows.
+    void* p = VirtualAlloc(nullptr, kSpace, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS);
+    watched_ = p != nullptr;
+    if (!p) p = VirtualAlloc(nullptr, kSpace, MEM_RESERVE, PAGE_NOACCESS);
     if (!p) return false;
 #else
     void* p = mmap(nullptr, kSpace, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -46,6 +49,25 @@ bool GuestMemory::commit(uint32_t address, uint32_t size) {
     // mprotect needs page-aligned bounds.
     const uint64_t page = 4096, lo = address & ~(page - 1), hi = (uint64_t{address} + size + page - 1) & ~(page - 1);
     return mprotect(base_ + lo, hi - lo, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+bool GuestMemory::take_written_pages(std::vector<uint32_t>& pages) {
+    pages.clear();
+#if defined(_WIN32)
+    if (!base_ || !watched_) return false;
+    std::vector<PVOID> at(65536);
+    for (uint8_t* from = base_;;) {
+        ULONG_PTR count = at.size();
+        DWORD granularity = 0;
+        const uint64_t left = uint64_t(base_ + kSpace - from);
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, from, SIZE_T(left), at.data(), &count, &granularity) != 0) return false;
+        for (ULONG_PTR i = 0; i < count; ++i) pages.push_back(uint32_t(static_cast<uint8_t*>(at[i]) - base_));
+        if (count < at.size()) return true;
+        from = static_cast<uint8_t*>(at[count - 1]) + granularity;  // more than fitted: on from the last
+    }
+#else
+    return false;
 #endif
 }
 

@@ -261,6 +261,7 @@ struct Renderer::Impl {
         std::vector<std::pair<uint32_t, uint32_t>> spans;   // each level's memory: address, bytes
         uint64_t hash = 0;                                   // of that memory, when read
         bool stale = false;                                  // invalidated since: hash again before use
+        bool changed = false;                                // a page under it written since it was read (or hashed)
         std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, VkImageView> views;  // by first level, levels, slice, component select
     };
     std::map<std::vector<uint32_t>, Texture> textures_;
@@ -280,6 +281,30 @@ struct Renderer::Impl {
     std::map<std::pair<uint32_t, uint32_t>, VkDeviceAddress> uploaded, uploaded_words;
     std::map<std::array<uint64_t, 64>, VkDescriptorSet> sets_this_frame;  // descriptor sets by content
     VkDeviceAddress zeros = 0;  // 256 zero bytes
+
+    // What the frame being drawn reads of the game's memory, kept when it was
+    // handed over (capture()), so the game needn't wait for the drawing.
+    struct Kept {
+        std::vector<uint8_t> bytes;
+        std::unordered_map<uint64_t, size_t> at;  // by address << 32 | size: where in `bytes`
+        bool in_use = false;
+        void keep(uint32_t address, uint32_t size) {
+            if (!size || !rt::mapped(address, size)) return;
+            const auto [it, made] = at.try_emplace(uint64_t(address) << 32 | size, bytes.size());
+            if (made) bytes.insert(bytes.end(), rt::guest_ptr(address), rt::guest_ptr(address) + size);
+        }
+        const uint8_t* find(uint32_t address, uint32_t size) const {
+            if (!in_use) return nullptr;
+            const auto it = at.find(uint64_t(address) << 32 | size);
+            return it == at.end() ? nullptr : bytes.data() + it->second;
+        }
+    } kept;
+    // The game's memory at `address`: as kept for this frame, or as it is.
+    const uint8_t* memory_of(uint32_t address, uint32_t size, const char* what) {
+        if (const uint8_t* p = kept.find(address, size)) return p;
+        if (!rt::mapped(address, size)) rt::fatal(nullptr, "renderer: a %s of %u bytes at %08X, which isn't memory", what, size, address);
+        return rt::guest_ptr(address);
+    }
 
     // The rendering under way: its attachments, and the pipeline bound.
     struct Pass {
@@ -465,9 +490,9 @@ struct Renderer::Impl {
     VkDeviceAddress guest_bytes(uint32_t address, uint32_t size) {
         const auto key = std::pair{address, size};
         if (auto it = uploaded.find(key); it != uploaded.end()) return it->second;
-        if (!rt::mapped(address, size)) rt::fatal(nullptr, "renderer: a buffer of %u bytes at %08X, which isn't memory", size, address);
+        const uint8_t* from = memory_of(address, size, "buffer");
         const Upload u = upload(size + abi::kBufferPadding);
-        std::memcpy(u.p, rt::guest_ptr(address), size);
+        std::memcpy(u.p, from, size);
         std::memset(u.p + size, 0, abi::kBufferPadding);
         return uploaded[key] = u.address;
     }
@@ -477,11 +502,11 @@ struct Renderer::Impl {
     VkDeviceAddress guest_words(uint32_t address, uint32_t size) {
         const auto key = std::pair{address, size};
         if (auto it = uploaded_words.find(key); it != uploaded_words.end()) return it->second;
-        if (!rt::mapped(address, size)) rt::fatal(nullptr, "renderer: a uniform block of %u bytes at %08X, which isn't memory", size, address);
+        const uint8_t* from = memory_of(address, size, "uniform block");
         const uint32_t padded = std::max<uint32_t>((size + 15) & ~15u, 16);
         const Upload u = upload(padded);
         std::memset(u.p, 0, padded);
-        std::memcpy(u.p, rt::guest_ptr(address), size);
+        std::memcpy(u.p, from, size);
         return uploaded_words[key] = u.address;
     }
 
@@ -1480,9 +1505,16 @@ struct Renderer::Impl {
         const std::vector<uint32_t> key(t.begin(), t.begin() + 0x74 / 4);  // the surface as described
         auto it = textures_.find(key);
         if (it != textures_.end() && it->second.stale) {
-            // Invalidated: read again only if its memory changed.
-            if (hash_spans(it->second.spans) == it->second.hash) {
+            // Invalidated: read again only if its memory changed. With the
+            // host tracking writes, a texture nothing was written under is
+            // the same without hashing it (the game invalidates whole ranges
+            // of memory every frame, and hashing every texture each time was
+            // a third of the renderer's time).
+            if (watching_writes && !it->second.changed) {
                 it->second.stale = false;
+            } else if (hash_spans(it->second.spans) == it->second.hash) {
+                it->second.stale = false;
+                it->second.changed = false;
             } else {
                 retired[frame % kSlots].keyed.emplace_back(it->first, std::move(it->second));
                 textures_.erase(it);
@@ -1568,6 +1600,26 @@ struct Renderer::Impl {
         check(vkCreateImageView(gpu.device, &vci, nullptr, &v), "vkCreateImageView");
         return x.views[vk] = v;
     }
+    // The pages written since the frame before (rt::take_written_pages):
+    // each texture over one is marked changed, until it's hashed again.
+    std::vector<uint32_t> written_pages;
+    bool watching_writes = false;
+    void note_writes() {
+        watching_writes = rt::take_written_pages(written_pages);
+        if (!watching_writes || written_pages.empty()) return;
+        std::sort(written_pages.begin(), written_pages.end());
+        for (auto& [key, x] : textures_) {
+            if (x.changed) continue;
+            for (const auto& [at, n] : x.spans) {
+                const auto w = std::lower_bound(written_pages.begin(), written_pages.end(), at & ~4095u);
+                if (w != written_pages.end() && uint64_t(*w) < uint64_t(at) + n) {
+                    x.changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
     // GX2Invalidate(mode, address, size): textures over memory the CPU wrote are read again.
     void invalidate(uint32_t mode, uint32_t address, uint32_t size) {
         if (!(mode & 2)) return;  // GX2_INVALIDATE_MODE_TEXTURE
@@ -2013,14 +2065,17 @@ struct Renderer::Impl {
             const uint32_t type = indexed ? k.r[2] : 1;
             if (type != 0 && type != 1 && type != 4 && type != 9) rt::fatal(nullptr, "renderer: index type %u", type);
             const bool wide = type == 1 || type == 9, big = type == 4 || type == 9;
-            if (indexed && !rt::mapped(k.r[3], count * (wide ? 4 : 2)))
-                rt::fatal(nullptr, "renderer: %u indices at %08X, which aren't memory", count, k.r[3]);
+            const uint8_t* list = indexed ? memory_of(k.r[3], count * (wide ? 4 : 2), "list of indices") : nullptr;
             auto index = [&](uint32_t i) -> uint32_t {
                 if (!indexed) return i;
-                // peek reads big-endian: the _LE types are the other way round.
-                const uint32_t at = k.r[3] + i * (wide ? 4 : 2);
-                if (wide) return big ? rt::peek32(at) : std::byteswap(rt::peek32(at));
-                return big ? rt::peek16(at) : std::byteswap(rt::peek16(at));
+                // Big-endian, or the _LE types little-endian.
+                if (wide) {
+                    const uint8_t* p = list + 4 * size_t(i);
+                    return big ? uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]
+                               : uint32_t(p[3]) << 24 | uint32_t(p[2]) << 16 | uint32_t(p[1]) << 8 | p[0];
+                }
+                const uint8_t* p = list + 2 * size_t(i);
+                return big ? uint32_t(p[0]) << 8 | p[1] : uint32_t(p[1]) << 8 | p[0];
             };
             const uint32_t n = remapped_count(remap, count);
             const Upload u = upload(uint64_t(n) * 4, 4);
@@ -2264,6 +2319,29 @@ struct Renderer::Impl {
     double sum_frame = 0, sum_render = 0, sum_wait = 0, max_frame = 0;
     uint32_t timed = 0;
 
+    // What the frame reads of the game's memory, kept (Renderer::capture).
+    bool capture(const gx2::Frame& f) {
+        kept.bytes.clear();
+        kept.at.clear();
+        bool safe = true;
+        for (const gx2::Command& k : f.commands) {
+            const std::string_view name = k.name;
+            if (name == "GX2SetAttribBuffer") {  // (index, size, stride, buffer)
+                kept.keep(k.r[3], k.r[1]);
+            } else if (name == "GX2SetVertexUniformBlock" || name == "GX2SetPixelUniformBlock" || name == "GX2SetGeometryUniformBlock") {
+                kept.keep(k.r[2], k.r[1]);  // (location, size, data)
+            } else if (name == "GX2DrawIndexedEx") {  // (mode, count, type, indices, ...)
+                kept.keep(k.r[3], k.r[1] * ((k.r[2] == 1 || k.r[2] == 9) ? 4 : 2));
+            } else if (name == "GX2CopySurface" && k.has(0) && k.has(1)) {
+                // Neither surface one of the renderer's images: the copy is
+                // made in the game's memory, which the game must wait for.
+                if (!find(surface_of(&k.data[k.structs[0]])) && !find(surface_of(&k.data[k.structs[1]]))) safe = false;
+            }
+        }
+        kept.in_use = true;
+        return safe;
+    }
+
     void render(const gx2::Frame& f) {
         const Clock::time_point start = Clock::now();
         if (last_swap != Clock::time_point{}) {
@@ -2272,6 +2350,7 @@ struct Renderer::Impl {
         }
         last_swap = start;
         render_frame(f);
+        kept.in_use = false;
         sum_render += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         if (f.number % 300 == 1 && timed) {
             rt::log("renderer: frames %.1f ms on average (%.0f fps; the slowest %.1f ms): the renderer %.1f ms of it on the CPU, "
@@ -2296,6 +2375,7 @@ struct Renderer::Impl {
         for (Target& t : retired[index].targets) destroy_target(t);
         retired[index].targets.clear();
         take_options(index);
+        note_writes();
         for (Block& b : slot->blocks) b.used = 0;
         slot->block = 0;
         uploaded.clear();
@@ -2532,6 +2612,8 @@ Renderer::~Renderer() {
 }
 
 void Renderer::render(const gx2::Frame& frame) { impl_->render(frame); }
+
+bool Renderer::capture(const gx2::Frame& frame) { return impl_->capture(frame); }
 
 void Renderer::set_options(const Options& o) {
     const std::lock_guard g(impl_->options_mutex);
