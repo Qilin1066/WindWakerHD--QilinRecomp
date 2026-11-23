@@ -500,6 +500,18 @@ struct Renderer::Impl {
         const uint32_t layers = s.dim == 5 ? s.depth : 1;
         const Key key{s.image, s.format, s.width, s.height, layers, s.levels};
         if (const auto it = targets.find(key); it != targets.end()) return it->second;
+        // The same buffer described with another count of levels (the game
+        // draws into level 0 of a surface it later reads with its mipmaps):
+        // one image, with the most levels. One with as many or more is that
+        // image; one with fewer is copied into the new one and goes.
+        auto older = targets.end();
+        for (auto it = targets.begin(); it != targets.end(); ++it) {
+            const auto& [a, f, w, h, l, lv] = it->first;
+            if (a != s.image || f != s.format || w != s.width || h != s.height || l != layers) continue;
+            if (lv >= s.levels) return it->second;
+            older = it;
+            break;
+        }
         Target t;
         t.format = format(s.format, depth);
         t.address = s.image, t.width = s.width, t.height = s.height, t.levels = s.levels, t.layers = layers;
@@ -542,7 +554,25 @@ struct Renderer::Impl {
         }
         rt::log("renderer: %s buffer at %08X: %ux%u (%ux%u drawn, %u samples), GX2 format %03X, %u levels, %u layers",
                 depth ? "depth" : "colour", s.image, s.width, s.height, t.ew, t.eh, uint32_t(t.samples), s.format, s.levels, layers);
-        return targets.emplace(key, t).first->second;
+        Target& made = targets.emplace(key, t).first->second;
+        if (older != targets.end()) {
+            Target& o = older->second;
+            demote(o, "copied into the same buffer with more levels");
+            end_pass();
+            std::vector<VkImageCopy> regions;
+            for (uint32_t lv = 0; lv < o.levels; ++lv) {
+                VkImageCopy r{};
+                r.srcSubresource = r.dstSubresource = {o.aspect, lv, 0, o.layers};
+                r.extent = {std::max<uint32_t>(o.ew >> lv, 1), std::max<uint32_t>(o.eh >> lv, 1), 1};
+                regions.push_back(r);
+            }
+            if (o.ew == made.ew && o.eh == made.eh)
+                vkCmdCopyImage(cmd, o.image, VK_IMAGE_LAYOUT_GENERAL, made.image, VK_IMAGE_LAYOUT_GENERAL, uint32_t(regions.size()), regions.data());
+            barrier();
+            retired[frame % kSlots].targets.push_back(std::move(o));
+            targets.erase(older);
+        }
+        return made;
     }
     // A target's scale. The shadow maps (1024x1024, 16-bit depth) at the
     // shadows' own; the light and ambient-occlusion buffers at the internal
@@ -632,8 +662,12 @@ struct Renderer::Impl {
     }
     Target* find(const Surface& s) {
         const uint32_t layers = s.dim == 5 ? s.depth : 1;
-        const auto it = targets.find(Key{s.image, s.format, s.width, s.height, layers, s.levels});
-        return it == targets.end() ? nullptr : &it->second;
+        if (const auto it = targets.find(Key{s.image, s.format, s.width, s.height, layers, s.levels}); it != targets.end()) return &it->second;
+        for (auto& [k, t] : targets) {  // the same buffer with more levels (target())
+            const auto& [a, f, w, h, l, lv] = k;
+            if (a == s.image && f == s.format && w == s.width && h == s.height && l == layers && lv >= s.levels) return &t;
+        }
+        return nullptr;
     }
 
     // ------------------------------------------------------------ clears and copies
@@ -1726,6 +1760,21 @@ struct Renderer::Impl {
             note("a draw of primitive mode " + std::to_string(mode) + ": not carried out yet");
             ++skipped;
             return;
+        }
+        // QILIN_DUMP_DRAWS=n: in the dumped frame, only its first n draws (to see one draw's own output).
+        static const uint64_t dump_draws = [] {
+            const char* e = std::getenv("QILIN_DUMP_DRAWS");
+            return e && *e ? std::strtoull(e, nullptr, 10) : ~0ull;
+        }();
+        if (logging && draws >= dump_draws) {
+            ++skipped;
+            return;
+        }
+        if (logging && indexed && count <= 64) {  // a small draw's indices, raw (type k.r[2])
+            std::string line = "    indices (type " + std::to_string(k.r[2]) + ", base " + std::to_string(base) + "):";
+            const uint32_t words = (k.r[2] == 1 || k.r[2] == 9) ? count : (count + 1) / 2;
+            for (uint32_t i = 0; i < words; ++i) line += std::format(" {:08X}", rt::peek32(k.r[3] + 4 * i));
+            draw_log += line + "\n";
         }
         // The attachments: the colour buffers whose channels are written, and the depth buffer.
         std::vector<VkFormat> formats;

@@ -903,6 +903,14 @@ void note_host_thread(Thread* t) {
     tl_sampled = t;
 #endif
 }
+// Where the executable's image starts (host addresses in the profile are from here).
+uintptr_t image_base() {
+#if defined(_WIN32)
+    return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+#else
+    return 0;  // not position-independent: addresses are the symbols' own
+#endif
+}
 // The host pc of a thread (0: not sampled).
 uintptr_t sample_pc(Thread* t) {
 #if defined(_WIN32)
@@ -940,6 +948,7 @@ static void profile_main(void*) {
     sigaction(kSampleSignal, &sa, nullptr);
 #endif
     std::map<uint32_t, uint64_t> by_function, by_caller;
+    std::map<uintptr_t, uint64_t> by_host;  // host code, by 256-byte block from the executable's start
     std::map<std::string, uint64_t> by_thread;
     uint64_t ticks = 0, busy = 0, outside = 0;
     auto last = std::chrono::steady_clock::now();
@@ -954,11 +963,13 @@ static void profile_main(void*) {
                 if (t->state == State::Running && t->cpu) running.push_back({t.get(), t->cpu->lr});
         }
         for (const auto& [t, lr] : running) {
-            const uint32_t f = rt::function_at_host(sample_pc(t));
+            const uintptr_t last_pc = sample_pc(t);
+            const uint32_t f = rt::function_at_host(last_pc);
             if (f) {
                 ++by_function[f];
             } else {  // in a host function: the lifted function that called it
                 ++by_caller[rt::function_containing(lr)];
+                if (const uintptr_t pc = last_pc) ++by_host[(pc - image_base()) & ~uintptr_t{255}];
                 ++outside;
             }
             ++by_thread[t->system ? t->label : std::format("thread {}", t->id)];
@@ -980,7 +991,15 @@ static void profile_main(void*) {
         };
         top(by_function, "in", 25);
         top(by_caller, "in a host function called from", 10);
-        by_function.clear(), by_caller.clear(), by_thread.clear(), ticks = busy = outside = 0;
+        {  // the host code itself, by its address from the executable's start (look it up in windwakerhd.map)
+            std::vector<std::pair<uint64_t, uintptr_t>> v;
+            for (const auto& [a, n] : by_host) v.push_back({n, a});
+            std::sort(v.rbegin(), v.rend());
+            for (size_t i = 0; i < v.size() && i < 15; ++i)
+                rt::log("profile:   %5.1f%%  host code at +%08llX", 100.0 * double(v[i].first) / double(busy ? busy : 1),
+                        static_cast<unsigned long long>(v[i].second));
+        }
+        by_function.clear(), by_caller.clear(), by_host.clear(), by_thread.clear(), ticks = busy = outside = 0;
     }
 }
 

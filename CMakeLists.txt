@@ -362,6 +362,9 @@ function(qilin_add_program target game files)
         endif()
         # Lifted code calls nest as deeply as the guest's: a large host stack.
         target_link_options(${target} PRIVATE /STACK:16777216)
+        # A map of the executable (where each function's code is), for
+        # QILIN_PROFILE's host addresses: the test script keeps it with the logs.
+        target_link_options(${target} PRIVATE /MAP)
     else()
         set_source_files_properties(${gen_sources} PROPERTIES COMPILE_OPTIONS "-w")
     endif()
