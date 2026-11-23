@@ -69,6 +69,7 @@ bool GuestMemory::take_written_pages(std::vector<uint32_t>& pages, uint32_t lo, 
         from = static_cast<uint8_t*>(at[count - 1]) + granularity;  // more than fitted: on from the last
     }
 #else
+    (void)lo, (void)hi;
     return false;
 #endif
 }

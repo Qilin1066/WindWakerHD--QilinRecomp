@@ -30,7 +30,7 @@ public:
 
 private:
     uint8_t* base_ = nullptr;
-    bool watched_ = false;  // the reservation tracks writes
+    [[maybe_unused]] bool watched_ = false;  // the reservation tracks writes (Windows)
 };
 
 }  // namespace qilin::rt
