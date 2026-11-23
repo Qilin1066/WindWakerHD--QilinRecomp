@@ -723,6 +723,64 @@ void measure(rt::Cpu& c) {
 }
 bool g_measuring = false;
 
+// QILIN_ACTOR_FIELDS=t: for three seconds from t seconds in, every process's
+// logic (fpcEx_Execute, fn_025DF508, the process at [r3 + 12]) watched: its
+// first 0x800 bytes before and after, and for each process kind (+8) and
+// offset how much the word changed a frame on average (as a float where it
+// looks like one, else as a number), logged at the end. A run at 30 against
+// one at a higher rate, kind by kind and offset by offset: a field changing
+// as much a frame at both is still stepped a whole step a frame.
+constexpr uint32_t kProcessExecute = 0x025DF508, kWatchedBytes = 0x800;
+struct FieldStat {
+    double sum = 0;
+    uint32_t frames = 0;
+    bool fp = true;
+};
+std::map<std::pair<uint32_t, uint32_t>, FieldStat> g_field_stats;  // (kind, offset)
+std::map<uint32_t, uint32_t> g_kind_frames;                         // frames a kind was seen
+double g_actor_from = 0;
+std::chrono::steady_clock::time_point g_actor_start{};
+bool g_actor_logged = false;
+std::vector<uint32_t> g_actor_kept;
+bool process_execute(rt::Cpu& c) {
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_actor_start).count();
+    const bool on = secs >= g_actor_from && secs < g_actor_from + 3.0 && !(g_frames > 0 && !g_tick && false);
+    const uint32_t process = rt::peek32(c.r[3] + 12);
+    if (!on || g_actor_logged || process < 0x10000000 || !rt::mapped(process, kWatchedBytes)) {
+        if (secs >= g_actor_from + 3.0 && !g_actor_logged && !g_field_stats.empty()) {
+            g_actor_logged = true;
+            std::string out;
+            for (const auto& [key, f] : g_field_stats) {
+                if (f.sum == 0) continue;
+                char item[96];
+                std::snprintf(item, sizeof item, "\n  kind %u +%X %s %.5f (%u frames of %u)", key.first, key.second, f.fp ? "f" : "i",
+                              f.sum / g_kind_frames[key.first], f.frames, g_kind_frames[key.first]);
+                out += item;
+            }
+            rt::log("actor fields (per frame, average |change|):%s", out.c_str());
+        }
+        rt::call_original(c, kProcessExecute);
+        return true;
+    }
+    const uint32_t kind = rt::peek16(process + 8);
+    g_actor_kept.resize(kWatchedBytes / 4);
+    for (uint32_t o = 0; o < kWatchedBytes; o += 4) g_actor_kept[o / 4] = rt::peek32(process + o);
+    rt::call_original(c, kProcessExecute);
+    ++g_kind_frames[kind];
+    for (uint32_t o = 0; o < kWatchedBytes; o += 4) {
+        const uint32_t was = g_actor_kept[o / 4], now = rt::peek32(process + o);
+        if (was == now) continue;
+        FieldStat& f = g_field_stats[{kind, o}];
+        const float a = std::bit_cast<float>(was), b = std::bit_cast<float>(now);
+        const bool looks_fp = std::isfinite(a) && std::isfinite(b) && (std::abs(a) > 1e-6f || a == 0) && (std::abs(b) > 1e-6f || b == 0) &&
+                              std::abs(a) < 1e7f && std::abs(b) < 1e7f;
+        if (!looks_fp) f.fp = false;
+        f.sum += looks_fp && f.fp ? std::abs(double(b) - double(a)) : std::abs(double(static_cast<int32_t>(now - was)));
+        ++f.frames;
+    }
+    return true;
+}
+
 // QILIN_LINK_FIELDS=t: from t seconds in, for three frames, every word of
 // Link's object (the game's state +0x5804, 0x6000 bytes) the frame's logic
 // changed: to compare a run at 30 with one at a higher rate, field by field.
@@ -863,6 +921,11 @@ void install_frame_rate(const char* program_sha256) {
         }
     }
     if (g_measuring && !stepped) rt::override_function(kGameStep, &measure_only);
+    if (const char* e = std::getenv("QILIN_ACTOR_FIELDS"); e && *e) {
+        g_actor_from = std::strtod(e, nullptr);
+        g_actor_start = std::chrono::steady_clock::now();
+        rt::override_function(kProcessExecute, &process_execute);
+    }
 }
 
 }  // namespace windwaker
