@@ -622,6 +622,17 @@ void Menu::display_page() {
         ImGui::SameLine();
     }
     ImGui::Checkbox("Vsync", &s_.vsync);
+    {
+        int rate = s_.frame_rate == 30 ? 0 : s_.frame_rate == 60 ? 1 : 2;
+        ImGui::RadioButton("30 fps (the console's)", &rate, 0);
+        ImGui::SameLine();
+        ImGui::RadioButton("60 fps", &rate, 1);
+        ImGui::SameLine();
+        ImGui::RadioButton(s_.vsync ? "Unlocked (the display's refresh)" : "Unlocked", &rate, 2);
+        s_.frame_rate = rate == 0 ? 30 : rate == 1 ? 60 : 0;
+        if (s_.frame_rate != 30)
+            ImGui::TextDisabled("Frames between the game's own are interpolated: smoother, a frame later. The game still runs at 30.");
+    }
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
     ImGui::SeparatorText("Refresh rate");
     const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;

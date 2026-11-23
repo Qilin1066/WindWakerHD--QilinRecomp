@@ -4,6 +4,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+- **Frame rates above 30, the game still at its own speed** (`frame_rate = 30 | 60 | unlocked`, the Display page): the frames between the game's own are interpolated. Each game frame is captured as it's drawn (what it read of the game's memory, kept), then drawn again until the next comes, each draw's vertex-shader constants (cameras, models, skeletons) blended with the same draw's in the frame before. The picture is a game frame later; what the game writes into vertex buffers each frame still moves at 30. On the title (GTX 1080 Ti, 200% internal resolution) the game holds its 30 and the window shows 59 to 69 fps; how far above 30 depends on the renderer's speed, about 8 ms a frame there (`docs/graphics.md`). Not yet looked at in play.
+
 ### Changed
 - The renderer draws each frame on a thread of its own while the game goes on with the next (as the console's GPU works beside its CPU), a frame behind at most; GX2DrawDone waits for it.
 - **No dynamic resolution** (the owner's choice): the game's 3D layers render at 1920x1080 always, the console's native size. The game fell to 1280x720 (the title started there, and gameplay drops to it when it measures a frame's GPU time as slow); an instruction patch, applied as the executable is lifted (`recomp/src/patches.cpp`, `docs/runtime.md`), turns its dynamic-resolution flag off. The title now builds 1920x1080 targets and 960x540 light buffers.
