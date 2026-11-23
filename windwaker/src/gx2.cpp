@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -185,6 +186,25 @@ constexpr auto kRefresh = std::chrono::duration_cast<kernel::Clock::duration>(st
 int64_t refresh_at(kernel::Clock::time_point t) { return (t - g_vsync_epoch) / kRefresh; }
 kernel::Clock::time_point refresh_time(int64_t n) { return g_vsync_epoch + kRefresh * n; }
 
+// Swaps and flips as the console has them: a swap is queued, not waited
+// for, and flipped onto the screen at the first refresh at least the swap
+// interval after the last flip (two refreshes for a 30 frames a second
+// game); GX2GetSwapStatus counts the flips done by now. The game paces
+// itself on that (after a swap it waits for refreshes until the flips catch
+// up with the swaps). A swap waits only when two are already queued, as the
+// console's two scan buffers allow.
+std::deque<int64_t> g_queued_flips;  // the refreshes queued swaps flip at (under g_mutex)
+
+// The flips due by now (under g_mutex).
+void catch_up_flips(kernel::Clock::time_point now) {
+    while (!g_queued_flips.empty() && refresh_time(g_queued_flips.front()) <= now) {
+        const auto late = std::chrono::duration_cast<std::chrono::nanoseconds>(now - refresh_time(g_queued_flips.front())).count();
+        g_queued_flips.pop_front();
+        ++g_flips;
+        g_last_flip = calendar_ticks() - static_cast<uint64_t>(late) * kTimerHz / 1'000'000'000;
+    }
+}
+
 // void GX2WaitForVsync(void): until the display's next refresh.
 void GX2WaitForVsync(rt::Cpu&) {
     kernel::Clock::time_point next;
@@ -193,35 +213,49 @@ void GX2WaitForVsync(rt::Cpu&) {
         next = refresh_time(refresh_at(kernel::Clock::now()) + 1);
     }
     kernel::sleep_until(next);
+    const std::lock_guard g(g_mutex);
+    catch_up_flips(kernel::Clock::now());
     g_last_vsync = calendar_ticks();
 }
 
-// void GX2SwapScanBuffers(void): the scan buffers go to the screens. Paced
-// to the swap interval (two refreshes for a 30 frames a second game) as the
-// console's display does it: shown at the first refresh at least that many
-// after the last swap's, not that many after this one is asked for, which
-// would add up to two refreshes' wait to every frame that ran late (and held
-// a game that takes 50 ms a frame at 80).
+// void GX2SwapScanBuffers(void): the scan buffers go to the screens (above).
 void end_frame();
 void GX2SwapScanBuffers(rt::Cpu&) {
+    const auto began = kernel::Clock::now();
     end_frame();
     {  // the GPU's clock to now (the frame is carried out here), never back
         const uint64_t now = system_ticks();
         uint64_t was = g_gpu_clock.load();
         while (was < now && !g_gpu_clock.compare_exchange_weak(was, now)) {}
     }
-    kernel::Clock::time_point shown;
-    {
-        const std::lock_guard g(g_mutex);
-        const int64_t now = refresh_at(kernel::Clock::now());
-        g_flip_refresh = g_flip_refresh < 0 ? now + 1 : std::max(now + 1, g_flip_refresh + int64_t{g_swap_interval});
-        shown = refresh_time(g_flip_refresh);
+    for (;;) {  // both scan buffers queued: until the first flips
+        kernel::Clock::time_point until;
+        {
+            const std::lock_guard g(g_mutex);
+            catch_up_flips(kernel::Clock::now());
+            if (g_queued_flips.size() < 2) {
+                const int64_t now = refresh_at(kernel::Clock::now());
+                g_flip_refresh = g_flip_refresh < 0 ? now + 1 : std::max(now + 1, g_flip_refresh + int64_t{g_swap_interval});
+                g_queued_flips.push_back(g_flip_refresh);
+                ++g_swaps;
+                break;
+            }
+            until = refresh_time(g_queued_flips.front());
+        }
+        kernel::sleep_until(until);
     }
-    kernel::sleep_until(shown);
-    g_last_vsync = calendar_ticks();
-    ++g_swaps;
-    ++g_flips;
-    g_last_flip = calendar_ticks();
+    {  // every 300 swaps: their rate, and how long the game took between them
+        static auto since = kernel::Clock::now();
+        static double busy_ms = 0;
+        static auto last_end = kernel::Clock::now();
+        busy_ms += std::chrono::duration<double, std::milli>(began - last_end).count();
+        last_end = kernel::Clock::now();
+        if (g_swaps % 300 == 0) {
+            const double secs = std::chrono::duration<double>(last_end - since).count();
+            rt::log("GX2: %.1f swaps a second; %.1f ms a frame between swaps on average", 300.0 / secs, busy_ms / 300.0);
+            since = last_end, busy_ms = 0;
+        }
+    }
 }
 
 // void GX2GetSwapStatus(uint32_t* swaps, uint32_t* flips, OSTime* lastFlip, OSTime* lastVsync)
@@ -231,6 +265,8 @@ void GX2GetSwapStatus(rt::Cpu& c) {
         rt::poke32(a, static_cast<uint32_t>(v >> 32));
         rt::poke32(a + 4, static_cast<uint32_t>(v));
     };
+    const std::lock_guard g(g_mutex);
+    catch_up_flips(kernel::Clock::now());
     if (c.r[3]) rt::poke32(c.r[3], g_swaps);
     if (c.r[4]) rt::poke32(c.r[4], g_flips);
     put64(c.r[5], g_last_flip);
@@ -279,10 +315,11 @@ std::vector<Command> g_frame;
 uint64_t g_frames = 0;
 kernel::Clock::time_point g_last_report{};
 
-// The core the calling guest thread runs on (taken before g_mutex: the
-// kernel's lock comes first).
+// The core the calling guest thread runs on. Read without the kernel's
+// lock: a thread's core changes only while it isn't running, and it's
+// running here (the game makes some 30,000 GX2 calls a frame; the lock
+// each time held other threads up).
 size_t calling_core(rt::Cpu& c) {
-    auto lk = kernel::lock();
     const int core = kernel::core_of(kernel::current());
     if (core < 0 || core > 2) rt::fatal(&c, "GX2 called from a thread that holds no core");
     return static_cast<size_t>(core);
@@ -777,7 +814,12 @@ struct GpuThread {
                 next.reset();
                 busy = true;
             }
-            g_renderer(f);
+            // QILIN_SKIP_RENDER=1: frames not drawn, for timing the game's own code.
+            static const bool skip = [] {
+                const char* e = std::getenv("QILIN_SKIP_RENDER");
+                return e && *e && *e != '0';
+            }();
+            if (!skip) g_renderer(f);
             {
                 const std::lock_guard l(m);
                 busy = false;

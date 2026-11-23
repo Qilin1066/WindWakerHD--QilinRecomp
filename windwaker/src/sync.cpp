@@ -6,9 +6,13 @@
 // host, under the scheduler's lock; the guest structure gets its tag and name,
 // and the fields a program might read directly (an event's value, a
 // semaphore's count, a queue's first message and count).
+#include <atomic>
 #include <cstring>
 #include <optional>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "cafe.hpp"
 #include "fs.hpp"
@@ -392,16 +396,53 @@ void OSGetSemaphoreCount(rt::Cpu& c) {
 
 constexpr uint32_t kBlocking = 1, kHighPriority = 2;
 
+// Each queue has a lock of its own: a send or receive with nobody waiting
+// on the queue (the usual case) takes only that, not the scheduler's. One
+// of the game's threads turns its message loop over millions of times a
+// second while it waits for time to pass; on the scheduler's lock that held
+// every other thread up. A thread that has to wait, or wake another, takes
+// the scheduler's lock first, then the queue's; it counts itself in
+// `waiters` (under the queue's lock) before it waits, so a send or receive
+// that sees nobody waiting really has nobody to wake.
 struct Queue {
+    std::mutex m;
     uint32_t messages = 0, size = 0, first = 0, used = 0;
+    uint32_t waiters = 0;  // threads waiting, or about to, on either side
     WaitQueue senders, receivers;
 };
-std::unordered_map<uint32_t, Queue> g_queues;
+// The queues by address: an open-addressed table read without a lock (a
+// queue is never freed, and is in the table before its address is), added
+// to under the scheduler's.
+constexpr size_t kQueueSlots = 8192;
+struct QueueSlot {
+    std::atomic<uint32_t> address{0};
+    std::atomic<Queue*> queue{nullptr};
+};
+QueueSlot g_queue_table[kQueueSlots];
+std::vector<std::unique_ptr<Queue>> g_queue_store;
 
+Queue* find_queue(uint32_t a) {
+    for (size_t i = (a >> 2) % kQueueSlots, n = 0; n < kQueueSlots; i = (i + 1) % kQueueSlots, ++n) {
+        const uint32_t at = g_queue_table[i].address.load(std::memory_order_acquire);
+        if (at == a) return g_queue_table[i].queue.load(std::memory_order_relaxed);
+        if (at == 0) return nullptr;
+    }
+    return nullptr;
+}
+Queue* add_queue(uint32_t a) {  // under the scheduler's lock
+    Queue* q = g_queue_store.emplace_back(std::make_unique<Queue>()).get();
+    for (size_t i = (a >> 2) % kQueueSlots, n = 0; n < kQueueSlots; i = (i + 1) % kQueueSlots, ++n) {
+        if (g_queue_table[i].address.load(std::memory_order_relaxed) != 0) continue;
+        g_queue_table[i].queue.store(q, std::memory_order_relaxed);
+        g_queue_table[i].address.store(a, std::memory_order_release);
+        return q;
+    }
+    rt::fatal(nullptr, "more than %zu message queues", kQueueSlots);
+}
 Queue& queue_at(rt::Cpu& c, uint32_t a, const char* function) {
-    const auto it = g_queues.find(a);
-    if (it == g_queues.end()) rt::fatal(&c, "%s on %08X, which was never initialised", function, a);
-    return it->second;
+    Queue* q = find_queue(a);
+    if (!q) rt::fatal(&c, "%s on %08X, which was never initialised", function, a);
+    return *q;
 }
 void put_indices(uint32_t a, const Queue& q) {
     rt::poke32(a + 0x34, q.first);
@@ -411,33 +452,29 @@ void put_indices(uint32_t a, const Queue& q) {
 void init_queue(rt::Cpu& c, uint32_t name) {
     const uint32_t a = c.r[3];
     auto lk = kernel::lock();
-    Queue& q = g_queues[a];
-    if (!q.senders.empty() || !q.receivers.empty())
+    Queue* q = find_queue(a);
+    if (!q) q = add_queue(a);
+    const std::lock_guard qg(q->m);
+    if (q->waiters || !q->senders.empty() || !q->receivers.empty())
         rt::fatal(&c, "a message queue initialised again at %08X while threads wait on it", a);
-    q.messages = c.r[4];
-    q.size = c.r[5];
-    q.first = q.used = 0;
-    if (q.size && !rt::mapped(q.messages, q.size * 16))
-        rt::fatal(&c, "a message queue at %08X whose %u messages at %08X aren't memory", a, q.size, q.messages);
+    q->messages = c.r[4];
+    q->size = c.r[5];
+    q->first = q->used = 0;
+    if (q->size && !rt::mapped(q->messages, q->size * 16))
+        rt::fatal(&c, "a message queue at %08X whose %u messages at %08X aren't memory", a, q->size, q->messages);
     rt::poke32(a, kQueueTag);
     rt::poke32(a + 4, name);
-    rt::poke32(a + 0x2C, q.messages);
-    rt::poke32(a + 0x30, q.size);
-    put_indices(a, q);
+    rt::poke32(a + 0x2C, q->messages);
+    rt::poke32(a + 0x30, q->size);
+    put_indices(a, *q);
 }
 void OSInitMessageQueue(rt::Cpu& c) { init_queue(c, 0); }
 void OSInitMessageQueueEx(rt::Cpu& c) { init_queue(c, c.r[6]); }
 
-bool send(rt::Cpu& c, bool jam, const char* function) {
-    const uint32_t a = c.r[3], message = c.r[4], flags = c.r[5];
-    auto lk = kernel::lock();
-    Queue& q = queue_at(c, a, function);
-    while (q.used == q.size) {
-        if (!(flags & kBlocking)) return false;
-        kernel::wait(lk, q.senders, function, a);
-    }
+// A message in (under the queue's lock, with room).
+void put_message(uint32_t a, Queue& q, uint32_t message, bool first) {
     uint32_t slot;
-    if (jam || (flags & kHighPriority)) {
+    if (first) {
         q.first = (q.first + q.size - 1) % q.size;
         slot = q.first;
     } else {
@@ -446,6 +483,41 @@ bool send(rt::Cpu& c, bool jam, const char* function) {
     std::memcpy(rt::guest_ptr(q.messages + slot * 16), rt::guest_ptr(message), 16);
     ++q.used;
     put_indices(a, q);
+}
+// The first message out, or only looked at (under the queue's lock, with one).
+void take_message(uint32_t a, Queue& q, uint32_t message, bool peek) {
+    std::memcpy(rt::guest_ptr(message), rt::guest_ptr(q.messages + q.first * 16), 16);
+    if (peek) return;
+    q.first = (q.first + 1) % q.size;
+    --q.used;
+    put_indices(a, q);
+}
+
+bool send(rt::Cpu& c, bool jam, const char* function) {
+    const uint32_t a = c.r[3], message = c.r[4], flags = c.r[5];
+    const bool first = jam || (flags & kHighPriority);
+    Queue& q = queue_at(c, a, function);
+    {  // nobody waiting: the queue's lock alone
+        const std::lock_guard qg(q.m);
+        if (!q.waiters) {
+            if (q.used < q.size) {
+                put_message(a, q, message, first);
+                return true;
+            }
+            if (!(flags & kBlocking)) return false;
+        }
+    }
+    auto lk = kernel::lock();
+    std::unique_lock ql(q.m);
+    while (q.used == q.size) {
+        if (!(flags & kBlocking)) return false;
+        ++q.waiters;
+        ql.unlock();
+        kernel::wait(lk, q.senders, function, a);
+        ql.lock();
+        --q.waiters;
+    }
+    put_message(a, q, message, first);
     kernel::wake_one(q.receivers);
     return true;
 }
@@ -454,19 +526,29 @@ void OSJamMessage(rt::Cpu& c) { c.r[3] = send(c, true, "OSJamMessage"); }
 
 bool receive(rt::Cpu& c, bool peek, const char* function) {
     const uint32_t a = c.r[3], message = c.r[4], flags = c.r[5];
-    auto lk = kernel::lock();
     Queue& q = queue_at(c, a, function);
+    {  // nobody waiting: the queue's lock alone
+        const std::lock_guard qg(q.m);
+        if (!q.waiters) {
+            if (q.used) {
+                take_message(a, q, message, peek);
+                return true;
+            }
+            if (peek || !(flags & kBlocking)) return false;
+        }
+    }
+    auto lk = kernel::lock();
+    std::unique_lock ql(q.m);
     while (q.used == 0) {
         if (peek || !(flags & kBlocking)) return false;
+        ++q.waiters;
+        ql.unlock();
         kernel::wait(lk, q.receivers, function, a);
+        ql.lock();
+        --q.waiters;
     }
-    std::memcpy(rt::guest_ptr(message), rt::guest_ptr(q.messages + q.first * 16), 16);
-    if (!peek) {
-        q.first = (q.first + 1) % q.size;
-        --q.used;
-        put_indices(a, q);
-        kernel::wake_one(q.senders);
-    }
+    take_message(a, q, message, peek);
+    if (!peek) kernel::wake_one(q.senders);
     return true;
 }
 void OSReceiveMessage(rt::Cpu& c) { c.r[3] = receive(c, false, "OSReceiveMessage"); }
@@ -476,14 +558,12 @@ void OSPeekMessage(rt::Cpu& c) { c.r[3] = receive(c, true, "OSPeekMessage"); }
 
 bool post_message(uint32_t a, uint32_t message) {
     auto lk = kernel::lock();
-    const auto it = g_queues.find(a);
-    if (it == g_queues.end()) rt::fatal(nullptr, "a message posted to %08X, which was never initialised as a queue", a);
-    Queue& q = it->second;
-    if (q.used == q.size) return false;
-    std::memcpy(rt::guest_ptr(q.messages + ((q.first + q.used) % q.size) * 16), rt::guest_ptr(message), 16);
-    ++q.used;
-    put_indices(a, q);
-    kernel::wake_one(q.receivers);
+    Queue* q = find_queue(a);
+    if (!q) rt::fatal(nullptr, "a message posted to %08X, which was never initialised as a queue", a);
+    const std::lock_guard qg(q->m);
+    if (q->used == q->size) return false;
+    put_message(a, *q, message, false);
+    kernel::wake_one(q->receivers);
     return true;
 }
 
