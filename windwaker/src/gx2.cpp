@@ -191,10 +191,26 @@ void GX2SetSwapInterval(rt::Cpu& c) {
 }
 
 // The display's refreshes, at 60 Hz from GX2Init: the number of the one
-// at or before `t`, and when refresh `n` happens.
-constexpr auto kRefresh = std::chrono::duration_cast<kernel::Clock::duration>(std::chrono::duration<double>(1.0 / 60.0));
-int64_t refresh_at(kernel::Clock::time_point t) { return (t - g_vsync_epoch) / kRefresh; }
-kernel::Clock::time_point refresh_time(int64_t n) { return g_vsync_epoch + kRefresh * n; }
+// at or before `t`, and when refresh `n` happens. QILIN_FRAME_RATE=n (a
+// multiple of 15, 30 to 240): refreshes at 2n Hz, so the game (swapping every
+// second refresh) is paced to n frames a second. Its logic is a fixed step
+// a frame, so for now it runs n/30 times as fast: for finding what has to be
+// scaled (roadmap step 8).
+kernel::Clock::duration refresh_period() {
+    static const kernel::Clock::duration period = [] {
+        double hz = 60.0;
+        if (const char* e = std::getenv("QILIN_FRAME_RATE"); e && *e) {
+            const unsigned n = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
+            if (n < 30 || n > 240 || n % 15) rt::fatal(nullptr, "QILIN_FRAME_RATE=%s: a multiple of 15 from 30 to 240", e);
+            hz = 2.0 * n;
+            rt::log("GX2: paced to %u frames a second (refreshes at %.0f Hz)", n, hz);
+        }
+        return std::chrono::duration_cast<kernel::Clock::duration>(std::chrono::duration<double>(1.0 / hz));
+    }();
+    return period;
+}
+int64_t refresh_at(kernel::Clock::time_point t) { return (t - g_vsync_epoch) / refresh_period(); }
+kernel::Clock::time_point refresh_time(int64_t n) { return g_vsync_epoch + refresh_period() * n; }
 
 // Swaps and flips as the console has them: a swap is queued, not waited
 // for, and flipped onto the screen at the first refresh at least the swap
