@@ -333,11 +333,6 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (s.anisotropy & (s.anisotropy - 1)) return fail("anisotropy is 1, 2, 4, 8 or 16");
             } else if (name == "vsync") {
                 if (!boolean(s.vsync)) return false;
-            } else if (name == "frame_rate") {
-                if (v == "30") s.frame_rate = 30;
-                else if (v == "60") s.frame_rate = 60;
-                else if (v == "unlocked") s.frame_rate = 0;
-                else return fail("frame_rate is 30, 60 or unlocked");
             } else if (name == "gpu") {
                 s.gpu = value;
             } else if (name == "performance_overlay") {
@@ -357,7 +352,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             } else {
                 return fail("[display] has no '" + name +
                             "' (preset fullscreen monitor scaling smooth look scanlines mask internal_scale msaa fxaa fsr "
-                            "fsr_sharpness shadow_resolution light_resolution texture_lod_bias bloom anisotropy vsync frame_rate gpu "
+                            "fsr_sharpness shadow_resolution light_resolution texture_lod_bias bloom anisotropy vsync gpu "
                             "performance_overlay match_refresh variable_refresh gamepad_screen gamepad_size)");
             }
             continue;
@@ -471,10 +466,6 @@ std::string settings_text(const Settings& s) {
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
         "# vsync: true, no tearing; false, the lowest latency.\n"
         "vsync = " + b(s.vsync) + "\n"
-        "# Frames a second: 30 (the console's), 60, or unlocked (the display's refresh with vsync, else as many\n"
-        "# as the GPU makes). Above 30 the frames between the game's own are interpolated (smoother, a frame\n"
-        "# later); the game itself still runs at 30, at its own speed.\n"
-        "frame_rate = " + (s.frame_rate ? std::to_string(s.frame_rate) : std::string("unlocked")) + "\n"
         "# The graphics device, by name (empty: the best one).\n"
         "gpu = " + s.gpu + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"

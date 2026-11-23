@@ -38,7 +38,6 @@ public:
         float light = 1.0f;       // the light and ambient-occlusion buffers', times `scale`
         float lod_bias = 0.0f;    // added to the game's compressed textures' LOD bias
         float bloom = 1.0f;       // the bloom's strength, times the game's
-        unsigned frame_rate = 30; // pictures a second: 30 (the game's own), 60, or 0 (as many as are shown); above 30, interpolated
         bool operator==(const Options&) const = default;
     };
     void set_options(const Options& o);
@@ -48,25 +47,15 @@ public:
     // made if it isn't there. For bug reports: F9.
     void dump_next(const std::filesystem::path& folder);
 
-    // Carry out a game frame (on the GPU thread, gx2.cpp).
-    void render(gx2::Frame&& frame);
-
-    // Interpolating (frame_rate above 30): make a picture between the last
-    // two game frames, if one is due (the last one shown, the frame rate
-    // allowing). 1: one was made; 2: not yet (try again soon); 0: none until
-    // the next game frame. On the GPU thread, between game frames.
-    int render_between();
-
-    // The window has shown picture `picture` (Pictures::frame): the next
-    // one between game frames can be made.
-    void shown(uint64_t picture);
+    // Carry out a frame (on the program's thread).
+    void render(const gx2::Frame& frame);
 
     // The television's and the GamePad's pictures as of the last frame
     // drawn (for Display::present_image/present_images), and its number;
     // 0 before the first.
     struct Pictures {
         qilin::host::Display::Drawn tv, drc;
-        uint64_t frame = 0;  // counts the pictures made (game frames and, interpolating, those between)
+        uint64_t frame = 0;
         uint64_t draws = 0;  // draws carried out in it
     };
     Pictures latest() const;

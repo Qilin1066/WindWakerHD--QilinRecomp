@@ -91,10 +91,6 @@ struct Settings {
     unsigned bloom = 100;             // the bloom's strength, percent of the game's: 0-150
     unsigned anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
-    // Frames a second: 30 (the console's), 60, or 0 for as many as the display
-    // shows (vsync) or the GPU makes. Above 30, frames between the game's own
-    // are interpolated: the game still runs at 30 (renderer.cpp).
-    unsigned frame_rate = 30;
     std::string gpu;                  // the graphics device's name (empty: the best one)
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)
     bool match_refresh = true;        // fullscreen: a refresh that's a multiple of 60 Hz when the desktop's isn't
