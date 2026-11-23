@@ -179,7 +179,16 @@ void GX2SetDRCScale(rt::Cpu& c) {
 
 // ---------------------------------------------------------------- swapping and pacing
 
-void GX2SetSwapInterval(rt::Cpu& c) { g_swap_interval = std::max<uint32_t>(c.r[3], 1); }
+// QILIN_SWAP_INTERVAL=n: the game's own (two for this game) overridden, for
+// finding out how its logic keeps time.
+void GX2SetSwapInterval(rt::Cpu& c) {
+    static const uint32_t forced = [] {
+        const char* e = std::getenv("QILIN_SWAP_INTERVAL");
+        return e && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
+    }();
+    g_swap_interval = forced ? forced : std::max<uint32_t>(c.r[3], 1);
+    if (forced) rt::log("GX2: swap interval %u (the game asked for %u)", forced, c.r[3]);
+}
 
 // The display's refreshes, at 60 Hz from GX2Init: the number of the one
 // at or before `t`, and when refresh `n` happens.
