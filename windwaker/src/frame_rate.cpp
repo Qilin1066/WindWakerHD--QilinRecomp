@@ -1,6 +1,6 @@
 // The true unlocked frame rate (docs/frame-loop.md, roadmap step 8): the
-// game's functions overridden to step its continuous state by the frame's
-// share of a 30 Hz step. Written for one build of the executable (its
+// game's logic run on every rendered frame, its systems changed to move
+// things on by the frame's share of a 30 Hz step. Written for one build of the executable (its
 // SHA-256 below): the overrides go in only for it.
 //
 // QILIN_FRAME_PROFILE=1: each of the frame's subsystem calls (the HD frame
@@ -107,192 +107,16 @@ void measure_all(std::index_sequence<I...>) {
     (rt::override_function(g_measured[I].address, &measured<I>), ...);
 }
 
-// ---------------------------------------------------------------- particles (JParticle)
-
-// Between whole steps each live particle is shown at its state a fraction P
-// of the way into the next step: computed from its state after the last
-// step with the game's own equations, the step scaled by P (age + P,
-// velocity + acceleration P then drag to the power P, position + velocity
-// P, rotation + speed P), the fields' force taken as the last step's. The
-// whole step puts the state after the last step back first and runs the
-// game's own code, so the game's logic is exactly as on the console. Start
-// delays, children, deaths and the per-particle callbacks and processes
-// stay on whole steps. docs/frame-loop.md has the layouts.
-constexpr uint32_t kEmitterManagerCalc = 0x02821F3C;  // (manager, group): every emitter in a group
-constexpr uint32_t kParticlesCalc = 0x02820498, kChildrenCalc = 0x028205D4;  // an emitter's particles, its children
-constexpr uint32_t kEmitterWork = 0x104B5748;  // the emitter being calculated: +236 its scale
-
 float peekf(uint32_t a) { return std::bit_cast<float>(rt::peek32(a)); }
 void pokef(uint32_t a, float v) { rt::poke32(a, std::bit_cast<uint32_t>(v)); }
 
-struct Stepped {
-    uint32_t emitter;
-    bool children;
-    float scale[3];
-};
-struct Particle {
-    uint32_t at;
-    bool child;
-    float scale[3];
-    uint32_t words[12];   // +28: local position, global position, velocity, base velocity
-    uint32_t age, ratio;  // +120, +128
-    uint16_t rotation;    // +192
-};
-std::mutex g_particles_mutex;
-std::vector<std::pair<uint32_t, uint32_t>> g_groups;  // calculated in the last whole step
-std::vector<Stepped> g_stepped;
-std::vector<Particle> g_particles;  // as after the last whole step
-bool g_particles_taken = false;
-std::atomic<uint64_t> g_particles_shown{0};
+// ---------------------------------------------------------------- finding what a frame moves on
 
-bool g_in_step = false;  // the game's step is running (not a frame between steps)
-
-// The play scene's draw method (fn_025AF860), which runs much of the
-// game's logic besides (collision, events, the environment's timers, the
-// particles): a whole step's work, so on the frames between steps it
-// isn't run.
-constexpr uint32_t kSceneDraw = 0x025AF860;
-std::atomic<uint64_t> g_scene_draws{0}, g_scene_skipped{0};
-uint32_t game_info(rt::Cpu& c) {  // fn_025200D8: the game's global state
-    rt::call(c, 0x025200D8);
-    return c.r[3];
-}
-bool scene_draw(rt::Cpu& c) {
-    if (!g_in_step) {
-        // Only its drawing half (from 025B01DC): the lights, the layers'
-        // processes drawn, and the draw lists set.
-        ++g_scene_skipped;
-        c.r[3] = 0x1047C89C;
-        rt::call(c, 0x025AF6F8);
-        c.r[3] = game_info(c) + 20940;
-        rt::call(c, 0x025C4324);
-        rt::call(c, 0x025DA76C);
-        for (uint32_t layer = c.r[3]; layer;) {
-            c.r[3] = rt::peek32(layer + 12);
-            rt::call(c, 0x025DF8C4);
-            c.r[3] = layer;
-            rt::call(c, 0x025DA790);
-            layer = c.r[3];
-        }
-        rt::call(c, 0x025986A4);
-        if (c.r[3] == 0) {
-            c.r[3] = rt::peek32(rt::peek32(game_info(c) + 23216) + 304);
-            rt::call(c, 0x025A4944);
-            for (uint32_t f : {0x02524CB4u, 0x02524DB4u, 0x02524EB4u, 0x02524FB4u, 0x025250B4u}) {
-                c.r[3] = game_info(c) + 4768;
-                rt::call(c, f);
-            }
-            c.r[3] = game_info(c) + 9892;
-            rt::call(c, 0x025187A0);
-            rt::call(c, 0x025BED4C);
-            c.r[3] = game_info(c) + 22532;
-            rt::call(c, 0x024EDDFC);
-        }
-        c.r[3] = 1;
-        return true;
-    }
-    ++g_scene_draws;
-    rt::call_original(c, kSceneDraw);
-    return true;
-}
-
-bool emitter_manager_calc(rt::Cpu& c) {
-    // Called from the play scene's draw (fn_025A8138 and its neighbours):
-    // only ever in a whole step.
-    if (!g_in_step) return true;
-    const uint32_t manager = c.r[3], group = c.r[4];
-    rt::call_original(c, kEmitterManagerCalc);
-    const std::lock_guard g(g_particles_mutex);
-    if (std::find(g_groups.begin(), g_groups.end(), std::pair{manager, group}) == g_groups.end()) g_groups.emplace_back(manager, group);
-    return true;
-}
-template <bool Children>
-bool particles_calc(rt::Cpu& c) {
-    const Stepped st{c.r[3], Children, {peekf(kEmitterWork + 236), peekf(kEmitterWork + 240), peekf(kEmitterWork + 244)}};
-    rt::call_original(c, Children ? kChildrenCalc : kParticlesCalc);
-    const std::lock_guard g(g_particles_mutex);
-    g_stepped.push_back(st);
-    return true;
-}
-
-// Each node of the game's lists: +0 the object, +12 the next node.
-template <class F>
-void each_in_list(uint32_t node, F&& f) {
-    for (unsigned n = 0; node && n < (1u << 20); ++n, node = rt::peek32(node + 12)) f(rt::peek32(node));
-}
-
-// The particles as the last whole step left them, the first frame after it.
-void take_particles() {
-    g_particles.clear();
-    std::unordered_set<uint32_t> live;
-    for (auto [manager, group] : g_groups) each_in_list(rt::peek32(manager + 80 + group * 12), [&](uint32_t e) { live.insert(e); });
-    for (const Stepped& st : g_stepped) {
-        if (!live.contains(st.emitter)) continue;  // deleted later in the step
-        each_in_list(rt::peek32(st.emitter + (st.children ? 440 : 428)), [&](uint32_t p) {
-            if (rt::peek8(p + 268) != 0 || (rt::peek32(p + 204) & 0x82) != 0) return;  // waiting to start, or ending
-            Particle x{};
-            x.at = p;
-            x.child = st.children;
-            for (unsigned k = 0; k < 3; ++k) x.scale[k] = st.scale[k];
-            for (unsigned i = 0; i < 12; ++i) x.words[i] = rt::peek32(p + 28 + 4 * i);
-            x.age = rt::peek32(p + 120);
-            x.ratio = rt::peek32(p + 128);
-            x.rotation = rt::peek16(p + 192);
-            g_particles.push_back(x);
-        });
-    }
-}
-
-void restore_particles() {
-    for (const Particle& x : g_particles) {
-        for (unsigned i = 0; i < 12; ++i) rt::poke32(x.at + 28 + 4 * i, x.words[i]);
-        rt::poke32(x.at + 120, x.age);
-        rt::poke32(x.at + 128, x.ratio);
-        rt::poke16(x.at + 192, x.rotation);
-    }
-}
-
-void show_particles(double progress) {
-    const float t = static_cast<float>(progress);
-    for (const Particle& x : g_particles) {
-        const uint32_t p = x.at;
-        auto word = [&](unsigned offset) { return std::bit_cast<float>(x.words[(offset - 28) / 4]); };
-        const float age_was = std::bit_cast<float>(x.age);
-        const float age = std::max(0.0f, age_was + t), life = peekf(p + 124);
-        pokef(p + 120, age);
-        pokef(p + 128, age >= life ? 1.0f : age / life);
-        // A child's velocity is stepped once it's a whole step old (fn_028205D4).
-        const bool moves = !x.child || static_cast<int>(age_was + 1.0f) != 0;
-        const float drag = peekf(p + 112), moment = peekf(p + 116) * peekf(p + 136);
-        const float dragged = drag > 0.0f ? std::pow(drag, t) : 1.0f + (drag - 1.0f) * t;
-        for (unsigned k = 0; k < 3; ++k) {
-            float velocity = word(52 + 4 * k);
-            if (moves) {
-                const float base = (word(64 + 4 * k) + peekf(p + 76 + 4 * k) * t) * dragged;
-                pokef(p + 64 + 4 * k, base);
-                velocity = (base + peekf(p + 88 + 4 * k)) * moment;
-                pokef(p + 52 + 4 * k, velocity);
-            }
-            // Moved from where the step left it (its base can be rewritten after
-            // the step, as a particle ends: rebuilt from that, it would jump).
-            const float moved = velocity * t;
-            pokef(p + 28 + 4 * k, word(28 + 4 * k) + moved);
-            pokef(p + 40 + 4 * k, std::fma(moved, x.scale[k], word(40 + 4 * k)));
-        }
-        const int speed = static_cast<int16_t>(rt::peek16(p + 194));
-        rt::poke16(p + 192, static_cast<uint16_t>(x.rotation + std::lround(speed * progress)));
-    }
-    g_particles_shown += g_particles.size();
-}
-
-// ---------------------------------------------------------------- finding what draws step
-
-// QILIN_FIND_BETWEEN=n: the guest's memory kept before the n-th frame
-// between steps (after the particles are shown) and compared after it: what
-// changed was changed by the draw half or the rest of the HD frame, which
-// run every rendered frame, so anything there that is the game's state
-// moving on runs too fast. Logged: the changed words by 64 KiB block, and
-// floats that moved by a neighbour's value and words that went up by one.
+// QILIN_FIND_BETWEEN=n: the guest's memory kept before the n-th frame's
+// logic and compared after it: what a frame moves on. Logged: the changed
+// words by 64 KiB block, and floats that moved by a neighbour's value and
+// words that went up by one (a system that steps by a fixed amount a frame
+// is still to be scaled).
 struct Kept {
     uint32_t start;
     std::vector<uint32_t> words;
@@ -356,268 +180,200 @@ void compare_memory(const char* what) {
     rt::log("%s", sample.c_str());
 }
 
-// ---------------------------------------------------------------- models
+// ---------------------------------------------------------------- the time scale
 
-// Every model is calculated (fn_027F561C: its joints placed and animated
-// from its placement, a 3x4 matrix at +200, and its animations' frames) on
-// every rendered frame, in the draw half, from state the step sets. Between
-// steps each model's placement is moved on by P of the last step's change
-// (rotation and translation), the game's own code calculates the model from
-// that, and the step's own placement is put back.
-constexpr uint32_t kModelCalc = 0x027F561C;
-constexpr uint32_t kPlacement = 200;  // a model's placement: 3x4, rows
-struct Placement {
-    uint64_t step = 0;  // the whole step that recorded cur
-    bool has_prev = false, steady = false;  // steady: the last step's change in line with the one before
-    float cur[12], prev[12];
+// The game's logic runs whole on every rendered frame; s, the real time
+// since the frame before in 30 Hz steps (at most one: below 30 frames a
+// second the game slows, as on the console), is the share of the game's
+// 30 Hz step that frame stands for. Each of the game's systems that moves
+// something on by a fixed amount a step is changed to move it on by that
+// amount times s (below), so the game keeps its speed whatever the frame
+// rate. A system not changed yet runs as many times too fast as there are
+// frames for each of the console's.
+double g_step = 1.0;  // s
+std::chrono::steady_clock::time_point g_last_frame{};
+std::atomic<uint64_t> g_frames{0};
+// Things the game counts in whole steps (delays, emissions, children)
+// happen on ticks: the frames where game time passes a whole 30 Hz step, as
+// often as on the console.
+double g_tick_time = 0.0;
+bool g_tick = true;
+
+// ---------------------------------------------------------------- animation
+
+// Every animation advances through its frame controller's update
+// (fn_027F3884; J3DFrameCtrl::update's work in this build's own field
+// order): +0 the rate, +4 the frame (frame += rate, then the play mode at
+// +14: held, looped, back and forth...), +8 and +10 the start and the end,
+// +15 its state. The update is given the rate times s. The scaled rate is
+// left in the controller for the rest of the frame, as the game's checks
+// for an animation passing a frame (to start a sound, an effect) go back by
+// the rate; the controller's own rate is remembered so it isn't scaled
+// twice, and taken afresh when the game sets another.
+constexpr uint32_t kFrameCtrlUpdate = 0x027F3884;
+struct Rate {
+    uint32_t scaled_bits;  // what was left in the controller
+    float own;             // the game's rate
 };
+std::unordered_map<uint32_t, Rate> g_rates;
+std::mutex g_rates_mutex;
+std::atomic<uint64_t> g_animations{0};
 
-// A change in line with the one before: no sudden jump (a cut, a placement
-// set afresh), where the last step says nothing of the next.
-bool in_line(const float* before, const float* last, const float* now, int stride) {
-    float a2 = 0, b2 = 0;
-    for (int k = 0; k < 3; ++k) {
-        const float a = last[k * stride] - before[k * stride], b = now[k * stride] - last[k * stride];
-        a2 += a * a, b2 += b * b;
+bool frame_ctrl_update(rt::Cpu& c) {
+    const uint32_t ctrl = c.r[3];
+    const uint32_t bits = rt::peek32(ctrl);
+    float own = std::bit_cast<float>(bits);
+    {
+        const std::lock_guard g(g_rates_mutex);
+        const auto it = g_rates.find(ctrl);
+        if (it != g_rates.end() && it->second.scaled_bits == bits) own = it->second.own;  // ours: the game's own is remembered
+        const float scaled = own * static_cast<float>(g_step);
+        pokef(ctrl, scaled);
+        g_rates[ctrl] = {std::bit_cast<uint32_t>(scaled), own};
     }
-    return std::sqrt(b2) <= 4.0f * std::sqrt(a2) + 20.0f;
-}
-std::unordered_map<uint32_t, Placement> g_placements;
-std::mutex g_placements_mutex;
-std::atomic<uint64_t> g_models_moved{0}, g_models_still{0};
-double g_progress = 0;  // P on a frame between steps
-std::atomic<uint64_t> g_camera_moved{0};
-bool g_between_frame = false;
-uint64_t g_step_number = 0;
-struct PlacementCheck {
-    double moved = 0, missed = 0;
-    uint64_t n = 0;
-} g_placement_check;
-
-// The placement P of the way on from cur along cur - prev: the translation
-// straight on, the rotation and scale columns on and then made orthogonal
-// again with their lengths kept. Teleports (more than 3000 units or a
-// quarter turn in a step) aren't moved.
-bool moved_on(const Placement& x, double progress, float out[12]) {
-    const float t = static_cast<float>(progress);
-    float d2 = 0;
-    for (int r = 0; r < 3; ++r) d2 += (x.cur[r * 4 + 3] - x.prev[r * 4 + 3]) * (x.cur[r * 4 + 3] - x.prev[r * 4 + 3]);
-    if (d2 > 3000.0f * 3000.0f) return false;
-    float col[3][3], length[3];
-    for (int j = 0; j < 3; ++j) {
-        float a2 = 0, b2 = 0, ab = 0;
-        for (int r = 0; r < 3; ++r) {
-            const float a = x.prev[r * 4 + j], b = x.cur[r * 4 + j];
-            a2 += a * a, b2 += b * b, ab += a * b;
-            col[j][r] = b + (b - a) * t;
-        }
-        if (a2 <= 0 || b2 <= 0 || ab < 0.7f * std::sqrt(a2 * b2)) return false;
-        length[j] = std::sqrt(b2);
-    }
-    // Gram-Schmidt on the columns, then each back to its length.
-    auto dot = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
-    auto unit = [&](float* v) {
-        const float l = std::sqrt(dot(v, v));
-        if (l > 0) v[0] /= l, v[1] /= l, v[2] /= l;
-        return l > 0;
-    };
-    if (!unit(col[0])) return false;
-    for (int k = 0; k < 3; ++k) col[1][k] -= dot(col[0], col[1]) * col[0][k];
-    if (!unit(col[1])) return false;
-    const float d0 = dot(col[0], col[2]), d1 = dot(col[1], col[2]);
-    for (int k = 0; k < 3; ++k) col[2][k] -= d0 * col[0][k] + d1 * col[1][k];
-    if (!unit(col[2])) return false;
-    for (int j = 0; j < 3; ++j)
-        for (int r = 0; r < 3; ++r) out[r * 4 + j] = col[j][r] * length[j];
-    for (int r = 0; r < 3; ++r) out[r * 4 + 3] = x.cur[r * 4 + 3] + (x.cur[r * 4 + 3] - x.prev[r * 4 + 3]) * t;
+    ++g_animations;
+    rt::call_original(c, kFrameCtrlUpdate);
     return true;
 }
 
-// A model's animations (each joint's animation object, from the model's data
-// +172: a count at +4, 28-byte entries from +8, the object at +20). The
-// ones calculated by fn_027F4490, fn_025E49D0 or fn_025E5BF8 keep a frame
-// control: +8 the frame, +12 the start, +16 the end, +20 the rate, +24 how
-// it wraps (fn_027DB2A8 loops, fn_027DB360 holds at the end), +44 a copy of
-// the frame. Between steps each is given its frame P of a step on, wrapped
-// by its own function, for the calculation, and has the step's put back.
-constexpr uint32_t kAnimCalcs[] = {0x027F4490, 0x025E49D0, 0x025E5BF8};
-constexpr uint32_t kWrapLoop = 0x027DB2A8, kWrapHold = 0x027DB360;
-struct Frame {
-    uint32_t anim, frame, copy;
-};
-std::atomic<uint64_t> g_anims_moved{0};
+// ---------------------------------------------------------------- particles (JParticle)
 
-void move_animations(rt::Cpu& c, uint32_t model, double progress, std::vector<Frame>& kept) {
-    const uint32_t data = rt::peek32(model + 172);
-    if (!data || !rt::mapped(data, 12)) return;
-    const uint32_t count = rt::peek32(data + 4), table = rt::peek32(data + 8);
-    if (count == 0 || count > 1024 || !rt::mapped(table, count * 28)) return;
-    // The registers the call to the model's calculation needs, kept across
-    // the wrap functions' calls.
-    uint32_t r[13];
-    double f[14];
-    std::memcpy(r, c.r, sizeof r);
-    std::memcpy(f, c.ps0, sizeof f);
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t anim = rt::peek32(table + i * 28 + 20);
-        if (!anim || !rt::mapped(anim, 48)) continue;
-        if (std::any_of(kept.begin(), kept.end(), [&](const Frame& k) { return k.anim == anim; })) continue;
-        const uint32_t calc = rt::peek32(rt::peek32(anim) + 36);
-        if (std::find(std::begin(kAnimCalcs), std::end(kAnimCalcs), calc) == std::end(kAnimCalcs)) continue;
-        const uint32_t wrap = rt::peek32(anim + 24);
-        const float rate = peekf(anim + 20);
-        if ((wrap != kWrapLoop && wrap != kWrapHold) || rate == 0.0f || !std::isfinite(rate)) continue;
-        kept.push_back({anim, rt::peek32(anim + 8), rt::peek32(anim + 44)});
-        c.ps0[1] = double(peekf(anim + 8) + rate * static_cast<float>(progress));
-        c.ps0[2] = double(peekf(anim + 12));
-        c.ps0[3] = double(peekf(anim + 16));
-        rt::call(c, wrap);
-        const float frame = static_cast<float>(c.ps0[1]);
-        pokef(anim + 8, frame);
-        pokef(anim + 44, frame);
-        ++g_anims_moved;
+// A particle (docs/frame-loop.md has the layout): +16 its base, +28 its
+// local position, +40 its global one, +52 its velocity, +64 its base
+// velocity, +76 its acceleration, +88 the fields' velocity this step, +100
+// the fields' velocity kept, +112 drag, +116 and +136 its moment, +120 its
+// age, +124 its life, +128 age over life, +192 its rotation and +194 the
+// rotation's speed (16-bit), +204 flags, +268 its start delay. The game's
+// age, velocity and position steps are replaced by the same arithmetic
+// scaled by s. The emitter's step (delays, emission, children, callbacks
+// and processes) runs on ticks; on the frames between, its particles move.
+constexpr uint32_t kAgeStep = 0x02826F80, kVelocityStep = 0x02826FE0, kPositionStep = 0x0282711C;
+constexpr uint32_t kFieldsCalc = 0x02824BA8, kEmitterCalc = 0x02820700, kEmitterSetUp = 0x0281FCEC;
+constexpr uint32_t kProcesses = 0x0282E57C, kChildProcesses = 0x0282E610;
+constexpr uint32_t kWork = 0x104B5748;  // the emitter being calculated: +4 it, +224 its position, +236 its scale
+constexpr uint32_t kOne = 0x101712B8, kZero = 0x10171278;  // the game's 1.0 and 0.0
+std::atomic<uint64_t> g_particles{0};
+
+bool age_step(rt::Cpu& c) {
+    const uint32_t p = c.r[3];
+    float age = peekf(p + 120) + peekf(kOne) * static_cast<float>(g_step);
+    if (age < peekf(kZero)) age = peekf(kZero);
+    uint32_t flags = rt::peek32(p + 204) & ~1u;
+    rt::poke32(p + 204, flags);
+    pokef(p + 120, age);
+    const float life = peekf(p + 124);
+    if (!(age < life)) {
+        pokef(p + 128, peekf(kOne));
+        rt::poke32(p + 204, flags | 2);
+    } else {
+        pokef(p + 128, age / life);
     }
-    std::memcpy(c.r, r, sizeof r);
-    std::memcpy(c.ps0, f, sizeof f);
+    ++g_particles;
+    return true;
 }
 
-bool model_calc(rt::Cpu& c) {
-    const uint32_t model = c.r[3], at = model + kPlacement;
-    float now[12];
-    for (int i = 0; i < 12; ++i) now[i] = peekf(at + 4 * i);
-    if (!g_between_frame) {
-        const std::lock_guard g(g_placements_mutex);
-        Placement& x = g_placements[model];
-        if (x.step != g_step_number) {  // the first calculation this step: the step's placement
-            const bool follows = x.step + 1 == g_step_number && x.step != 0;
-            if (follows && x.has_prev) {  // how far one whole step on lands from the step's own
-                double d2 = 0, e2 = 0;
-                for (int r = 0; r < 3; ++r) {
-                    const double was = x.cur[r * 4 + 3], guess = 2.0 * x.cur[r * 4 + 3] - x.prev[r * 4 + 3], real = now[r * 4 + 3];
-                    d2 += (real - was) * (real - was), e2 += (real - guess) * (real - guess);
-                }
-                if (d2 > 1e-6) g_placement_check.moved += std::sqrt(d2), g_placement_check.missed += std::sqrt(e2), ++g_placement_check.n;
-            }
-            x.steady = follows && x.has_prev && in_line(x.prev + 3, x.cur + 3, now + 3, 4);
-            if (follows) std::memcpy(x.prev, x.cur, sizeof x.cur);
-            x.has_prev = follows;
-            std::memcpy(x.cur, now, sizeof now);
-            x.step = g_step_number;
+bool velocity_step(rt::Cpu& c) {
+    const uint32_t p = c.r[3];
+    const float t = static_cast<float>(g_step);
+    for (int k = 0; k < 3; ++k) pokef(p + 88 + 4 * k, peekf(kZero));
+    if (rt::peek32(p + 204) & 0x20)  // following its emitter
+        for (int k = 0; k < 3; ++k) pokef(p + 16 + 4 * k, peekf(kWork + 224 + 4 * k));
+    for (int k = 0; k < 3; ++k) pokef(p + 64 + 4 * k, peekf(p + 64 + 4 * k) + peekf(p + 76 + 4 * k) * t);
+    if (!(rt::peek32(p + 204) & 0x40)) {
+        // The fields: what they add to the kept velocity is scaled by s.
+        float kept[3];
+        for (int k = 0; k < 3; ++k) kept[k] = peekf(p + 100 + 4 * k);
+        const uint32_t r31 = c.r[31];
+        c.r[3] = rt::peek32(kWork + 4) + 412;
+        c.r[4] = p;
+        rt::call(c, kFieldsCalc);
+        c.r[31] = r31;
+        for (int k = 0; k < 3; ++k) {
+            pokef(p + 100 + 4 * k, kept[k] + (peekf(p + 100 + 4 * k) - kept[k]) * t);
+            pokef(p + 88 + 4 * k, peekf(p + 88 + 4 * k) * t);
         }
-        rt::call_original(c, kModelCalc);
+    }
+    const float drag = peekf(p + 112), dragged = drag > 0.0f ? std::pow(drag, t) : 1.0f + (drag - 1.0f) * t;
+    const float moment = peekf(p + 116) * peekf(p + 136);
+    for (int k = 0; k < 3; ++k) {
+        const float base = peekf(p + 64 + 4 * k) * dragged;
+        pokef(p + 64 + 4 * k, base);
+        const float fields = peekf(p + 88 + 4 * k) + peekf(p + 100 + 4 * k);
+        pokef(p + 88 + 4 * k, fields);
+        pokef(p + 52 + 4 * k, (base + fields) * moment);
+    }
+    return true;
+}
+
+bool position_step(rt::Cpu& c) {
+    const uint32_t p = c.r[3];
+    const float t = static_cast<float>(g_step);
+    for (int k = 0; k < 3; ++k) {
+        const float local = peekf(p + 28 + 4 * k) + peekf(p + 52 + 4 * k) * t;
+        pokef(p + 28 + 4 * k, local);
+        pokef(p + 40 + 4 * k, std::fma(local, peekf(kWork + 236 + 4 * k), peekf(p + 16 + 4 * k)));
+    }
+    return true;
+}
+
+// Rotation: +192 += +194 a step, here times s, the fraction kept per particle.
+std::unordered_map<uint32_t, float> g_turns;
+void turn(uint32_t p, uint16_t before) {
+    const int speed = static_cast<int16_t>(rt::peek16(p + 194));
+    float& part = g_turns[p];
+    const float want = static_cast<float>(speed) * static_cast<float>(g_step) + part;
+    const int whole = static_cast<int>(std::floor(want));
+    part = want - static_cast<float>(whole);
+    rt::poke16(p + 192, static_cast<uint16_t>(before + whole));
+}
+template <uint32_t Address>
+bool processes(rt::Cpu& c) {
+    const uint32_t p = c.r[4];
+    const uint16_t before = rt::peek16(p + 192);
+    rt::call_original(c, Address);
+    turn(p, before);
+    return true;
+}
+
+// Each node of the game's lists: +0 the object, +12 the next node.
+template <class F>
+void each_in_list(uint32_t node, F&& f) {
+    for (unsigned n = 0; node && n < (1u << 20); ++n, node = rt::peek32(node + 12)) f(rt::peek32(node));
+}
+
+bool emitter_calc(rt::Cpu& c) {
+    if (g_tick) {
+        rt::call_original(c, kEmitterCalc);
         return true;
     }
-    float shown[12];
-    bool move = false;
-    {
-        const std::lock_guard g(g_placements_mutex);
-        const auto it = g_placements.find(model);
-        // Moved only while it stands where the step left it (a placement
-        // set afresh on this frame by the caller is that too).
-        move = it != g_placements.end() && it->second.step == g_step_number && it->second.has_prev && it->second.steady &&
-               std::memcmp(now, it->second.cur, sizeof now) == 0 && moved_on(it->second, g_progress, shown);
-    }
-    thread_local std::vector<Frame> frames;
-    frames.clear();
-    move_animations(c, model, g_progress, frames);
-    if (move) {
-        ++g_models_moved;
-        for (int i = 0; i < 12; ++i) pokef(at + 4 * i, shown[i]);
-    } else {
-        ++g_models_still;
-    }
-    rt::call_original(c, kModelCalc);
-    if (move)
-        for (int i = 0; i < 12; ++i) pokef(at + 4 * i, now[i]);
-    for (const Frame& k : frames) rt::poke32(k.anim + 8, k.frame), rt::poke32(k.anim + 44, k.copy);
-    return true;
-}
-
-// ---------------------------------------------------------------- the camera
-
-// The camera (the game's state +0x5AF8) looks from its eye at its centre
-// with its up (+0xDC: nine floats), from which its draw makes the view on
-// every rendered frame. Between steps they're moved on by P of the last
-// step's change and put back after the draw half.
-constexpr uint32_t kCameraInInfo = 0x5AF8, kLookAt = 0xDC;
-struct LookAt {
-    uint32_t camera = 0;
-    uint64_t step = 0;
-    bool has_prev = false, steady = false;
-    float cur[9], prev[9];
-} g_look;
-struct LookCheck {
-    double moved = 0, missed = 0;
-    uint64_t n = 0;
-} g_look_check;
-
-uint32_t camera_now(rt::Cpu& c) {
-    const uint32_t camera = rt::peek32(game_info(c) + kCameraInInfo);
-    return camera >= 0x10000000 && camera < 0x60000000 && rt::mapped(camera, 0x200) ? camera : 0;
-}
-// After a whole step: the step's eye, centre and up.
-void record_look(rt::Cpu& c) {
-    const uint32_t camera = camera_now(c);
-    float now[9];
-    if (camera)
-        for (int i = 0; i < 9; ++i) now[i] = peekf(camera + kLookAt + 4 * i);
-    const bool follows = camera && camera == g_look.camera && g_look.step + 1 == g_step_number;
-    if (follows && g_look.has_prev) {
-        double d2 = 0, e2 = 0;
-        for (int i = 0; i < 3; ++i) {
-            const double was = g_look.cur[i], guess = 2.0 * g_look.cur[i] - g_look.prev[i], real = now[i];
-            d2 += (real - was) * (real - was), e2 += (real - guess) * (real - guess);
+    // Between ticks: the emitter's particles and children move on.
+    const uint32_t emitter = c.r[3];
+    if ((rt::peek32(emitter + 596) & 2) || rt::peek8(emitter + 980) || rt::peek8(emitter + 981)) return true;  // stopped or waiting
+    rt::call(c, kEmitterSetUp);  // the work area: this emitter's position and scale
+    for (const uint32_t list : {428u, 440u}) {
+        const bool children = list == 440;
+        std::vector<uint32_t> ps;
+        each_in_list(rt::peek32(emitter + list), [&](uint32_t p) { ps.push_back(p); });
+        for (const uint32_t p : ps) {
+            if (rt::peek8(p + 268) != 0 || (rt::peek32(p + 204) & 0x82)) continue;  // waiting to start, or ending
+            c.r[3] = p;
+            age_step(c);
+            if (rt::peek32(p + 204) & 0x80) continue;
+            if (!children || static_cast<int>(peekf(p + 120)) != 0) {
+                c.r[3] = p;
+                velocity_step(c);
+            }
+            c.r[3] = p;
+            position_step(c);
+            turn(p, rt::peek16(p + 192));
         }
-        if (d2 > 1e-6) g_look_check.moved += std::sqrt(d2), g_look_check.missed += std::sqrt(e2), ++g_look_check.n;
     }
-    g_look.steady = follows && g_look.has_prev && in_line(g_look.prev, g_look.cur, now, 1) && in_line(g_look.prev + 3, g_look.cur + 3, now + 3, 1);
-    if (follows) std::memcpy(g_look.prev, g_look.cur, sizeof g_look.cur);
-    g_look.has_prev = follows;
-    if (camera) std::memcpy(g_look.cur, now, sizeof now);
-    g_look.camera = camera;
-    g_look.step = g_step_number;
-}
-// A frame between steps: the eye, centre and up moved on (true: put back after).
-bool move_look(rt::Cpu& c, double progress) {
-    const uint32_t camera = camera_now(c);
-    if (!camera || camera != g_look.camera || !g_look.has_prev || !g_look.steady || g_look.step != g_step_number) return false;
-    float now[9];
-    for (int i = 0; i < 9; ++i) now[i] = peekf(camera + kLookAt + 4 * i);
-    if (std::memcmp(now, g_look.cur, sizeof now) != 0) return false;  // changed since the step: leave it
-    float d2 = 0;
-    for (int i = 0; i < 3; ++i) d2 += (g_look.cur[i] - g_look.prev[i]) * (g_look.cur[i] - g_look.prev[i]);
-    if (d2 > 3000.0f * 3000.0f) return false;  // a cut
-    const float t = static_cast<float>(progress);
-    float shown[9];
-    for (int i = 0; i < 9; ++i) shown[i] = g_look.cur[i] + (g_look.cur[i] - g_look.prev[i]) * t;
-    const float up = std::sqrt(shown[6] * shown[6] + shown[7] * shown[7] + shown[8] * shown[8]),
-                was = std::sqrt(g_look.cur[6] * g_look.cur[6] + g_look.cur[7] * g_look.cur[7] + g_look.cur[8] * g_look.cur[8]);
-    if (!(up > 0)) return false;
-    for (int i = 6; i < 9; ++i) shown[i] *= was / up;
-    for (int i = 0; i < 9; ++i) pokef(camera + kLookAt + 4 * i, shown[i]);
     return true;
-}
-void restore_look() {
-    for (int i = 0; i < 9; ++i) pokef(g_look.camera + kLookAt + 4 * i, g_look.cur[i]);
 }
 
 // ---------------------------------------------------------------- the step
 
-// Game time, in 30 Hz steps: each rendered frame adds s, the real time since
-// the frame before in 30 Hz steps (at most one: below 30 frames a second
-// the game slows, as on the console), so the game keeps its speed whatever
-// the frame rate the display and the machine allow. The
-// game's step (fn_025F16EC: its frame counter, the scene's processes'
-// logic, their draw) runs whole on the frames where game time crosses a
-// step; on the others only the draw half (the matrices reset, then
-// fpcDw_Handler: every process puts its current state in the draw lists),
-// which the HD renderer then renders as usual.
-constexpr uint32_t kGameStep = 0x025F16EC, kMtxInit = 0x0200FAC4, kDrawHandler = 0x025DE33C;
-constexpr uint32_t kDrawIterator = 0x025DF8C8, kDrawIteratorArg = 0x025DF8C4;
-double g_step = 1.0;          // s: this rendered frame's share of a 30 Hz step
-double g_game_time = 0.0;     // since the last whole step, in steps
-std::chrono::steady_clock::time_point g_last_frame{};
-std::atomic<uint64_t> g_whole{0}, g_between{0};
+constexpr uint32_t kGameStep = 0x025F16EC;
 
 bool game_step(rt::Cpu& c) {
     const auto now = std::chrono::steady_clock::now();
@@ -625,84 +381,25 @@ bool game_step(rt::Cpu& c) {
                  ? 1.0
                  : std::min(1.0, std::chrono::duration<double>(now - g_last_frame).count() * 30.0);
     g_last_frame = now;
+    ++g_frames;
+    g_tick_time += g_step;
+    g_tick = g_tick_time >= 1.0 - 1e-9;
+    if (g_tick) g_tick_time -= 1.0;
+    if (g_frames % 3000 == 0) g_turns.clear();
     static auto report = now;
-    static uint64_t whole_was = 0, between_was = 0;
+    static uint64_t frames_was = 0;
     if (now - report >= std::chrono::seconds(5)) {
         const double secs = std::chrono::duration<double>(now - report).count();
-        const uint64_t between = g_between - between_was;
-        rt::log("frame rate: %.1f game steps a second (30 is the game's speed), %.1f frames a second; %.0f particles stepped a frame between",
-                double(g_whole - whole_was) / secs, double(g_whole + g_between - whole_was - between_was) / secs,
-                between ? double(g_particles_shown.exchange(0)) / double(between) : 0.0);
-        {
-            const std::lock_guard g(g_placements_mutex);
-            rt::log("frame rate: models moved on between steps %llu, left %llu; a step moves them %.3f on average, one step on misses the step's own by %.3f (%llu)",
-                    static_cast<unsigned long long>(g_models_moved.exchange(0)), static_cast<unsigned long long>(g_models_still.exchange(0)),
-                    g_placement_check.n ? g_placement_check.moved / double(g_placement_check.n) : 0.0,
-                    g_placement_check.n ? g_placement_check.missed / double(g_placement_check.n) : 0.0,
-                    static_cast<unsigned long long>(g_placement_check.n));
-            g_placement_check = {};
-        }
-        rt::log("frame rate: animations moved on between steps %llu", static_cast<unsigned long long>(g_anims_moved.exchange(0)));
-        rt::log("frame rate: the camera moved on %llu frames between steps; a step moves its eye %.3f on average, one step on misses the step's own by %.3f (%llu)",
-                static_cast<unsigned long long>(g_camera_moved.exchange(0)), g_look_check.n ? g_look_check.moved / double(g_look_check.n) : 0.0,
-                g_look_check.n ? g_look_check.missed / double(g_look_check.n) : 0.0, static_cast<unsigned long long>(g_look_check.n));
-        g_look_check = {};
-        rt::log("frame rate: the play scene's logic run %llu times, its drawing alone %llu", static_cast<unsigned long long>(g_scene_draws.exchange(0)),
-                static_cast<unsigned long long>(g_scene_skipped.exchange(0)));
-        report = now, whole_was = g_whole, between_was = g_between;
+        const double frames = double(std::max<uint64_t>(1, g_frames - frames_was));
+        rt::log("frame rate: %.1f frames a second, the game's logic on each at %.3f of a 30 Hz step; %.0f animations and %.0f particles a frame",
+                double(g_frames - frames_was) / secs, g_step, double(g_animations.exchange(0)) / frames, double(g_particles.exchange(0)) / frames);
+        report = now, frames_was = g_frames;
+        const std::lock_guard g(g_rates_mutex);
+        if (g_rates.size() > 100000) g_rates.clear();  // controllers long gone
     }
-    g_game_time += g_step;
-    if (g_game_time >= 1.0 - 1e-9) {
-        g_game_time -= 1.0;
-        ++g_whole;
-        {
-            const std::lock_guard g(g_particles_mutex);
-            if (g_particles_taken) restore_particles();
-            g_particles_taken = false;
-            g_particles.clear();
-            g_groups.clear();
-            g_stepped.clear();
-        }
-        g_between_frame = false;
-        ++g_step_number;
-        if (g_step_number % 300 == 0) {  // models gone for a while are forgotten
-            const std::lock_guard g(g_placements_mutex);
-            std::erase_if(g_placements, [](const auto& kv) { return kv.second.step + 2 < g_step_number; });
-        }
-        g_in_step = true;
-        rt::call_original(c, kGameStep);
-        g_in_step = false;
-        const uint32_t result = c.r[3];  // the step's, for its caller
-        record_look(c);
-        c.r[3] = result;
-        return true;
-    }
-    ++g_between;
-    g_between_frame = true;
-    g_progress = g_game_time;
-    {
-        const std::lock_guard g(g_particles_mutex);
-        if (!g_particles_taken) take_particles();
-        g_particles_taken = true;
-        show_particles(g_game_time);
-    }
-    const bool finding = find_between_at() && g_between == find_between_at();
-    if (finding) keep_memory();
-    // The draw half alone. Registers the step's caller relies on are the
-    // ones the guest's calling convention keeps (r1, r13-r31, f14-f31): the
-    // functions called keep them themselves.
-    rt::call(c, kMtxInit);
-    // (Before the handler's arguments: it calls the game.)
-    const bool looked = move_look(c, g_game_time);
-    c.r[3] = kDrawIterator;
-    c.r[4] = kDrawIteratorArg;
-    rt::call(c, kDrawHandler);
-    if (looked) {
-        ++g_camera_moved;
-        // How far the view the camera made puts the eye from the one given.
-        restore_look();
-    }
-    if (finding) compare_memory("the draw half (fpcDw_Handler)");
+    if (find_between_at() && g_frames == find_between_at()) keep_memory();
+    rt::call_original(c, kGameStep);
+    if (find_between_at() && g_frames == find_between_at()) compare_memory("one frame's logic");
     return true;
 }
 
@@ -719,12 +416,14 @@ void install_frame_rate(const char* program_sha256) {
         const unsigned rate = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
         if (rate > 30 && rate <= 480) {
             rt::override_function(kGameStep, &game_step);
-            rt::override_function(kEmitterManagerCalc, &emitter_manager_calc);
-            rt::override_function(kSceneDraw, &scene_draw);
-            rt::override_function(kModelCalc, &model_calc);
-            rt::override_function(kParticlesCalc, &particles_calc<false>);
-            rt::override_function(kChildrenCalc, &particles_calc<true>);
-            rt::log("frame rate: %u frames a second; the game's steps by the clock", rate);
+            rt::override_function(kFrameCtrlUpdate, &frame_ctrl_update);
+            rt::override_function(kAgeStep, &age_step);
+            rt::override_function(kVelocityStep, &velocity_step);
+            rt::override_function(kPositionStep, &position_step);
+            rt::override_function(kProcesses, &processes<kProcesses>);
+            rt::override_function(kChildProcesses, &processes<kChildProcesses>);
+            rt::override_function(kEmitterCalc, &emitter_calc);
+            rt::log("frame rate: %u frames a second; the game's logic on every frame, scaled to its time", rate);
         }
     }
 }
