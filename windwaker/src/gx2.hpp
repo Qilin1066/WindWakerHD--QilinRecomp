@@ -44,7 +44,10 @@ struct Frame {
 
 // Called with each frame at its swap (null: the clears' colours only, as
 // headless tests check them).
-void set_renderer(void (*render)(const Frame&));
+// `capture`, before it on the same thread: what the frame reads of the
+// game's memory kept, so GX2DrawDone needn't wait for the drawing (false:
+// it must, the frame writes the game's memory).
+void set_renderer(void (*render)(const Frame&), bool (*capture)(const Frame&));
 
 // The drawing calls recorded since the program started (for finding which
 // of the game's functions draw: frame_rate.cpp).

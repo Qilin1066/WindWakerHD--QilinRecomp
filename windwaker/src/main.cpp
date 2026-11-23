@@ -112,10 +112,15 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         const std::lock_guard g(renderer_mutex);
         renderer_now = &renderer;
     }
-    windwaker::gx2::set_renderer([](const windwaker::gx2::Frame& f) {
-        const std::lock_guard g(renderer_mutex);
-        if (renderer_now) renderer_now->render(f);
-    });
+    windwaker::gx2::set_renderer(
+        [](const windwaker::gx2::Frame& f) {
+            const std::lock_guard g(renderer_mutex);
+            if (renderer_now) renderer_now->render(f);
+        },
+        [](const windwaker::gx2::Frame& f) {
+            const std::lock_guard g(renderer_mutex);
+            return renderer_now ? renderer_now->capture(f) : true;
+        });
     struct Detach {
         ~Detach() {
             const std::lock_guard g(renderer_mutex);

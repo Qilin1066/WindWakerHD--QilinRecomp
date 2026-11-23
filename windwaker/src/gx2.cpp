@@ -130,8 +130,11 @@ void GX2Shutdown(rt::Cpu&) {
 // The commands run as they're given: nothing waits in a queue.
 void GX2Flush(rt::Cpu&) {}
 void gpu_wait_idle();
+std::atomic<uint64_t> g_wait_ns_drawdone{0}, g_wait_ns_handover{0};  // the game's waits for the renderer, logged each second
 void GX2DrawDone(rt::Cpu& c) {  // the frame handed over is drawn
+    const auto start = std::chrono::steady_clock::now();
     kernel::outside([](void*) { gpu_wait_idle(); }, nullptr);
+    g_wait_ns_drawdone += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     c.r[3] = 1;
 }
 
@@ -367,30 +370,59 @@ std::vector<Command>& target(size_t core) {
 }
 
 std::atomic<uint64_t> g_recorded{0};  // drawing calls recorded so far (gx2::commands_recorded)
-void record(rt::Cpu& c, const char* name) {
+
+// The structures a call is given that are copied when it's recorded.
+struct Copied {
+    const char* call;
+    uint8_t arg[2];     // which argument (3: r3), 0: none
+    uint32_t size[2];
+};
+
+// How a call is recorded, worked out once for each call (by its name).
+struct RecordSpec {
+    bool stack_args = false;   // integer arguments past the eighth, from the caller's stack
+    bool uniform_regs = false;  // GX2Set*UniformReg: the values copied
+    const void* copied = nullptr;  // the structures copied (a Copied), or none
+};
+RecordSpec spec_of(const char* name);
+
+void record(rt::Cpu& c, const char* name, const RecordSpec& spec) {
     g_recorded.fetch_add(1, std::memory_order_relaxed);
     Command k{name, {}, {}, {}, {}};
     std::memcpy(k.r, &c.r[3], sizeof k.r);
     for (int i = 0; i < 8; ++i) k.f[i] = c.ps0[1 + i];
     // Integer arguments past the eighth are in the caller's parameter area, from 8(r1).
-    if (const std::string_view n = name; n == "GX2SetDepthStencilControl" || n == "GX2SetPolygonControl")
+    if (spec.stack_args)
         for (uint32_t i = 0; i < 5; ++i) k.stack[i] = rt::peek32(c.r[1] + 8 + 4 * i);
     // GX2Set{Vertex,Pixel,Geometry}UniformReg(offset, count, values): the
     // values go into the command buffer at the call.
-    if (std::string_view(name).ends_with("UniformReg")) {
+    if (spec.uniform_regs) {
         const uint32_t count = c.r[4], values = c.r[5];
         if (count > 1024 || !rt::mapped(values, count * 4)) rt::fatal(&c, "%s with %u values at %08X", name, count, values);
         k.data.resize(count);
         for (uint32_t i = 0; i < count; ++i) k.data[i] = rt::peek32(values + 4 * i);
     }
     // The structures it was given (wut's sizes), copied.
-    struct Copied {
-        const char* call;
-        uint8_t arg[2];     // which argument (3: r3), 0: none
-        uint32_t size[2];
-    };
-    static constexpr uint32_t kColour = 0x9C, kDepth = 0xAC, kSurface = 0x74, kTexture = 0x9C, kSampler = 0x0C;
-    static constexpr Copied kCopied[] = {
+    if (spec.copied) {
+        const auto& w = *static_cast<const Copied*>(spec.copied);
+        for (int i = 0; i < 2; ++i) {
+            if (!w.arg[i]) continue;
+            const uint32_t at = c.r[w.arg[i]];
+            if (!at) continue;
+            if (!rt::mapped(at, w.size[i])) rt::fatal(&c, "%s with a structure at %08X, which isn't memory", name, at);
+            k.structs[i] = static_cast<uint32_t>(k.data.size());
+            const size_t was = k.data.size();
+            k.data.resize(was + w.size[i] / 4);
+            for (uint32_t o = 0; o < w.size[i]; o += 4) k.data[was + o / 4] = rt::peek32(at + o);
+        }
+    }
+    const size_t core = calling_core(c);
+    const std::lock_guard g(g_mutex);
+    target(core).push_back(std::move(k));
+}
+
+constexpr uint32_t kColour = 0x9C, kDepth = 0xAC, kSurface = 0x74, kTexture = 0x9C, kSampler = 0x0C;
+constexpr Copied kCopied[] = {
         {"GX2ClearColor", {3, 0}, {kColour, 0}},
         {"GX2ClearBuffersEx", {3, 4}, {kColour, kDepth}},
         {"GX2ClearDepthStencilEx", {3, 0}, {kDepth, 0}},
@@ -418,27 +450,24 @@ void record(rt::Cpu& c, const char* name) {
         {"GX2SetDepthStencilControlReg", {3, 0}, {4, 0}},
         {"GX2SetPolygonControlReg", {3, 0}, {4, 0}},
         {"GX2SetPolygonOffsetReg", {3, 0}, {20, 0}},
-    };
-    for (const Copied& w : kCopied) {
-        if (std::string_view(name) != w.call) continue;
-        for (int i = 0; i < 2; ++i) {
-            if (!w.arg[i]) continue;
-            const uint32_t at = c.r[w.arg[i]];
-            if (!at) continue;
-            if (!rt::mapped(at, w.size[i])) rt::fatal(&c, "%s with a structure at %08X, which isn't memory", name, at);
-            k.structs[i] = static_cast<uint32_t>(k.data.size());
-            for (uint32_t o = 0; o < w.size[i]; o += 4) k.data.push_back(rt::peek32(at + o));
-        }
-        break;
-    }
-    const size_t core = calling_core(c);
-    const std::lock_guard g(g_mutex);
-    target(core).push_back(k);
+};
+
+RecordSpec spec_of(const char* name) {
+    const std::string_view n = name;
+    RecordSpec s;
+    s.stack_args = n == "GX2SetDepthStencilControl" || n == "GX2SetPolygonControl";
+    s.uniform_regs = n.ends_with("UniformReg");
+    for (const Copied& w : kCopied)
+        if (n == w.call) s.copied = &w;
+    return s;
 }
 
 // A drawing call recorded as it is (the renderer will carry it out).
 template <const char* Name>
-void recorded(rt::Cpu& c) { record(c, Name); }
+void recorded(rt::Cpu& c) {
+    static const RecordSpec spec = spec_of(Name);
+    record(c, Name, spec);
+}
 
 // QILIN_SHADER_DUMP=<folder>: each shader program the game sets, written
 // once as <hash>.vs, .ps or .gs (its microcode as the game gave it). For
@@ -521,7 +550,10 @@ void GX2GetCurrentDisplayList(rt::Cpu& c) {
 // starts as GX2's defaults and becomes the current one. Recorded (the
 // renderer keeps each state's values by its address).
 constexpr char kSetupContextState[] = "GX2SetupContextStateEx";
-void GX2SetupContextStateEx(rt::Cpu& c) { record(c, kSetupContextState); }
+void GX2SetupContextStateEx(rt::Cpu& c) {
+    static const RecordSpec spec = spec_of(kSetupContextState);
+    record(c, kSetupContextState, spec);
+}
 // void GX2GetContextStateDisplayList(const GX2ContextState*, void** list, uint32_t* bytes):
 // a display list that makes the state current: recorded as that, keyed by
 // the state's own address.
@@ -834,47 +866,60 @@ void carry_out(const std::vector<Command>& commands) {
 
 // The frame's end: carried out, shown, counted, reported once a second, and cleared.
 void (*g_renderer)(const gx2::Frame&) = nullptr;
+bool (*g_capture)(const gx2::Frame&) = nullptr;
 // The renderer's thread: the console's GPU, a frame behind the program at
 // most. The program hands a frame over at its swap and goes on with the
 // next while this one is drawn (as the console's CPU does), waiting only if
 // the frame before is still being drawn, or at GX2DrawDone.
+// A frame is "released" once the game may write the memory it reads: when
+// the renderer has kept a copy of it (capture), or else when it's drawn.
+// GX2DrawDone waits for the frames handed over to be released, not drawn,
+// so the game makes its next frame while this one is drawn.
 struct GpuThread {
     std::mutex m;
     std::condition_variable cv;
     std::optional<gx2::Frame> next;  // handed over, not started
-    bool busy = false;               // a frame being drawn
+    uint64_t handed = 0, released = 0;  // frames handed over, and released (in order)
     void run() {
+        kernel::profile_host_thread("GPU");
         for (;;) {
             gx2::Frame f;
+            uint64_t number;
             {
                 std::unique_lock l(m);
                 cv.wait(l, [&] { return next.has_value(); });
                 f = std::move(*next);
                 next.reset();
-                busy = true;
+                number = released + 1;
             }
             // QILIN_SKIP_RENDER=1: frames not drawn, for timing the game's own code.
             static const bool skip = [] {
                 const char* e = std::getenv("QILIN_SKIP_RENDER");
                 return e && *e && *e != '0';
             }();
+            const bool kept = skip || (g_capture && g_capture(f));
+            if (kept) release(number);
             if (!skip) g_renderer(f);
-            {
-                const std::lock_guard l(m);
-                busy = false;
-            }
-            cv.notify_all();
+            if (!kept) release(number);
         }
+    }
+    void release(uint64_t number) {
+        {
+            const std::lock_guard l(m);
+            released = number;
+        }
+        cv.notify_all();
     }
     void wait_idle() {
         std::unique_lock l(m);
-        cv.wait(l, [&] { return !busy && !next; });
+        cv.wait(l, [&] { return !next && released == handed; });
     }
     void hand_over(gx2::Frame&& f) {
         {
             std::unique_lock l(m);
-            cv.wait(l, [&] { return !busy && !next; });
+            cv.wait(l, [&] { return !next; });
             next = std::move(f);
+            ++handed;
         }
         cv.notify_all();
     }
@@ -907,7 +952,7 @@ std::map<std::pair<uint32_t, bool>, unsigned> g_writers;  // (function, the watc
 thread_local bool tl_stepping = false;  // this thread is past a write, to protect the page again after it
 LONG CALLBACK on_fault(EXCEPTION_POINTERS* e) {
     const EXCEPTION_RECORD& r = *e->ExceptionRecord;
-#if defined(_M_X64)
+#if defined(_M_X64) || defined(__x86_64__)
     if (r.ExceptionCode == EXCEPTION_SINGLE_STEP && tl_stepping) {
         tl_stepping = false;
         DWORD old;
@@ -921,7 +966,7 @@ LONG CALLBACK on_fault(EXCEPTION_POINTERS* e) {
     if (!g_page || at < g_page || at >= g_page + 4096) return EXCEPTION_CONTINUE_SEARCH;
     DWORD old;
     VirtualProtect(g_page, 4096, PAGE_READWRITE, &old);
-#if defined(_M_X64)
+#if defined(_M_X64) || defined(__x86_64__)
     const uintptr_t pc = e->ContextRecord->Rip;
 #else
     const uintptr_t pc = e->ContextRecord->Pc;
@@ -931,7 +976,7 @@ LONG CALLBACK on_fault(EXCEPTION_POINTERS* e) {
         const std::lock_guard g(g_mutex);
         ++g_writers[{rt::function_at_host(pc), (guest & ~3u) == (g_address & ~3u)}];
     }
-#if defined(_M_X64)
+#if defined(_M_X64) || defined(__x86_64__)
     // Past this one write (single-stepped), the page is protected again: every write is seen.
     tl_stepping = true;
     e->ContextRecord->EFlags |= 0x100u;
@@ -1025,17 +1070,41 @@ void end_frame() {
 #if defined(_WIN32)
     watch::arm(g_frames + 1);
 #endif
+    {  // what's logged of the frame, before it goes
+        const std::lock_guard g(g_mutex);
+        dump_shaders(g_frame);
+        const auto now = kernel::Clock::now();
+        if (now - g_last_report >= std::chrono::seconds(1)) {
+            g_last_report = now;
+            std::map<std::string, unsigned> counts;
+            for (const Command& k : g_frame) ++counts[k.name];
+            std::string line;
+            for (const auto& [name, n] : counts) line += " " + name + " " + std::to_string(n);
+            rt::log(g_renderer ? "GX2: frame %llu: %zu commands:%s" : "GX2: frame %llu: %zu commands (not drawn: no renderer):%s",
+                    static_cast<unsigned long long>(g_frames + 1), g_frame.size(), line.c_str());
+            static uint64_t frames_was = 0;
+            if (const uint64_t n = g_frames - frames_was) {
+                rt::log("GX2: the game waited for the renderer %.2f ms a frame in GX2DrawDone, %.2f ms at the swap",
+                        double(g_wait_ns_drawdone.exchange(0)) / 1e6 / double(n), double(g_wait_ns_handover.exchange(0)) / 1e6 / double(n));
+            }
+            frames_was = g_frames;
+        }
+    }
     if (g_renderer) {
         gx2::Frame f;
         {
             const std::lock_guard g(g_mutex);
-            f.commands = g_frame;
+            f.commands = std::move(g_frame);  // handed over whole, not copied
+            g_frame = {};
+            g_frame.reserve(f.commands.size());
             f.number = g_frames + 1;
             if (const auto d = tv_dims(g_tv.mode)) f.tv_width = d->w, f.tv_height = d->h;
             f.tv_enabled = g_tv.enabled, f.drc_enabled = g_drc.enabled;
         }
         // The core is free while the frame before is finished.
+        const auto start = std::chrono::steady_clock::now();
         kernel::outside([](void* p) { gpu_thread().hand_over(std::move(*static_cast<gx2::Frame*>(p))); }, &f);
+        g_wait_ns_handover += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     } else {
         uint32_t tv, drc;
         uint64_t frame;
@@ -1048,17 +1117,6 @@ void end_frame() {
     }
     const std::lock_guard g(g_mutex);
     ++g_frames;
-    dump_shaders(g_frame);
-    const auto now = kernel::Clock::now();
-    if (now - g_last_report >= std::chrono::seconds(1)) {
-        g_last_report = now;
-        std::map<std::string, unsigned> counts;
-        for (const Command& k : g_frame) ++counts[k.name];
-        std::string line;
-        for (const auto& [name, n] : counts) line += " " + name + " " + std::to_string(n);
-        rt::log(g_renderer ? "GX2: frame %llu: %zu commands:%s" : "GX2: frame %llu: %zu commands (not drawn: no renderer):%s", static_cast<unsigned long long>(g_frames), g_frame.size(),
-                line.c_str());
-    }
     g_frame.clear();
 }
 
@@ -1148,7 +1206,8 @@ void set_present_sink(void (*sink)(uint32_t tv, uint32_t drc, uint64_t frame)) {
 namespace gx2 {
 uint64_t commands_recorded() { return g_recorded.load(std::memory_order_relaxed); }
 
-void set_renderer(void (*render)(const Frame&)) { g_renderer = render; }
+void set_renderer(void (*render)(const Frame&), bool (*capture)(const Frame&)) {
+    g_capture = capture; g_renderer = render; }
 std::vector<uint8_t> fetch_streams(uint32_t fetch_shader) {
     const std::lock_guard g(g_mutex);
     const auto it = g_fetch.find(fetch_shader);

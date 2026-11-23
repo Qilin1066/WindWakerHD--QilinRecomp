@@ -101,6 +101,10 @@ void sleep_until(Clock::time_point t);
 // threads that share it run meanwhile, then taken back.
 void outside(void (*work)(void*), void* arg);
 
+// QILIN_PROFILE: the calling host thread (not a guest's) is sampled too, its
+// host code reported under `name` (Windows).
+void profile_host_thread(const char* name);
+
 // Pausing the game (the settings menu): every guest thread stops at its next
 // switch point and waits there until the pause ends. parked() says when no
 // guest code runs any more (every core free).

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "qilin/rt/cpu.hpp"
 
@@ -139,6 +140,9 @@ uint8_t* guest_base();
 void call(Cpu& c, uint32_t address);
 // The start of the function holding `address`, or 0.
 uint32_t function_containing(uint32_t address);
+
+// The guest pages written since the last call (GuestMemory::take_written_pages).
+bool take_written_pages(std::vector<uint32_t>& pages);
 
 // Run `fn` in place of the lifted function at `address` from now on (before
 // the program starts: the slots are read without a lock). It's given the

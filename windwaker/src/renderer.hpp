@@ -47,7 +47,15 @@ public:
     // made if it isn't there. For bug reports: F9.
     void dump_next(const std::filesystem::path& folder);
 
-    // Carry out a frame (on the program's thread).
+    // Keep a copy of what `frame` will read of the game's memory (vertex and
+    // index data, uniform blocks), for render() to read in its place, so the
+    // game may go on writing its memory while the frame is drawn. False if
+    // the frame also writes the game's memory (a copy between surfaces in
+    // memory): then the game must wait for render() to finish. Before
+    // render(), on the same thread.
+    bool capture(const gx2::Frame& frame);
+
+    // Carry out a frame (on the GPU thread).
     void render(const gx2::Frame& frame);
 
     // The television's and the GamePad's pictures as of the last frame

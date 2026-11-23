@@ -50,6 +50,8 @@ Measured g_measured[] = {
     {0x025DDFE4, "fpcM: delete"}, {0x025E0EA4, "fpcM: pending"}, {0x025DDCAC, "fpcM: create"},
     {0x025DE748, "fpcM: execute (logic)"}, {0x025DE33C, "fpcM: draw"}, {0x025D4284, "fpcM: after (scene, overlap, camera)"},
     {0x0200E6EC, "step: cCt_Counter"},
+    {0x0274CB20, "manager: frame begin"}, {0x0274D180, "manager: frame end (render, swap)"},
+    {0x0274CE10, "manager: render a"}, {0x0274CEA4, "manager: render b"}, {0x020350C4, "task: end (ProcUI, manager end)"},
 };
 
 template <size_t I>
