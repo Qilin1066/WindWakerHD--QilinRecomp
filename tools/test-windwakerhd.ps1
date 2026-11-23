@@ -22,8 +22,11 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-$exe = Join-Path $root "build-game\Release\windwakerhd.exe"
-$game = (Get-Content (Join-Path $root "build-game\game-path.txt") -Raw).Trim()
+# The newest build: Clang's (build-clang) or Visual Studio's (build-game).
+$exe = @((Join-Path $root "build-clang\windwakerhd.exe"), (Join-Path $root "build-game\Release\windwakerhd.exe")) |
+    Where-Object { Test-Path $_ } | Sort-Object { (Get-Item $_).LastWriteTime } -Descending | Select-Object -First 1
+$buildDir = if ($exe -like "*build-clang*") { Join-Path $root "build-clang" } else { Join-Path $root "build-game" }
+$game = (Get-Content (Join-Path $buildDir "game-path.txt") -Raw).Trim()
 Write-Host "Starting The Wind Waker HD (close its window when you're done)..." -ForegroundColor Cyan
 $env:QILIN_PROFILE = "1"  # where the game's time goes, in the log every ten seconds
 & $exe $game 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $console
@@ -38,7 +41,7 @@ if ($failed) {
     Write-Host "The driver refused $($failed.Count / 2) shader pair(s): send $zip too" -ForegroundColor Yellow
 }
 # The executable's map, for the profile's host addresses.
-$map = Join-Path $root "build-game\Release\windwakerhd.map"
+$map = Join-Path $root "build-game\Release\windwakerhd.map"  # (Visual Studio's build only)
 if (Test-Path $map) { Copy-Item $map (Join-Path $logs "windwakerhd_$stamp.map") }
 # Frames saved with F9 (each draw, its shaders and pictures): moved here.
 $frames = Join-Path $env:LOCALAPPDATA "qilin\windwakerhd\frames"
