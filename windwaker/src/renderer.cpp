@@ -2,10 +2,8 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <bit>
 #include <chrono>
-#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -19,7 +17,6 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -118,7 +115,6 @@ struct Stage {
     uint64_t consts_frame = ~0ull;        // the frame they were last uploaded in, and where
     VkDeviceAddress consts_at = 0;
     bool consts_dirty = true;
-    uint64_t consts_version = 0;          // which `consts` these are, renderer-wide (0: all zero, as made): interpolation's key
     std::array<std::pair<uint32_t, uint32_t>, 16> blocks{};  // uniform blocks: address, size
     std::array<Words, 18> textures;
     std::array<Words, 18> samplers;
@@ -284,96 +280,6 @@ struct Renderer::Impl {
     std::map<std::pair<uint32_t, uint32_t>, VkDeviceAddress> uploaded, uploaded_words;
     std::map<std::array<uint64_t, 64>, VkDescriptorSet> sets_this_frame;  // descriptor sets by content
     VkDeviceAddress zeros = 0;  // 256 zero bytes
-
-    // ------------------------------------------------------------ interpolation
-    //
-    // The game's logic runs a fixed step a frame (30 a second, as on the
-    // console: nothing in it is scaled by time), so frames above 30 a second
-    // are made between the game's own. Each game frame is carried out once
-    // as it comes (the capture), reading the game's memory and keeping what
-    // it read; then, until the next comes, it's carried out again (replays)
-    // from what was kept, each draw's vertex-shader constants blended with
-    // those of the same draw in the frame before, by how far the time is
-    // between the two. A draw is "the same" by its shaders, vertex buffer,
-    // indices, count and mode, in order. The picture is a game frame behind
-    // (the price of interpolating), and only what the vertex shaders' constants
-    // place moves smoothly (cameras, models, skeletons); what the game writes
-    // into vertex buffers each frame (particles, say) still moves at 30.
-    struct DrawRecord {
-        uint64_t sig = 0;
-        std::array<std::pair<uint32_t, uint32_t>, 16> vs_blocks{};  // the vertex shader's uniform blocks: address, size
-        uint32_t consts = ~0u;  // the vertex shader's constant file: an index into Snapshot::consts
-        int32_t prev = -1;      // the same draw in the frame before, if it has one
-        uint32_t indices_at = 0, indices = 0;  // its index list as drawn: where in Snapshot::index_arena, and how many
-        std::array<float, 24> fingerprint{};  // where it's placed, roughly (fingerprint())
-    };
-    // Kept in arenas that keep their memory from frame to frame (the game
-    // waits for each frame's rendering, so a capture's own time is the game's).
-    struct Snapshot {
-        using Spans = std::unordered_map<uint64_t, std::pair<size_t, uint32_t>>;  // by address << 32 | size: where in `arena`, size
-        std::vector<uint8_t> arena;  // what guest_bytes and guest_words read, end to end
-        Spans bytes, words;
-        std::vector<uint32_t> index_arena;
-        std::vector<DrawRecord> draws;
-        std::vector<std::array<uint32_t, 1024>> consts;
-        std::unordered_map<uint64_t, uint32_t> consts_ids;  // by Stage::consts_version (the capture's)
-        uint32_t matched = 0;  // draws with a `prev`
-        void clear() {
-            arena.clear(), bytes.clear(), words.clear(), index_arena.clear(), draws.clear(), consts.clear(), consts_ids.clear();
-            matched = 0;
-        }
-        static uint64_t key(uint32_t address, uint32_t size) { return uint64_t(address) << 32 | size; }
-        const uint8_t* find(const Spans& in, uint32_t address, uint32_t size) const {
-            const auto it = in.find(key(address, size));
-            return it == in.end() ? nullptr : arena.data() + it->second.first;
-        }
-        void keep(Spans& in, uint32_t address, uint32_t size, const uint8_t* from) {
-            const auto [it, made] = in.try_emplace(key(address, size), arena.size(), size);
-            if (made) arena.insert(arena.end(), from, from + size);
-        }
-    };
-    std::array<Snapshot, 3> snaps;
-    uint32_t before_i = 0, now_i = 1, next_i = 2;  // frames N-1 and N (replayed between), and the one being captured
-    // The renderer's state as frame N started, which each replay starts from.
-    std::map<uint32_t, State> contexts_at_start;
-    State loose_at_start;
-    std::optional<uint32_t> context_at_start;  // the current context state's address (none: `loose`)
-    std::optional<gx2::Frame> frame_now;        // frame N's commands
-    uint64_t consts_versions = 0;
-    bool replay = false;                  // carrying a frame out again (no guest memory read)
-    Snapshot* recording = nullptr;        // a capture's: where what's read goes
-    const Snapshot* source = nullptr;     // a replay's: where it's read from
-    const Snapshot* earlier = nullptr;    // the frame blended with
-    float blend_t = 1.0f;                 // 0: the frame before's constants, 1: this one's
-    uint32_t ordinal = 0;                 // the draw being carried out, in order
-    const DrawRecord* draw_now = nullptr; // its record
-    std::vector<std::pair<uint64_t, int32_t>> earlier_sorted;  // the frame before's draws by signature, then order
-    std::vector<uint32_t> earlier_start;  // at each signature's first entry: its first not yet taken (or before it)
-    std::vector<bool> earlier_taken;      // the frame before's draws matched so far
-    std::map<std::pair<uint32_t, uint32_t>, VkDeviceAddress> blended_consts;  // by (consts index now, before)
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, VkDeviceAddress> blended_blocks;  // by (address, size, before's address)
-    // Timing: when frame N was captured, the game's frame interval (smoothed),
-    // and the pictures published and shown (the window's).
-    std::chrono::steady_clock::time_point now_arrived{}, last_published{};
-    double interval = 1.0 / 30.0;
-    double replay_cost = 0.005;            // a replay's time, smoothed (seconds)
-    double shortest = 1.0 / 30.0;          // the shortest game frame interval of late (seconds)
-    bool final_done = true;                // frame N shown at t = 1 since it was captured
-    uint64_t serial = 0;                   // renders carried out (each its own slot)
-    std::atomic<uint64_t> pictures_shown{0};
-    uint64_t pictures_published = 0;
-
-    // A float of the frame before's and one of now, blended: only where both
-    // are ordinary floats (not integers, which show as denormals, nor
-    // infinities, NaNs or all-ones masks).
-    static uint32_t blend_word(uint32_t a, uint32_t b, float t) {
-        if (a == b) return b;
-        const uint32_t ea = (a >> 23) & 0xFF, eb = (b >> 23) & 0xFF;
-        if (ea == 0 || ea == 0xFF || eb == 0 || eb == 0xFF) return b;
-        const float fa = std::bit_cast<float>(a), fb = std::bit_cast<float>(b);
-        return std::bit_cast<uint32_t>(fa + (fb - fa) * t);
-    }
-    bool blending() const { return earlier && blend_t < 1.0f && draw_now && draw_now->prev >= 0; }
 
     // The rendering under way: its attachments, and the pipeline bound.
     struct Pass {
@@ -559,22 +465,11 @@ struct Renderer::Impl {
     VkDeviceAddress guest_bytes(uint32_t address, uint32_t size) {
         const auto key = std::pair{address, size};
         if (auto it = uploaded.find(key); it != uploaded.end()) return it->second;
-        const uint8_t* from = kept(source ? &source->bytes : nullptr, address, size, "buffer");
+        if (!rt::mapped(address, size)) rt::fatal(nullptr, "renderer: a buffer of %u bytes at %08X, which isn't memory", size, address);
         const Upload u = upload(size + abi::kBufferPadding);
-        std::memcpy(u.p, from, size);
+        std::memcpy(u.p, rt::guest_ptr(address), size);
         std::memset(u.p + size, 0, abi::kBufferPadding);
-        if (recording) recording->keep(recording->bytes, address, size, from);
         return uploaded[key] = u.address;
-    }
-    // Guest memory a capture reads (and keeps), or a replay's copy of it.
-    const uint8_t* kept(const Snapshot::Spans* from, uint32_t address, uint32_t size, const char* what) {
-        if (from) {
-            const uint8_t* p = source->find(*from, address, size);
-            if (!p) rt::fatal(nullptr, "renderer: a replay reads a %s (%u bytes at %08X) its capture didn't", what, size, address);
-            return p;
-        }
-        if (!rt::mapped(address, size)) rt::fatal(nullptr, "renderer: a %s of %u bytes at %08X, which isn't memory", what, size, address);
-        return rt::guest_ptr(address);
     }
     // A uniform block, in whole vec4s. The game keeps its uniform blocks in
     // the GPU's byte order (little-endian: it swaps them as it writes
@@ -582,38 +477,12 @@ struct Renderer::Impl {
     VkDeviceAddress guest_words(uint32_t address, uint32_t size) {
         const auto key = std::pair{address, size};
         if (auto it = uploaded_words.find(key); it != uploaded_words.end()) return it->second;
-        const uint8_t* from = kept(source ? &source->words : nullptr, address, size, "uniform block");
+        if (!rt::mapped(address, size)) rt::fatal(nullptr, "renderer: a uniform block of %u bytes at %08X, which isn't memory", size, address);
         const uint32_t padded = std::max<uint32_t>((size + 15) & ~15u, 16);
         const Upload u = upload(padded);
         std::memset(u.p, 0, padded);
-        std::memcpy(u.p, from, size);
-        if (recording) recording->keep(recording->words, address, size, from);
+        std::memcpy(u.p, rt::guest_ptr(address), size);
         return uploaded_words[key] = u.address;
-    }
-    // A vertex shader's uniform block, blended with the same draw's in the
-    // frame before (where it has one of the same size).
-    VkDeviceAddress blended_words(uint32_t b, uint32_t address, uint32_t size) {
-        const DrawRecord& was = earlier->draws[size_t(draw_now->prev)];
-        const auto [pa, ps] = was.vs_blocks[b];
-        const uint8_t* before = ps == size ? earlier->find(earlier->words, pa, ps) : nullptr;
-        if (!before) return guest_words(address, size);
-        const auto key = std::tuple{address, size, pa};
-        if (auto it = blended_blocks.find(key); it != blended_blocks.end()) return it->second;
-        guest_words(address, size);  // kept, if capturing
-        const Snapshot& from = source ? *source : *recording;
-        const uint8_t* now = from.find(from.words, address, size);
-        const uint32_t padded = std::max<uint32_t>((size + 15) & ~15u, 16);
-        const Upload u = upload(padded);
-        std::memset(u.p, 0, padded);
-        for (uint32_t i = 0; i + 4 <= size; i += 4) {
-            uint32_t a, n;
-            std::memcpy(&a, before + i, 4);
-            std::memcpy(&n, now + i, 4);
-            const uint32_t v = blend_word(a, n, blend_t);
-            std::memcpy(u.p + i, &v, 4);
-        }
-        std::memcpy(u.p + (size & ~3u), now + (size & ~3u), size & 3u);
-        return blended_blocks[key] = u.address;
     }
 
     // ------------------------------------------------------------ render targets
@@ -853,7 +722,6 @@ struct Renderer::Impl {
             }
         }
         if (!a && !b) {  // memory to memory (the game retiles small textures this way): on the CPU
-            if (replay) return;  // done by the capture; the game's memory is its own again
             const texture::Surface ts = texture_surface(&k.data[k.structs[0]]), td = texture_surface(&k.data[k.structs[1]]);
             const auto fs = texture::format_of(ts.format), fd = texture::format_of(td.format);
             if (!fs || !fd || fs->bytes != fd->bytes || fs->block != fd->block)
@@ -1022,7 +890,6 @@ struct Renderer::Impl {
             if (at + count > sg.consts.size()) rt::fatal(nullptr, "renderer: %s past the constant file (%u + %u)", k.name, at, count);
             std::copy_n(k.data.begin(), count, sg.consts.begin() + at);
             sg.consts_dirty = true;
-            sg.consts_version = ++consts_versions;
         } else if (name == "GX2SetVertexUniformBlock" || name == "GX2SetPixelUniformBlock") {
             // (location, size, data)
             if (k.r[0] >= 16) rt::fatal(nullptr, "renderer: %s at location %u", k.name, k.r[0]);
@@ -1111,7 +978,7 @@ struct Renderer::Impl {
         } else if (name == "GX2SetAlphaToMask") {
             r.alpha_to_mask = k.r[0] != 0;
         } else if (name == "GX2Invalidate") {
-            if (!replay) invalidate(k.r[0], k.r[1], k.r[2]);  // a replay has the textures as the frame left them
+            invalidate(k.r[0], k.r[1], k.r[2]);
         } else if (name == "GX2SetShaderModeEx" || name == "GX2SetClearDepthStencil" ||
                    name == "GX2ExpandDepthBuffer" || name == "GX2ExpandAAColorBuffer") {
             // Nothing to carry out: the hardware's own bookkeeping.
@@ -1410,30 +1277,14 @@ struct Renderer::Impl {
         const Upload u = upload(4 * n);
         auto* w = reinterpret_cast<uint32_t*>(u.p);
         std::memset(w, 0, 4 * n);
-        VkDeviceAddress consts_at = sg.consts_at;
-        const bool blend = !pixel && blending();
-        if (blend) {  // the constant file, blended with the same draw's in the frame before
-            const uint32_t was = earlier->draws[size_t(draw_now->prev)].consts;
-            const auto key = std::pair{draw_now->consts, was};
-            if (auto it = blended_consts.find(key); it != blended_consts.end()) {
-                consts_at = it->second;
-            } else if (was < earlier->consts.size() && std::memcmp(earlier->consts[was].data(), sg.consts.data(), sizeof sg.consts)) {
-                const Upload c = upload(sizeof sg.consts);
-                auto* out = reinterpret_cast<uint32_t*>(c.p);
-                for (size_t i = 0; i < sg.consts.size(); ++i) out[i] = blend_word(earlier->consts[was][i], sg.consts[i], blend_t);
-                consts_at = blended_consts[key] = c.address;
-            } else {
-                blended_consts[key] = consts_at;
-            }
-        }
-        w[abi::kConstFile] = uint32_t(consts_at), w[abi::kConstFile + 1] = uint32_t(consts_at >> 32);
+        w[abi::kConstFile] = uint32_t(sg.consts_at), w[abi::kConstFile + 1] = uint32_t(sg.consts_at >> 32);
         w[abi::kCubes] = units.cubes;
         w[abi::kVolumes] = units.volumes;
         w[abi::kScale] = std::bit_cast<uint32_t>(draw_scale);
         w[abi::kScaledUnits] = units.targets;
         for (uint32_t b = 0; b < 16; ++b) {
             const auto [address, size] = sg.blocks[b];
-            const VkDeviceAddress at = !address || !size ? zeros : blend ? blended_words(b, address, size) : guest_words(address, size);
+            const VkDeviceAddress at = address && size ? guest_words(address, size) : zeros;
             w[abi::kBanks + 2 * b] = uint32_t(at), w[abi::kBanks + 2 * b + 1] = uint32_t(at >> 32);
             w[abi::kBankSizes + b] = address && size ? std::max<uint32_t>((size + 15) / 16, 1) : 1;
         }
@@ -1628,7 +1479,7 @@ struct Renderer::Impl {
         if (s.dim == 2) note("volume textures: sampled at the nearest slice (no blending between slices)");
         const std::vector<uint32_t> key(t.begin(), t.begin() + 0x74 / 4);  // the surface as described
         auto it = textures_.find(key);
-        if (it != textures_.end() && it->second.stale && !replay) {  // (a replay uses the textures as its capture left them)
+        if (it != textures_.end() && it->second.stale) {
             // Invalidated: read again only if its memory changed.
             if (hash_spans(it->second.spans) == it->second.hash) {
                 it->second.stale = false;
@@ -1880,90 +1731,10 @@ struct Renderer::Impl {
 
     // GX2DrawEx(mode, count, base vertex, instances) and
     // GX2DrawIndexedEx(mode, count, index type, indices, base vertex, instances).
-    // Interpolation's record of the draw about to be carried out: made by a
-    // capture (and matched with the frame before's), found by a replay.
-    // Of the frame before's draws that look the same (in order, not taken
-    // yet), the one placed nearest (by the fingerprints of their constants):
-    // the same mesh drawn several times (trees, rocks) is told apart by where
-    // it's drawn. The first eight not taken are looked at.
-    int32_t closest(size_t lo, size_t hi, const DrawRecord& d) {
-        uint32_t& start = earlier_start[lo];
-        while (lo + start < hi && earlier_taken[size_t(earlier_sorted[lo + start].second)]) ++start;
-        int32_t best = -1;
-        float best_distance = 0;
-        size_t looked = 0;
-        for (size_t i = lo + start; i < hi && looked < 8; ++i) {
-            const int32_t c = earlier_sorted[i].second;
-            if (earlier_taken[size_t(c)]) continue;
-            ++looked;
-            const std::array<float, 24>& was = earlier->draws[size_t(c)].fingerprint;
-            float distance = 0;
-            for (size_t j = 0; j < was.size(); ++j) distance += std::abs(was[j] - d.fingerprint[j]);
-            if (best < 0 || distance < best_distance) best = c, best_distance = distance;
-            if (distance == 0) break;
-        }
-        if (best >= 0) earlier_taken[size_t(best)] = true;
-        return best;
-    }
-    // A draw's fingerprint: the first twelve floats (a 3x4 matrix's worth)
-    // of its vertex shader's first two uniform blocks, from the game's memory
-    // (anything not an ordinary float as 0).
-    void fingerprint(DrawRecord& d) const {
-        size_t at = 0;
-        for (size_t b = 0; b < 16 && at < d.fingerprint.size(); ++b) {
-            const auto [address, size] = d.vs_blocks[b];
-            if (!address || size < 48 || !rt::mapped(address, 48)) continue;
-            const uint8_t* p = rt::guest_ptr(address);
-            for (uint32_t i = 0; i < 48; i += 4) {
-                uint32_t w;
-                std::memcpy(&w, p + i, 4);
-                const uint32_t e = (w >> 23) & 0xFF;
-                d.fingerprint[at++] = e == 0 || e == 0xFF ? 0.0f : std::bit_cast<float>(w);
-            }
-        }
-    }
-
-    void identify_draw(uint32_t n, const gx2::Command& k, bool indexed) {
-        draw_now = nullptr;
-        if (source) {
-            if (n >= source->draws.size()) rt::fatal(nullptr, "renderer: a replay has more draws than its capture (%u)", n + 1);
-            draw_now = &source->draws[n];
-            return;
-        }
-        if (!recording) return;
-        // Not the vertex buffers' or the fetch shader's addresses: the game
-        // allocates those afresh each frame (seen on the title: with them,
-        // 35% of draws were found again; without, 97%).
-        uint64_t h = 0xCBF29CE484222325ull;
-        const auto mix = [&](uint64_t v) { h = (h ^ v) * 0x100000001B3ull; };
-        for (uint32_t v : st->vs.shader) mix(v);
-        for (uint32_t v : st->ps.shader) mix(v);
-        mix(st->attribs[0].size), mix(st->attribs[0].stride);
-        mix(k.r[0]), mix(k.r[1]), mix(indexed ? k.r[3] : ~0u);
-        DrawRecord d;
-        d.sig = h;
-        d.vs_blocks = st->vs.blocks;
-        const auto [it, made] = recording->consts_ids.try_emplace(st->vs.consts_version, uint32_t(recording->consts.size()));
-        if (made) recording->consts.push_back(st->vs.consts);
-        d.consts = it->second;
-        fingerprint(d);
-        {
-            const auto lo = std::lower_bound(earlier_sorted.begin(), earlier_sorted.end(), std::pair<uint64_t, int32_t>{h, INT32_MIN});
-            auto hi = lo;
-            while (hi != earlier_sorted.end() && hi->first == h) ++hi;
-            if (lo != hi) d.prev = closest(size_t(lo - earlier_sorted.begin()), size_t(hi - earlier_sorted.begin()), d);
-        }
-        if (d.prev >= 0) ++recording->matched;
-        recording->draws.push_back(d);
-        draw_now = &recording->draws.back();
-    }
-
     void draw(const gx2::Command& k, bool indexed) {
         const Registers& r = st->reg;
         const uint32_t mode = k.r[0], count = k.r[1];
         const uint32_t base = indexed ? k.r[4] : k.r[2], instances = std::max<uint32_t>(indexed ? k.r[5] : k.r[3], 1);
-        const uint32_t this_draw = ordinal++;
-        identify_draw(this_draw, k, indexed);
         if (!count) return;
         // The topology (GX2PrimitiveMode). Modes Vulkan hasn't go through an
         // index list: quads as two triangles each, a line loop as a strip back
@@ -2242,7 +2013,7 @@ struct Renderer::Impl {
             const uint32_t type = indexed ? k.r[2] : 1;
             if (type != 0 && type != 1 && type != 4 && type != 9) rt::fatal(nullptr, "renderer: index type %u", type);
             const bool wide = type == 1 || type == 9, big = type == 4 || type == 9;
-            if (indexed && !source && !rt::mapped(k.r[3], count * (wide ? 4 : 2)))
+            if (indexed && !rt::mapped(k.r[3], count * (wide ? 4 : 2)))
                 rt::fatal(nullptr, "renderer: %u indices at %08X, which aren't memory", count, k.r[3]);
             auto index = [&](uint32_t i) -> uint32_t {
                 if (!indexed) return i;
@@ -2254,19 +2025,7 @@ struct Renderer::Impl {
             const uint32_t n = remapped_count(remap, count);
             const Upload u = upload(uint64_t(n) * 4, 4);
             auto* out = reinterpret_cast<uint32_t*>(u.p);
-            // A capture makes the list in its arena and copies it up from
-            // there (the upload memory is write-combined: slow to read back).
-            size_t kept_at = 0;
-            if (recording) {
-                kept_at = recording->index_arena.size();
-                recording->index_arena.resize(kept_at + n);
-                out = recording->index_arena.data() + kept_at;
-            }
-            if (source) {  // a replay: the capture's list
-                const DrawRecord& was = source->draws[this_draw];
-                if (was.indices != n) rt::fatal(nullptr, "renderer: a replay's draw %u has %u indices, its capture's %u", this_draw, n, was.indices);
-                if (n) std::memcpy(out, source->index_arena.data() + was.indices_at, size_t(n) * 4);
-            } else switch (remap) {
+            switch (remap) {
             case Remap::none:
                 for (uint32_t i = 0; i < count; ++i) out[i] = index(i);
                 break;
@@ -2292,11 +2051,6 @@ struct Renderer::Impl {
             case Remap::triangle_strip_adjacency:  // the strip of the even vertices
                 for (uint32_t i = 0; i < count; i += 2) *out++ = index(i);
                 break;
-            }
-            if (recording) {
-                DrawRecord& d = recording->draws[this_draw];
-                d.indices_at = uint32_t(kept_at), d.indices = n;
-                if (n) std::memcpy(u.p, recording->index_arena.data() + kept_at, size_t(n) * 4);
             }
             vkCmdBindIndexBuffer(cmd, u.buffer, u.offset, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmd, n, instances, 0, int32_t(base), 0);
@@ -2357,7 +2111,7 @@ struct Renderer::Impl {
         std::vector<std::pair<std::vector<uint32_t>, Texture*>> all;
         for (auto& [key, x] : textures_) all.push_back({key, &x});
         for (auto& [key, x] : retired[number % kSlots].keyed) all.push_back({key, &x});
-        rt::log("renderer: %zu textures, %zu dropped this frame", textures_.size(), retired[frame % kSlots].keyed.size());
+        rt::log("renderer: %zu textures, %zu dropped this frame", textures_.size(), retired[number % kSlots].keyed.size());
         for (auto& [key, xp] : all) {
             Texture& x = *xp;
             if (x.format != VK_FORMAT_R8G8B8A8_UNORM && x.format != VK_FORMAT_R8G8B8A8_SRGB) continue;
@@ -2507,127 +2261,30 @@ struct Renderer::Impl {
     // the GPU to finish the frame three back.
     using Clock = std::chrono::steady_clock;
     Clock::time_point last_swap{};
-    double sum_frame = 0, sum_render = 0, sum_wait = 0, max_frame = 0, sum_replay = 0;
-    uint64_t replays = 0;
+    double sum_frame = 0, sum_render = 0, sum_wait = 0, max_frame = 0;
     uint32_t timed = 0;
 
-    // A game frame, as it comes: carried out (and, interpolating, captured
-    // for the replays until the next).
-    void render(gx2::Frame&& f) {
+    void render(const gx2::Frame& f) {
         const Clock::time_point start = Clock::now();
         if (last_swap != Clock::time_point{}) {
             const double ms = std::chrono::duration<double, std::milli>(start - last_swap).count();
             sum_frame += ms, max_frame = std::max(max_frame, ms), ++timed;
-            // The game's frame interval, smoothed: how long each game frame is spread over.
-            interval = std::clamp(0.8 * interval + 0.2 * ms / 1000.0, 1.0 / 60.0, 1.0 / 10.0);
-            // And the shortest of late (rising a millisecond a frame): when
-            // the next can come soonest. Replays that delayed the game would
-            // lengthen the average and so let more in; they can't lengthen this.
-            shortest = std::clamp(std::min(ms / 1000.0, shortest + 0.001), 1.0 / 60.0, 1.0 / 10.0);
         }
         last_swap = start;
-        bool interpolating;
-        {
-            const std::lock_guard g(options_mutex);
-            interpolating = wanted.frame_rate != 30;
-        }
-        if (interpolating) {
-            contexts_at_start = contexts;
-            loose_at_start = loose;
-            context_at_start.reset();
-            for (const auto& [address, state] : contexts)
-                if (&state == st) context_at_start = address;
-            const Snapshot& was = snaps[now_i];
-            earlier_sorted.clear();
-            for (size_t i = 0; i < was.draws.size(); ++i) earlier_sorted.emplace_back(was.draws[i].sig, int32_t(i));
-            std::sort(earlier_sorted.begin(), earlier_sorted.end());
-            earlier_start.assign(earlier_sorted.size(), 0);
-            earlier_taken.assign(was.draws.size(), false);
-            snaps[next_i].clear();
-            recording = &snaps[next_i];
-            earlier = was.draws.empty() ? nullptr : &was;
-            blend_t = 0.0f;  // where the frame before left off: the replays go on from there
-        } else if (frame_now) {
-            for (Snapshot& x : snaps) x = Snapshot{};  // the memory back
-            frame_now.reset();
-        }
-        now_arrived = start;
         render_frame(f);
-        recording = nullptr, earlier = nullptr, blend_t = 1.0f;
-        if (interpolating) {
-            std::tie(before_i, now_i, next_i) = std::tuple{now_i, next_i, before_i};
-            // Too few draws found again (a new scene, a cut): nothing to blend from.
-            if (snaps[now_i].matched * 2 < snaps[now_i].draws.size()) snaps[before_i].clear();
-            frame_now = std::move(f);
-            final_done = false;
-        }
         sum_render += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         if (f.number % 300 == 1 && timed) {
             rt::log("renderer: frames %.1f ms on average (%.0f fps; the slowest %.1f ms): the renderer %.1f ms of it on the CPU, "
                     "%.1f ms of that waiting for the GPU; the rest is the game's own code",
                     sum_frame / timed, 1000.0 * timed / sum_frame, max_frame, sum_render / timed, sum_wait / timed);
-            if (replays)
-                rt::log("renderer: %.1f pictures a second interpolated between the game's (%.1f ms of the renderer's time each), "
-                        "%.0f%% of draws found in the frame before",
-                        1000.0 * double(replays) / sum_frame, sum_replay / double(replays),
-                        snaps[now_i].draws.empty() ? 0.0 : 100.0 * snaps[now_i].matched / double(snaps[now_i].draws.size()));
-            replays = 0, sum_replay = 0;
             sum_frame = sum_render = sum_wait = max_frame = 0, timed = 0;
         }
     }
 
-    // Between game frames: frame N again, blended towards it from N-1 by
-    // the time since it came over the game's frame interval. 1: a picture
-    // was made; 2: not yet (the last picture not shown, too soon for the
-    // frame rate); 0: none until the next game frame (not interpolating, or
-    // N shown in full already).
-    int render_between() {
-        if (!frame_now || final_done) return 0;
-        unsigned rate;
-        {
-            const std::lock_guard g(options_mutex);
-            rate = wanted.frame_rate;
-        }
-        if (rate == 30) return 0;
-        // One picture may wait to be shown while the next is made (three
-        // slots: the one on screen, the one waiting, the one being made).
-        if (pictures_shown.load() + 1 < pictures_published) return 2;
-        const Clock::time_point now = Clock::now();
-        if (rate && now - last_published < std::chrono::duration<double>(1.0 / rate - 0.0005)) return 2;
-        // Never in the next game frame's way: no replay that would still be
-        // under way when it's due (the game would wait for its capture). The
-        // capture shows N in full (t = 0 of the next pair), so nothing is lost.
-        // A frame well overdue (the game slowed) gets N shown in full here.
-        const double since = std::chrono::duration<double>(now - now_arrived).count();
-        const double t = since / interval;
-        if (since + replay_cost * 1.1 > shortest && t < 1.5) return 2;
-        blend_t = float(std::min(t, 1.0));
-        if (blend_t >= 1.0f) final_done = true;
-        contexts = contexts_at_start;
-        loose = loose_at_start;
-        st = context_at_start ? &contexts.at(*context_at_start) : &loose;
-        replay = true;
-        source = &snaps[now_i];
-        const Clock::time_point began = now;
-        earlier = snaps[before_i].draws.empty() ? nullptr : &snaps[before_i];
-        render_frame(*frame_now);
-        replay = false;
-        source = nullptr, earlier = nullptr, blend_t = 1.0f;
-        const double took = std::chrono::duration<double>(Clock::now() - began).count();
-        ++replays, sum_replay += took * 1000.0;
-        replay_cost = 0.8 * replay_cost + 0.2 * took;
-        return 1;
-    }
-
     void render_frame(const gx2::Frame& f) {
-        ++serial;
-        const uint32_t index = static_cast<uint32_t>(serial % kSlots);
+        const uint32_t index = static_cast<uint32_t>(f.number % kSlots);
         slot = &slots[index];
-        frame = serial;
-        ordinal = 0;
-        draw_now = nullptr;
-        blended_consts.clear();
-        blended_blocks.clear();
+        frame = f.number;
         const Clock::time_point wait_start = Clock::now();
         check(vkWaitForFences(gpu.device, 1, &slot->done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         sum_wait += std::chrono::duration<double, std::milli>(Clock::now() - wait_start).count();
@@ -2659,8 +2316,8 @@ struct Renderer::Impl {
             const char* e = std::getenv("QILIN_DUMP_FRAME");
             return e && *e ? std::strtoull(e, nullptr, 10) : 0ull;
         }();
-        logging = !replay && dump_at && f.number == dump_at;
-        if (!replay) {
+        logging = dump_at && f.number == dump_at;
+        {
             const std::lock_guard g(options_mutex);
             if (!dump_wanted.empty()) {
                 dump_dir = std::exchange(dump_wanted, {});
@@ -2731,10 +2388,8 @@ struct Renderer::Impl {
             const Picture& p = drc[index];
             published.drc = {p.image, p.view, p.width, p.height, 854.0f / 480.0f, 480};
         }
-        published.frame = ++pictures_published;
+        published.frame = f.number;
         published.draws = draws;
-        last_published = Clock::now();
-        if (replay) return;
         if (pipelines.size() != saved_pipelines && std::chrono::steady_clock::now() - saved_at > std::chrono::seconds(30)) save_cache();
         if (logging) {
             rt::log("renderer: frame %llu saved in %s", static_cast<unsigned long long>(f.number), dump_folder().c_str());
@@ -2876,15 +2531,7 @@ Renderer::~Renderer() {
     vkDestroyDescriptorSetLayout(dev, d.set_layout, nullptr);
 }
 
-void Renderer::render(gx2::Frame&& frame) { impl_->render(std::move(frame)); }
-
-int Renderer::render_between() { return impl_->render_between(); }
-
-void Renderer::shown(uint64_t picture) {
-    uint64_t was = impl_->pictures_shown.load();
-    while (was < picture && !impl_->pictures_shown.compare_exchange_weak(was, picture)) {
-    }
-}
+void Renderer::render(const gx2::Frame& frame) { impl_->render(frame); }
 
 void Renderer::set_options(const Options& o) {
     const std::lock_guard g(impl_->options_mutex);

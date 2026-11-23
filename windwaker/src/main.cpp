@@ -17,7 +17,6 @@
 #include <filesystem>
 #include <string>
 #include <thread>
-#include <utility>
 
 #include "boot.hpp"
 #include "cafe.hpp"
@@ -112,15 +111,10 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         const std::lock_guard g(renderer_mutex);
         renderer_now = &renderer;
     }
-    windwaker::gx2::set_renderer(
-        [](windwaker::gx2::Frame&& f) {
-            const std::lock_guard g(renderer_mutex);
-            if (renderer_now) renderer_now->render(std::move(f));
-        },
-        []() {
-            const std::lock_guard g(renderer_mutex);
-            return renderer_now ? renderer_now->render_between() : 0;
-        });
+    windwaker::gx2::set_renderer([](const windwaker::gx2::Frame& f) {
+        const std::lock_guard g(renderer_mutex);
+        if (renderer_now) renderer_now->render(f);
+    });
     struct Detach {
         ~Detach() {
             const std::lock_guard g(renderer_mutex);
@@ -259,7 +253,6 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             opts.light = float(settings.light_resolution) / 100.0f;
             opts.lod_bias = float(settings.lod_bias) / 4.0f;
             opts.bloom = float(settings.bloom) / 100.0f;
-            opts.frame_rate = settings.frame_rate;
             renderer.set_options(opts);
             menu.set_running_scale(unsigned(std::lround(opts.scale * 100.0f)));
             // FSR's sharpness: 100% is RCAS's most (0 stops off), 0% two stops off.
@@ -277,7 +270,6 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             else if (screen == GamePadScreen::inset && pics.drc.image) display.present_images(pics.tv, pics.drc);
             else display.present_image(pics.tv.image, pics.tv.view, pics.tv.width, pics.tv.height, pics.tv.aspect, pics.tv.lines);
             if (screen == GamePadScreen::window) display.present_second(&pics.drc);
-            renderer.shown(pics.frame);  // the next picture between game frames can be made
             shown = now;
         } else if (!pics.tv.image && (now != shown || swaps != shown_swap)) {
             shown_swap = swaps;

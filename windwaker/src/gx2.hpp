@@ -42,11 +42,9 @@ struct Frame {
     bool tv_enabled = false, drc_enabled = false;
 };
 
-// Called with each frame at its swap, on the GPU thread (null: the clears'
-// colours only, as headless tests check them); `between`, on the same thread
-// while no frame is waiting: a picture between game frames, if one is due
-// (Renderer::render_between: 1 made, 2 not yet, 0 none until the next frame).
-void set_renderer(void (*render)(Frame&&), int (*between)());
+// Called with each frame at its swap (null: the clears' colours only, as
+// headless tests check them).
+void set_renderer(void (*render)(const Frame&));
 
 // A fetch shader's attribute streams (GX2AttribStream, 0x20 bytes each, as
 // the game gave them, big-endian), by the fetch shader's address; empty if

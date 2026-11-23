@@ -68,11 +68,7 @@ int main() {
         check(parse_settings("[display]\ninternal_scale = 2\n", t, error) && t.scale == 200, "a multiple, as the other recomps write it");
         check(parse_settings("[display]\ninternal_scale = 75%\n", t, error) && t.scale == 75, "a percentage");
         check(parse_settings("[display]\ntexture_lod_bias = -0.5\n", t, error) && t.lod_bias == -2, "a LOD bias in quarters");
-        check(parse_settings("[display]\nframe_rate = unlocked\n", t, error) && t.frame_rate == 0, "an unlocked frame rate");
-        check(parse_settings("[display]\nframe_rate = 60\n", t, error) && t.frame_rate == 60, "60 frames a second");
-        check(parse_settings(settings_text(t), back, error) && back.frame_rate == 60, "the frame rate reads back");
     }
-    check(refused("[display]\nframe_rate = 144\n", "line 2:"), "a frame rate that isn't offered");
     check(refused("[display]\nmsaa = 3\n", "line 2:"), "MSAA of 3");
     check(refused("[display]\ninternal_scale = 450%\n", "line 2:"), "a scale over 400%");
     check(refused("[display]\ntexture_lod_bias = 0.3\n", "line 2:"), "a LOD bias that isn't in quarters");
