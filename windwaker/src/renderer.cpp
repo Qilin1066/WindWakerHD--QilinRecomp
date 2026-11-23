@@ -292,19 +292,36 @@ struct Renderer::Impl {
 
     // What the frame being drawn reads of the game's memory, kept when it was
     // handed over (capture()), so the game needn't wait for the drawing.
+    // Flat, for speed (the game waits for it): the keys gathered, sorted
+    // and made unique, then each copied once, end to end.
     struct Kept {
+        std::vector<uint64_t> keys;  // address << 32 | size, sorted
+        std::vector<size_t> at;      // where each is in `bytes`
         std::vector<uint8_t> bytes;
-        std::unordered_map<uint64_t, size_t> at;  // by address << 32 | size: where in `bytes`
         bool in_use = false;
-        void keep(uint32_t address, uint32_t size) {
-            if (!size || !rt::mapped(address, size)) return;
-            const auto [it, made] = at.try_emplace(uint64_t(address) << 32 | size, bytes.size());
-            if (made) bytes.insert(bytes.end(), rt::guest_ptr(address), rt::guest_ptr(address) + size);
+        void want(uint32_t address, uint32_t size) {
+            if (size) keys.push_back(uint64_t(address) << 32 | size);
+        }
+        void copy() {
+            std::sort(keys.begin(), keys.end());
+            keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+            size_t total = 0;
+            at.resize(keys.size());
+            for (size_t i = 0; i < keys.size(); ++i) at[i] = total, total += uint32_t(keys[i]);
+            bytes.resize(total);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const uint32_t address = uint32_t(keys[i] >> 32), size = uint32_t(keys[i]);
+                if (rt::mapped(address, size)) std::memcpy(bytes.data() + at[i], rt::guest_ptr(address), size);
+                else at[i] = SIZE_MAX;  // not memory: left to fail where it's read
+            }
         }
         const uint8_t* find(uint32_t address, uint32_t size) const {
             if (!in_use) return nullptr;
-            const auto it = at.find(uint64_t(address) << 32 | size);
-            return it == at.end() ? nullptr : bytes.data() + it->second;
+            const uint64_t key = uint64_t(address) << 32 | size;
+            const auto it = std::lower_bound(keys.begin(), keys.end(), key);
+            if (it == keys.end() || *it != key) return nullptr;
+            const size_t a = at[size_t(it - keys.begin())];
+            return a == SIZE_MAX ? nullptr : bytes.data() + a;
         }
     } kept;
     // The game's memory at `address`: as kept for this frame, or as it is.
@@ -2377,23 +2394,23 @@ struct Renderer::Impl {
 
     // What the frame reads of the game's memory, kept (Renderer::capture).
     bool capture(const gx2::Frame& f) {
-        kept.bytes.clear();
-        kept.at.clear();
+        kept.keys.clear();
         bool safe = true;
         for (const gx2::Command& k : f.commands) {
             const std::string_view name = k.name;
             if (name == "GX2SetAttribBuffer") {  // (index, size, stride, buffer)
-                kept.keep(k.r[3], k.r[1]);
+                kept.want(k.r[3], k.r[1]);
             } else if (name == "GX2SetVertexUniformBlock" || name == "GX2SetPixelUniformBlock" || name == "GX2SetGeometryUniformBlock") {
-                kept.keep(k.r[2], k.r[1]);  // (location, size, data)
+                kept.want(k.r[2], k.r[1]);  // (location, size, data)
             } else if (name == "GX2DrawIndexedEx") {  // (mode, count, type, indices, ...)
-                kept.keep(k.r[3], k.r[1] * ((k.r[2] == 1 || k.r[2] == 9) ? 4 : 2));
+                kept.want(k.r[3], k.r[1] * ((k.r[2] == 1 || k.r[2] == 9) ? 4 : 2));
             } else if (name == "GX2CopySurface" && k.has(0) && k.has(1)) {
                 // Neither surface one of the renderer's images: the copy is
                 // made in the game's memory, which the game must wait for.
                 if (!find(surface_of(&k.data[k.structs[0]])) && !find(surface_of(&k.data[k.structs[1]]))) safe = false;
             }
         }
+        kept.copy();
         kept.in_use = true;
         return safe;
     }
