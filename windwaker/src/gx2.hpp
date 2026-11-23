@@ -29,12 +29,27 @@ struct Command {
     // frame is handed over.
     uint32_t data_at = 0, data_size = 0;
     const uint32_t* data = nullptr;
+    // The game memory the call has the GPU read (a vertex buffer, a uniform
+    // block, a list of indices): address << 32 | size, or 0.
+    uint64_t reads = 0;
     static constexpr uint32_t kNone = ~0u;
     uint32_t structs[2] = {kNone, kNone};  // where in `data` each structure starts (kNone: none passed)
 
     // Word `offset` (bytes, a multiple of 4) of structure `which`.
     uint32_t word(int which, uint32_t offset) const { return data[structs[which] + offset / 4]; }
     bool has(int which) const { return structs[which] != kNone; }
+};
+
+// What a frame reads of the game's memory, copied as the frame is recorded
+// (on the console the GPU may read a buffer as soon as a draw that uses it
+// is issued, so the game leaves it alone from then on until GX2DrawDone),
+// so the game needn't wait for the frame to be drawn. Sorted by key.
+struct FrameMemory {
+    std::vector<uint64_t> keys;  // address << 32 | size, sorted
+    std::vector<size_t> at;      // where each is in `bytes` (SIZE_MAX: not memory)
+    std::vector<uint8_t> bytes;
+    bool kept = false;  // complete: the frame reads nothing else of the game's memory
+    const uint8_t* find(uint32_t address, uint32_t size) const;
 };
 
 struct Frame {
@@ -45,6 +60,7 @@ struct Frame {
     // GamePad's is 854x480) and whether each is shown.
     uint32_t tv_width = 1280, tv_height = 720;
     bool tv_enabled = false, drc_enabled = false;
+    FrameMemory memory;  // kept as it was recorded, when it could be
 };
 
 // Called with each frame at its swap (null: the clears' colours only, as

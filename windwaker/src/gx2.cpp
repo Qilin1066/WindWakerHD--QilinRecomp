@@ -29,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -403,7 +404,9 @@ struct Copied {
 };
 
 // How a call is recorded, worked out once for each call (by its name).
+void copier_want(uint64_t key);  // (below)
 struct RecordSpec {
+    uint8_t reads = 0;  // the memory it has the GPU read: 1 a vertex buffer, 2 a uniform block, 3 indices
     bool stack_args = false;   // integer arguments past the eighth, from the caller's stack
     bool uniform_regs = false;  // GX2Set*UniformReg: the values copied
     const void* copied = nullptr;  // the structures copied (a Copied), or none
@@ -442,9 +445,14 @@ void record(rt::Cpu& c, const char* name, const RecordSpec& spec) {
             for (uint32_t o = 0; o < w.size[i]; o += 4) words[was + o / 4] = rt::peek32(at + o);
         }
     }
+    // (index, size, stride, buffer); (location, size, data); (mode, count, type, indices, ...)
+    if (spec.reads == 1 && k.r[1]) k.reads = uint64_t(k.r[3]) << 32 | k.r[1];
+    if (spec.reads == 2 && k.r[1]) k.reads = uint64_t(k.r[2]) << 32 | k.r[1];
+    if (spec.reads == 3 && k.r[1]) k.reads = uint64_t(k.r[3]) << 32 | (k.r[1] * ((k.r[2] == 1 || k.r[2] == 9) ? 4u : 2u));
     const size_t core = calling_core(c);
     const std::lock_guard g(g_mutex);
     Recording& t = target(core);
+    if (k.reads && &t == &g_frame) copier_want(k.reads);
     k.data_at = static_cast<uint32_t>(t.words.size());
     k.data_size = static_cast<uint32_t>(words.size());
     t.words.insert(t.words.end(), words.begin(), words.end());
@@ -487,6 +495,7 @@ RecordSpec spec_of(const char* name) {
     RecordSpec s;
     s.stack_args = n == "GX2SetDepthStencilControl" || n == "GX2SetPolygonControl";
     s.uniform_regs = n.ends_with("UniformReg");
+    s.reads = n == "GX2SetAttribBuffer" ? 1 : n.ends_with("UniformBlock") ? 2 : n == "GX2DrawIndexedEx" ? 3 : 0;
     for (const Copied& w : kCopied)
         if (n == w.call) s.copied = &w;
     return s;
@@ -566,6 +575,9 @@ void GX2CallDisplayList(rt::Cpu& c) {
     if (it == g_lists.end())
         rt::fatal(&c, "GX2CallDisplayList(%08X): nothing was recorded there (a list made some other way isn't handled)", c.r[3]);
     Recording& t = target(core);
+    if (&t == &g_frame)
+        for (const Command& k : it->second.commands)
+            if (k.reads) copier_want(k.reads);
     if (&t == &it->second) {  // a list called into itself: from a copy
         const Recording copy = it->second;
         t.append(copy);
@@ -916,7 +928,7 @@ struct GpuThread {
     std::mutex m;
     std::condition_variable cv;
     std::optional<gx2::Frame> next;  // handed over, not started
-    uint64_t handed = 0, released = 0;  // frames handed over, and released (in order)
+    uint64_t handed = 0, released = 0, taken = 0;  // frames handed over, released (in order), and taken by run()
     void run() {
         kernel::profile_host_thread("GPU");
         for (;;) {
@@ -927,14 +939,15 @@ struct GpuThread {
                 cv.wait(l, [&] { return next.has_value(); });
                 f = std::move(*next);
                 next.reset();
-                number = released + 1;
+                number = ++taken;
             }
             // QILIN_SKIP_RENDER=1: frames not drawn, for timing the game's own code.
             static const bool skip = [] {
                 const char* e = std::getenv("QILIN_SKIP_RENDER");
                 return e && *e && *e != '0';
             }();
-            const bool kept = skip || (g_capture && g_capture(f));
+            const bool kept = skip || f.memory.kept || (g_capture && g_capture(f));
+            if (f.memory.kept && g_capture) g_capture(f);  // (the renderer takes the frame's memory)
             if (kept) release(number);
             if (!skip) g_renderer(f);
             if (!kept) release(number);
@@ -943,20 +956,23 @@ struct GpuThread {
     void release(uint64_t number) {
         {
             const std::lock_guard l(m);
-            released = number;
+            released = std::max(released, number);
         }
         cv.notify_all();
     }
     void wait_idle() {
         std::unique_lock l(m);
-        cv.wait(l, [&] { return !next && released == handed; });
+        cv.wait(l, [&] { return !next && released >= handed; });
     }
     void hand_over(gx2::Frame&& f) {
         {
             std::unique_lock l(m);
             cv.wait(l, [&] { return !next; });
+            const bool kept = f.memory.kept;
             next = std::move(f);
             ++handed;
+            // Its memory kept already, and every frame before released: nothing to wait for.
+            if (kept && released + 1 >= handed) released = handed;
         }
         cv.notify_all();
     }
@@ -1102,6 +1118,86 @@ void find_steps(uint64_t frame) {
     kept.clear();
 }
 
+// The copier: what the frame being recorded reads of the game's memory,
+// copied on a thread of its own as the draws are recorded (FrameMemory).
+const uint8_t* FrameMemory_find(const gx2::FrameMemory& m, uint32_t address, uint32_t size) {
+    const uint64_t key = uint64_t(address) << 32 | size;
+    const auto it = std::lower_bound(m.keys.begin(), m.keys.end(), key);
+    if (it == m.keys.end() || *it != key) return nullptr;
+    const size_t a = m.at[size_t(it - m.keys.begin())];
+    return a == SIZE_MAX ? nullptr : m.bytes.data() + a;
+}
+struct Copier {
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<uint64_t> queue;  // wanted, not copied yet
+    bool busy = false;            // the thread is copying a batch
+    // The frame's copies so far (the thread's alone while busy).
+    std::vector<std::pair<uint64_t, size_t>> copied;
+    std::vector<uint8_t> bytes;
+    std::unordered_set<uint64_t> seen;
+    void want(uint64_t key) {
+        bool wake;
+        {
+            const std::lock_guard l(m);
+            wake = queue.empty();
+            queue.push_back(key);
+        }
+        if (wake) cv.notify_one();
+    }
+    void run() {
+        std::vector<uint64_t> batch;
+        for (;;) {
+            {
+                std::unique_lock l(m);
+                busy = false;
+                cv.notify_all();
+                cv.wait(l, [&] { return !queue.empty(); });
+                batch.swap(queue);
+                busy = true;
+            }
+            for (const uint64_t key : batch) {
+                if (!seen.insert(key).second) continue;
+                const uint32_t address = uint32_t(key >> 32), size = uint32_t(key);
+                if (!rt::mapped(address, size)) {
+                    copied.push_back({key, SIZE_MAX});
+                    continue;
+                }
+                copied.push_back({key, bytes.size()});
+                bytes.insert(bytes.end(), rt::guest_ptr(address), rt::guest_ptr(address) + size);
+            }
+            batch.clear();
+        }
+    }
+    // At the swap: everything wanted, copied, as the frame's memory; ready for the next.
+    gx2::FrameMemory finish() {
+        std::unique_lock l(m);
+        cv.wait(l, [&] { return queue.empty() && !busy; });
+        gx2::FrameMemory f;
+        std::sort(copied.begin(), copied.end());
+        f.keys.reserve(copied.size());
+        f.at.reserve(copied.size());
+        for (const auto& [key, at] : copied) f.keys.push_back(key), f.at.push_back(at);
+        f.bytes = std::move(bytes);
+        bytes = {};
+        bytes.reserve(f.bytes.size());
+        copied.clear();
+        seen.clear();
+        return f;
+    }
+};
+Copier& copier() {
+    static Copier* c = [] {
+        auto* p = new Copier;  // never freed: the program's end stops it
+        std::thread([p] { p->run(); }).detach();
+        return p;
+    }();
+    return *c;
+}
+void copier_want(uint64_t key) {
+    if (g_renderer) copier().want(key);  // (without a renderer nothing takes the copies)
+}
+
 void end_frame() {
     find_steps(g_frames + 1);
 #if defined(_WIN32)
@@ -1135,6 +1231,12 @@ void end_frame() {
             f.commands = std::move(g_frame.commands);  // handed over whole, not copied
             f.words = std::move(g_frame.words);
             point_data(f.commands, f.words);  // (the words' buffer moved with them)
+            // What it reads, copied as it was recorded; complete unless the
+            // frame also copies surfaces (the renderer decides those, and keeps
+            // its own copy, which the game waits for).
+            f.memory = copier().finish();
+            f.memory.kept = std::none_of(f.commands.begin(), f.commands.end(),
+                                         [](const Command& k) { return std::string_view(k.name) == "GX2CopySurface"; });
             g_frame = {};
             g_frame.commands.reserve(f.commands.size());
             g_frame.words.reserve(f.words.size());
@@ -1246,6 +1348,8 @@ void set_present_sink(void (*sink)(uint32_t tv, uint32_t drc, uint64_t frame)) {
 
 namespace gx2 {
 uint64_t commands_recorded() { return g_recorded.load(std::memory_order_relaxed); }
+
+const uint8_t* FrameMemory::find(uint32_t address, uint32_t size) const { return FrameMemory_find(*this, address, size); }
 
 void set_renderer(void (*render)(const Frame&), bool (*capture)(const Frame&)) {
     g_capture = capture; g_renderer = render; }

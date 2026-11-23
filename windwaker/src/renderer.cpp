@@ -326,6 +326,8 @@ struct Renderer::Impl {
     } kept;
     // The game's memory at `address`: as kept for this frame, or as it is.
     const uint8_t* memory_of(uint32_t address, uint32_t size, const char* what) {
+        if (frame_memory)
+            if (const uint8_t* p = frame_memory->find(address, size)) return p;
         if (const uint8_t* p = kept.find(address, size)) return p;
         if (!rt::mapped(address, size)) rt::fatal(nullptr, "renderer: a %s of %u bytes at %08X, which isn't memory", what, size, address);
         return rt::guest_ptr(address);
@@ -2393,7 +2395,14 @@ struct Renderer::Impl {
     uint32_t timed = 0;
 
     // What the frame reads of the game's memory, kept (Renderer::capture).
+    const gx2::FrameMemory* frame_memory = nullptr;  // the frame's own, kept as it was recorded
     bool capture(const gx2::Frame& f) {
+        if (f.memory.kept) {
+            frame_memory = &f.memory;
+            kept.in_use = false;
+            return true;
+        }
+        frame_memory = nullptr;
         kept.keys.clear();
         bool safe = true;
         for (const gx2::Command& k : f.commands) {
@@ -2424,6 +2433,7 @@ struct Renderer::Impl {
         last_swap = start;
         render_frame(f);
         kept.in_use = false;
+        frame_memory = nullptr;
         sum_render += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         if (f.number % 300 == 1 && timed) {
             rt::log("renderer: frames %.1f ms on average (%.0f fps; the slowest %.1f ms): the renderer %.1f ms of it on the CPU, "
