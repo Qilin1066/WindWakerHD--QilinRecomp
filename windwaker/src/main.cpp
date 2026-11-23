@@ -290,6 +290,14 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             display.present_again();
         }
         if (!settings.vsync) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        {  // every 5 seconds: the pictures shown a second, as F3 has them
+            static auto last_log = std::chrono::steady_clock::now();
+            if (std::chrono::steady_clock::now() - last_log > std::chrono::seconds(5)) {
+                last_log = std::chrono::steady_clock::now();
+                const auto s = display.frame_times().summary();
+                qilin::rt::log("display: %.1f pictures a second shown (1%% low %.1f, worst %.1f ms)", s.fps, s.low1_fps, s.worst_ms);
+            }
+        }
     }
     // Closed by the player: a program that uses ProcUI is told it is exiting
     // and given a few seconds to finish (a save being written, say).

@@ -131,7 +131,7 @@ void GX2Shutdown(rt::Cpu&) {
 // The commands run as they're given: nothing waits in a queue.
 void GX2Flush(rt::Cpu&) {}
 void gpu_wait_idle();
-std::atomic<uint64_t> g_wait_ns_drawdone{0}, g_wait_ns_handover{0};  // the game's waits for the renderer, logged each second
+std::atomic<uint64_t> g_wait_ns_drawdone{0}, g_wait_ns_handover{0}, g_wait_ns_vsync{0}, g_wait_ns_swap{0};  // the game's waits for the renderer, logged each second
 void GX2DrawDone(rt::Cpu& c) {  // the frame handed over is drawn
     const auto start = std::chrono::steady_clock::now();
     kernel::outside([](void*) { gpu_wait_idle(); }, nullptr);
@@ -214,6 +214,14 @@ void GX2SetSwapInterval(rt::Cpu& c) {
 // (refresh_ticks; the swap interval scaled to match), so a frame that comes
 // late is shown within a sixteenth of a frame, not at the next refresh.
 // The game's logic keeps its speed by the clock (frame_rate.cpp).
+// QILIN_FRAME_RATE=n: a frame's time, 1/n seconds (0 without it).
+double frame_rate_period() {
+    static const double period = [] {
+        const char* e = std::getenv("QILIN_FRAME_RATE");
+        return e && *e ? 1.0 / std::strtod(e, nullptr) : 0.0;
+    }();
+    return period;
+}
 uint32_t refresh_ticks() {
     static const uint32_t ticks = [] {
         const char* e = std::getenv("QILIN_FRAME_RATE");
@@ -263,7 +271,9 @@ void GX2WaitForVsync(rt::Cpu&) {
         const std::lock_guard g(g_mutex);
         next = refresh_time(refresh_at(kernel::Clock::now()) + 1);
     }
+    const auto waited_from = kernel::Clock::now();
     kernel::sleep_until(next);
+    g_wait_ns_vsync += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(kernel::Clock::now() - waited_from).count());
     const std::lock_guard g(g_mutex);
     catch_up_flips(kernel::Clock::now());
     g_last_vsync = calendar_ticks();
@@ -279,6 +289,26 @@ void GX2SwapScanBuffers(rt::Cpu&) {
         uint64_t was = g_gpu_clock.load();
         while (was < now && !g_gpu_clock.compare_exchange_weak(was, now)) {}
     }
+    if (const double period = frame_rate_period(); period > 0) {
+        // QILIN_FRAME_RATE: the swap waits (once, precisely) until a frame's
+        // time after the last flip, then flips there and then; the game's own
+        // wait for the flip (GX2WaitForVsync until GX2GetSwapStatus's flips
+        // catch up) finds it done. Its logic keeps time by the clock, so
+        // there's nothing to pace to the refreshes.
+        static kernel::Clock::time_point last{};
+        const auto due = last + std::chrono::duration_cast<kernel::Clock::duration>(std::chrono::duration<double>(period));
+        if (kernel::Clock::now() < due) {
+            const auto waited_from = kernel::Clock::now();
+            kernel::sleep_until(due);
+            g_wait_ns_swap += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(kernel::Clock::now() - waited_from).count());
+        }
+        last = std::max(due, kernel::Clock::now() - std::chrono::duration_cast<kernel::Clock::duration>(std::chrono::duration<double>(period)));
+        const std::lock_guard g(g_mutex);
+        catch_up_flips(kernel::Clock::now());
+        ++g_swaps;
+        ++g_flips;
+        g_last_flip = calendar_ticks();
+    } else
     for (;;) {  // both scan buffers queued: until the first flips
         kernel::Clock::time_point until;
         {
@@ -293,7 +323,9 @@ void GX2SwapScanBuffers(rt::Cpu&) {
             }
             until = refresh_time(g_queued_flips.front());
         }
+        const auto waited_from = kernel::Clock::now();
         kernel::sleep_until(until);
+        g_wait_ns_swap += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(kernel::Clock::now() - waited_from).count());
     }
     {  // every 300 swaps: their rate, and how long the game took between them
         static auto since = kernel::Clock::now();
@@ -1219,8 +1251,10 @@ void end_frame() {
                     static_cast<unsigned long long>(g_frames + 1), g_frame.commands.size(), line.c_str());
             static uint64_t frames_was = 0;
             if (const uint64_t n = g_frames - frames_was) {
-                rt::log("GX2: the game waited for the renderer %.2f ms a frame in GX2DrawDone, %.2f ms at the swap",
-                        double(g_wait_ns_drawdone.exchange(0)) / 1e6 / double(n), double(g_wait_ns_handover.exchange(0)) / 1e6 / double(n));
+                rt::log("GX2: the game waited for the renderer %.2f ms a frame in GX2DrawDone, %.2f ms at the swap; for refreshes %.2f ms "
+                        "(GX2WaitForVsync), for a scan buffer %.2f ms",
+                        double(g_wait_ns_drawdone.exchange(0)) / 1e6 / double(n), double(g_wait_ns_handover.exchange(0)) / 1e6 / double(n),
+                        double(g_wait_ns_vsync.exchange(0)) / 1e6 / double(n), double(g_wait_ns_swap.exchange(0)) / 1e6 / double(n));
             }
             frames_was = g_frames;
         }
