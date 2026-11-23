@@ -11,7 +11,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <cstring>
-#include <format>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -21,6 +20,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "qilin/rt/system.hpp"
@@ -1367,7 +1367,9 @@ struct Renderer::Impl {
             // stopped.
             p = VK_NULL_HANDLE;
             const std::filesystem::path dir = std::filesystem::path(cache_file).parent_path();
-            const std::string stem = std::format("failed_{:016x}_{:016x}", vsm.key, psm.key);
+            char stem_text[64];
+            std::snprintf(stem_text, sizeof stem_text, "failed_%016llx_%016llx", static_cast<unsigned long long>(vsm.key), static_cast<unsigned long long>(psm.key));
+            const std::string stem = stem_text;
             auto write = [&](const std::vector<uint32_t>& w, const char* ext) {
                 std::ofstream f(dir / (stem + ext), std::ios::binary);
                 f.write(reinterpret_cast<const char*>(w.data()), static_cast<std::streamsize>(w.size() * 4));
@@ -2002,7 +2004,11 @@ struct Renderer::Impl {
         if (logging && indexed && count <= 64) {  // a small draw's indices, raw (type k.r[2])
             std::string line = "    indices (type " + std::to_string(k.r[2]) + ", base " + std::to_string(base) + "):";
             const uint32_t words = (k.r[2] == 1 || k.r[2] == 9) ? count : (count + 1) / 2;
-            for (uint32_t i = 0; i < words; ++i) line += std::format(" {:08X}", rt::peek32(k.r[3] + 4 * i));
+            for (uint32_t i = 0; i < words; ++i) {
+                char word[16];
+                std::snprintf(word, sizeof word, " %08X", rt::peek32(k.r[3] + 4 * i));
+                line += word;
+            }
             draw_log += line + "\n";
         }
         // The attachments: the colour buffers whose channels are written, and the depth buffer.
