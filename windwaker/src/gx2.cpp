@@ -356,11 +356,25 @@ void GX2GPUTimeToCPUTime(rt::Cpu&) {}  // uint64_t in r3:r4 to OSTime in r3:r4: 
 using gx2::Command;
 struct Recording {
     std::vector<Command> commands;
+    std::vector<uint32_t> words;  // the commands' copied words (Command::data_at)
+    void clear() { commands.clear(), words.clear(); }
+    // `from`'s commands added, their words with them.
+    void append(const Recording& from) {
+        const uint32_t base = static_cast<uint32_t>(words.size());
+        words.insert(words.end(), from.words.begin(), from.words.end());
+        const size_t was = commands.size();
+        commands.insert(commands.end(), from.commands.begin(), from.commands.end());
+        for (size_t i = was; i < commands.size(); ++i) commands[i].data_at += base;
+    }
 };
 
 std::map<uint32_t, Recording> g_lists;  // display lists, by the buffer the game gave
 std::array<uint32_t, 3> g_open_list{};  // each core's buffer being recorded into (0: the frame)
-std::vector<Command> g_frame;
+Recording g_frame;
+// Each command's data pointed into its frame's words (once they no longer move).
+void point_data(std::vector<Command>& commands, const std::vector<uint32_t>& words) {
+    for (Command& k : commands) k.data = words.data() + k.data_at;
+}
 uint64_t g_frames = 0;
 kernel::Clock::time_point g_last_report{};
 
@@ -374,8 +388,8 @@ size_t calling_core(rt::Cpu& c) {
     return static_cast<size_t>(core);
 }
 
-std::vector<Command>& target(size_t core) {
-    return g_open_list[core] ? g_lists[g_open_list[core]].commands : g_frame;
+Recording& target(size_t core) {
+    return g_open_list[core] ? g_lists[g_open_list[core]] : g_frame;
 }
 
 std::atomic<uint64_t> g_recorded{0};  // drawing calls recorded so far (gx2::commands_recorded)
@@ -405,11 +419,13 @@ void record(rt::Cpu& c, const char* name, const RecordSpec& spec) {
         for (uint32_t i = 0; i < 5; ++i) k.stack[i] = rt::peek32(c.r[1] + 8 + 4 * i);
     // GX2Set{Vertex,Pixel,Geometry}UniformReg(offset, count, values): the
     // values go into the command buffer at the call.
+    thread_local std::vector<uint32_t> words;  // the command's words, gathered before the lock
+    words.clear();
     if (spec.uniform_regs) {
         const uint32_t count = c.r[4], values = c.r[5];
         if (count > 1024 || !rt::mapped(values, count * 4)) rt::fatal(&c, "%s with %u values at %08X", name, count, values);
-        k.data.resize(count);
-        for (uint32_t i = 0; i < count; ++i) k.data[i] = rt::peek32(values + 4 * i);
+        words.resize(count);
+        for (uint32_t i = 0; i < count; ++i) words[i] = rt::peek32(values + 4 * i);
     }
     // The structures it was given (wut's sizes), copied.
     if (spec.copied) {
@@ -419,15 +435,19 @@ void record(rt::Cpu& c, const char* name, const RecordSpec& spec) {
             const uint32_t at = c.r[w.arg[i]];
             if (!at) continue;
             if (!rt::mapped(at, w.size[i])) rt::fatal(&c, "%s with a structure at %08X, which isn't memory", name, at);
-            k.structs[i] = static_cast<uint32_t>(k.data.size());
-            const size_t was = k.data.size();
-            k.data.resize(was + w.size[i] / 4);
-            for (uint32_t o = 0; o < w.size[i]; o += 4) k.data[was + o / 4] = rt::peek32(at + o);
+            k.structs[i] = static_cast<uint32_t>(words.size());
+            const size_t was = words.size();
+            words.resize(was + w.size[i] / 4);
+            for (uint32_t o = 0; o < w.size[i]; o += 4) words[was + o / 4] = rt::peek32(at + o);
         }
     }
     const size_t core = calling_core(c);
     const std::lock_guard g(g_mutex);
-    target(core).push_back(std::move(k));
+    Recording& t = target(core);
+    k.data_at = static_cast<uint32_t>(t.words.size());
+    k.data_size = static_cast<uint32_t>(words.size());
+    t.words.insert(t.words.end(), words.begin(), words.end());
+    t.commands.push_back(k);
 }
 
 constexpr uint32_t kColour = 0x9C, kDepth = 0xAC, kSurface = 0x74, kTexture = 0x9C, kSampler = 0x0C;
@@ -521,7 +541,7 @@ void GX2BeginDisplayListEx(rt::Cpu& c) {
     for (size_t other = 0; other < g_open_list.size(); ++other)
         if (g_open_list[other] == c.r[3]) rt::fatal(&c, "GX2BeginDisplayListEx at %08X, which core %zu is recording", c.r[3], other);
     g_open_list[core] = c.r[3];
-    g_lists[c.r[3]].commands.clear();
+    g_lists[c.r[3]].clear();
 }
 // uint32_t GX2EndDisplayList(void* list): the bytes used. The list is the
 // runtime's, not command packets: a size of 4 bytes a command, as close to
@@ -542,9 +562,13 @@ void GX2CallDisplayList(rt::Cpu& c) {
     const auto it = g_lists.find(c.r[3]);
     if (it == g_lists.end())
         rt::fatal(&c, "GX2CallDisplayList(%08X): nothing was recorded there (a list made some other way isn't handled)", c.r[3]);
-    const std::vector<Command> copy = it->second.commands;  // a list may be called into itself's target
-    auto& t = target(core);
-    t.insert(t.end(), copy.begin(), copy.end());
+    Recording& t = target(core);
+    if (&t == &it->second) {  // a list called into itself: from a copy
+        const Recording copy = it->second;
+        t.append(copy);
+    } else {
+        t.append(it->second);
+    }
 }
 // void GX2GetCurrentDisplayList(void** list, uint32_t* bytes)
 void GX2GetCurrentDisplayList(rt::Cpu& c) {
@@ -573,6 +597,7 @@ void GX2GetContextStateDisplayList(rt::Cpu& c) {
         const std::lock_guard g(g_mutex);
         Command k{kSetContextState, {}, {}, {}, {}};
         k.r[0] = state;
+        g_lists[state].clear();
         g_lists[state].commands = {k};
     }
     if (c.r[4]) rt::poke32(c.r[4], state);
@@ -1081,16 +1106,17 @@ void end_frame() {
 #endif
     {  // what's logged of the frame, before it goes
         const std::lock_guard g(g_mutex);
-        dump_shaders(g_frame);
+        point_data(g_frame.commands, g_frame.words);
+        dump_shaders(g_frame.commands);
         const auto now = kernel::Clock::now();
         if (now - g_last_report >= std::chrono::seconds(1)) {
             g_last_report = now;
             std::map<std::string, unsigned> counts;
-            for (const Command& k : g_frame) ++counts[k.name];
+            for (const Command& k : g_frame.commands) ++counts[k.name];
             std::string line;
             for (const auto& [name, n] : counts) line += " " + name + " " + std::to_string(n);
             rt::log(g_renderer ? "GX2: frame %llu: %zu commands:%s" : "GX2: frame %llu: %zu commands (not drawn: no renderer):%s",
-                    static_cast<unsigned long long>(g_frames + 1), g_frame.size(), line.c_str());
+                    static_cast<unsigned long long>(g_frames + 1), g_frame.commands.size(), line.c_str());
             static uint64_t frames_was = 0;
             if (const uint64_t n = g_frames - frames_was) {
                 rt::log("GX2: the game waited for the renderer %.2f ms a frame in GX2DrawDone, %.2f ms at the swap",
@@ -1103,9 +1129,12 @@ void end_frame() {
         gx2::Frame f;
         {
             const std::lock_guard g(g_mutex);
-            f.commands = std::move(g_frame);  // handed over whole, not copied
+            f.commands = std::move(g_frame.commands);  // handed over whole, not copied
+            f.words = std::move(g_frame.words);
+            point_data(f.commands, f.words);  // (the words' buffer moved with them)
             g_frame = {};
-            g_frame.reserve(f.commands.size());
+            g_frame.commands.reserve(f.commands.size());
+            g_frame.words.reserve(f.words.size());
             f.number = g_frames + 1;
             if (const auto d = tv_dims(g_tv.mode)) f.tv_width = d->w, f.tv_height = d->h;
             f.tv_enabled = g_tv.enabled, f.drc_enabled = g_drc.enabled;
@@ -1119,7 +1148,7 @@ void end_frame() {
         uint64_t frame;
         {
             const std::lock_guard g(g_mutex);
-            carry_out(g_frame);
+            carry_out(g_frame.commands);
             tv = g_tv_colour, drc = g_drc_colour, frame = g_frames + 1;
         }
         if (g_present) g_present(tv, drc, frame);

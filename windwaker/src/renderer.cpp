@@ -60,7 +60,7 @@ Surface buffer_of(const uint32_t* w) {  // a colour or depth buffer: the surface
 }
 Words copy_of(const gx2::Command& k, int which, uint32_t bytes) {
     if (!k.has(which)) return {};
-    const auto from = k.data.begin() + static_cast<std::ptrdiff_t>(k.structs[which]);
+    const uint32_t* from = k.data + k.structs[which];
     return Words(from, from + bytes / 4);
 }
 
@@ -911,9 +911,9 @@ struct Renderer::Impl {
         } else if (name == "GX2SetVertexUniformReg" || name == "GX2SetPixelUniformReg") {
             // (offset in words, count, values): the values copied at the call.
             Stage& sg = stage_of();
-            const uint32_t at = k.r[0], count = static_cast<uint32_t>(k.data.size());
+            const uint32_t at = k.r[0], count = k.data_size;
             if (at + count > sg.consts.size()) rt::fatal(nullptr, "renderer: %s past the constant file (%u + %u)", k.name, at, count);
-            std::copy_n(k.data.begin(), count, sg.consts.begin() + at);
+            std::copy_n(k.data, count, sg.consts.begin() + at);
             sg.consts_dirty = true;
         } else if (name == "GX2SetVertexUniformBlock" || name == "GX2SetPixelUniformBlock") {
             // (location, size, data)
