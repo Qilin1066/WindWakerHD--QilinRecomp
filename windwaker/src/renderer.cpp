@@ -1605,7 +1605,11 @@ struct Renderer::Impl {
     std::vector<uint32_t> written_pages;
     bool watching_writes = false;
     void note_writes() {
-        watching_writes = rt::take_written_pages(written_pages);
+        // Only where textures are (the query's time goes by the range).
+        uint32_t lo = 0xFFFFFFFFu, hi = 0;
+        for (const auto& [key, x] : textures_)
+            for (const auto& [at, n] : x.spans) lo = std::min(lo, at), hi = std::max(hi, uint32_t(std::min<uint64_t>(uint64_t(at) + n, 0xFFFFFFFFu)));
+        watching_writes = rt::take_written_pages(written_pages, lo, hi);
         if (!watching_writes || written_pages.empty()) return;
         std::sort(written_pages.begin(), written_pages.end());
         for (auto& [key, x] : textures_) {
