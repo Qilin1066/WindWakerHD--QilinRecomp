@@ -370,6 +370,7 @@ struct Recording {
 
 std::map<uint32_t, Recording> g_lists;  // display lists, by the buffer the game gave
 std::array<uint32_t, 3> g_open_list{};  // each core's buffer being recorded into (0: the frame)
+std::array<Recording*, 3> g_open_recording{};  // and its recording (map entries don't move)
 Recording g_frame;
 // Each command's data pointed into its frame's words (once they no longer move).
 void point_data(std::vector<Command>& commands, const std::vector<uint32_t>& words) {
@@ -389,7 +390,7 @@ size_t calling_core(rt::Cpu& c) {
 }
 
 Recording& target(size_t core) {
-    return g_open_list[core] ? g_lists[g_open_list[core]] : g_frame;
+    return g_open_recording[core] ? *g_open_recording[core] : g_frame;
 }
 
 std::atomic<uint64_t> g_recorded{0};  // drawing calls recorded so far (gx2::commands_recorded)
@@ -541,7 +542,8 @@ void GX2BeginDisplayListEx(rt::Cpu& c) {
     for (size_t other = 0; other < g_open_list.size(); ++other)
         if (g_open_list[other] == c.r[3]) rt::fatal(&c, "GX2BeginDisplayListEx at %08X, which core %zu is recording", c.r[3], other);
     g_open_list[core] = c.r[3];
-    g_lists[c.r[3]].clear();
+    g_open_recording[core] = &g_lists[c.r[3]];
+    g_open_recording[core]->clear();
 }
 // uint32_t GX2EndDisplayList(void* list): the bytes used. The list is the
 // runtime's, not command packets: a size of 4 bytes a command, as close to
@@ -553,6 +555,7 @@ void GX2EndDisplayList(rt::Cpu& c) {
         rt::fatal(&c, "GX2EndDisplayList(%08X) while %08X is being recorded on this core", c.r[3], g_open_list[core]);
     const uint32_t used = static_cast<uint32_t>(std::max<size_t>(g_lists[c.r[3]].commands.size(), 1) * 4);
     g_open_list[core] = 0;
+    g_open_recording[core] = nullptr;
     c.r[3] = used;
 }
 // void GX2CallDisplayList(const void* list, uint32_t bytes), and Direct.
