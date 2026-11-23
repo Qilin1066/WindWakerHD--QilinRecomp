@@ -1023,76 +1023,113 @@ void gpu_wait_idle() {
     if (g_renderer) gpu_thread().wait_idle();
 }
 
-// QILIN_WATCH=address (hex, guest): on Windows, the page holding it is made
-// read-only at each frame's end, and the first write to it after is logged
-// with the lifted function that made it (the page is then writable again
-// until the next frame's end). Every 300 frames: the writers so far, and
-// whether they wrote the watched word itself. For finding what updates the
-// game's per-frame state (roadmap step 8).
+// QILIN_WATCH=address[,address...] (hex, guest), and addresses added while
+// running (gx2::watch_address: QILIN_WATCH_FIELDS, frame_rate.cpp): on
+// Windows, the pages holding them are made read-only at each frame's end,
+// and every write to them is counted with the lifted function that made it
+// (each write single-stepped, the page protected again after it). Every 300
+// frames, for each address: the writers so far, and whether they wrote the
+// watched word itself. For finding what updates the game's per-frame state
+// (roadmap step 8).
 #if defined(_WIN32)
 namespace watch {
-uint32_t g_address = 0;
-uint8_t* g_page = nullptr;
+struct Watched {
+    uint32_t address;
+    uint8_t* page;
+};
 std::mutex g_mutex;
-std::map<std::pair<uint32_t, bool>, unsigned> g_writers;  // (function, the watched word itself), count
-thread_local bool tl_stepping = false;  // this thread is past a write, to protect the page again after it
+std::vector<Watched> g_watched;                                        // (under g_mutex)
+std::map<std::tuple<uint32_t, uint32_t, bool>, unsigned> g_writers;   // (address, function, the word itself), count
+std::vector<uint32_t> g_wanted;                                        // added, not yet armed
+thread_local uint8_t* tl_stepping = nullptr;  // the page this thread wrote past, to protect again after the write
+bool g_handler = false;
 LONG CALLBACK on_fault(EXCEPTION_POINTERS* e) {
     const EXCEPTION_RECORD& r = *e->ExceptionRecord;
 #if defined(_M_X64) || defined(__x86_64__)
     if (r.ExceptionCode == EXCEPTION_SINGLE_STEP && tl_stepping) {
-        tl_stepping = false;
         DWORD old;
-        VirtualProtect(g_page, 4096, PAGE_READONLY, &old);
+        VirtualProtect(tl_stepping, 4096, PAGE_READONLY, &old);
+        tl_stepping = nullptr;
         e->ContextRecord->EFlags &= ~0x100u;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 #endif
     if (r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 2 || r.ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
     const auto at = reinterpret_cast<uint8_t*>(r.ExceptionInformation[1]);
-    if (!g_page || at < g_page || at >= g_page + 4096) return EXCEPTION_CONTINUE_SEARCH;
-    DWORD old;
-    VirtualProtect(g_page, 4096, PAGE_READWRITE, &old);
-#if defined(_M_X64) || defined(__x86_64__)
-    const uintptr_t pc = e->ContextRecord->Rip;
-#else
-    const uintptr_t pc = e->ContextRecord->Pc;
-#endif
-    const uint32_t guest = uint32_t(at - rt::guest_ptr(0));
+    uint8_t* page = nullptr;
     {
         const std::lock_guard g(g_mutex);
-        ++g_writers[{rt::function_at_host(pc), (guest & ~3u) == (g_address & ~3u)}];
+        for (const Watched& w : g_watched)
+            if (at >= w.page && at < w.page + 4096) page = w.page;
+        if (!page) return EXCEPTION_CONTINUE_SEARCH;
+#if defined(_M_X64) || defined(__x86_64__)
+        const uintptr_t pc = e->ContextRecord->Rip;
+#else
+        const uintptr_t pc = e->ContextRecord->Pc;
+#endif
+        const uint32_t guest = uint32_t(at - rt::guest_ptr(0));
+        const uint32_t fn = rt::function_at_host(pc);
+        for (const Watched& w : g_watched)
+            if (w.page == page) ++g_writers[{w.address, fn, (guest & ~3u) == (w.address & ~3u)}];
     }
+    DWORD old;
+    VirtualProtect(page, 4096, PAGE_READWRITE, &old);
 #if defined(_M_X64) || defined(__x86_64__)
     // Past this one write (single-stepped), the page is protected again: every write is seen.
-    tl_stepping = true;
+    tl_stepping = page;
     e->ContextRecord->EFlags |= 0x100u;
 #endif
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 void arm(uint64_t frame) {
-    static const uint32_t address = [] {
-        const char* e = std::getenv("QILIN_WATCH");
-        return e && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 16)) : 0u;
-    }();
-    if (!address) return;
-    if (!g_page) {
-        g_address = address;
-        g_page = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(rt::guest_ptr(address)) & ~uintptr_t{4095});
-        AddVectoredExceptionHandler(1, on_fault);
-        rt::log("watch: writes to the page of %08X", address);
+    static bool parsed = false;
+    if (!parsed) {
+        parsed = true;
+        if (const char* e = std::getenv("QILIN_WATCH"); e && *e) {
+            const std::lock_guard g(g_mutex);
+            for (const char* p = e; *p;) {
+                char* end = nullptr;
+                const unsigned long v = std::strtoul(p, &end, 16);
+                if (end == p) break;
+                g_wanted.push_back(static_cast<uint32_t>(v));
+                p = *end == ',' ? end + 1 : end;
+            }
+        }
     }
-    DWORD old;
-    VirtualProtect(g_page, 4096, PAGE_READONLY, &old);
+    std::vector<uint8_t*> pages;
+    {
+        const std::lock_guard g(g_mutex);
+        for (uint32_t a : g_wanted) {
+            uint8_t* page = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(rt::guest_ptr(a)) & ~uintptr_t{4095});
+            g_watched.push_back({a, page});
+            rt::log("watch: writes to the page of %08X", a);
+        }
+        g_wanted.clear();
+        if (g_watched.empty()) return;
+        if (!g_handler) AddVectoredExceptionHandler(1, on_fault), g_handler = true;
+        for (const Watched& w : g_watched) pages.push_back(w.page);
+    }
+    for (uint8_t* page : pages) {
+        DWORD old;
+        VirtualProtect(page, 4096, PAGE_READONLY, &old);
+    }
     if (frame % 300 == 0) {
         const std::lock_guard g(g_mutex);
-        std::string line;
-        for (const auto& [k, n] : g_writers) {
-            char item[64];
-            std::snprintf(item, sizeof item, " fn_%08X%s x%u", k.first, k.second ? "(the word)" : "", n);
-            line += item;
+        for (const Watched& w : g_watched) {
+            std::string line;
+            for (const auto& [k, n] : g_writers) {
+                if (std::get<0>(k) != w.address) continue;
+                char item[64];
+                std::snprintf(item, sizeof item, " fn_%08X%s x%u", std::get<1>(k), std::get<2>(k) ? "(the word)" : "", n);
+                line += item;
+            }
+            rt::log("watch: writers to the page of %08X:%s", w.address, line.c_str());
         }
-        rt::log("watch: writers to the page of %08X:%s", address, line.c_str());
     }
+}
+void add(uint32_t address) {
+    const std::lock_guard g(g_mutex);
+    g_wanted.push_back(address);
 }
 }  // namespace watch
 #endif
@@ -1383,6 +1420,13 @@ void set_present_sink(void (*sink)(uint32_t tv, uint32_t drc, uint64_t frame)) {
 
 namespace gx2 {
 uint64_t commands_recorded() { return g_recorded.load(std::memory_order_relaxed); }
+void watch_address(uint32_t address) {
+#if defined(_WIN32)
+    watch::add(address);
+#else
+    (void)address;
+#endif
+}
 
 const uint8_t* FrameMemory::find(uint32_t address, uint32_t size) const { return FrameMemory_find(*this, address, size); }
 
