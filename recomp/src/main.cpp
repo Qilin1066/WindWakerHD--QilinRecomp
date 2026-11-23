@@ -493,20 +493,20 @@ int cmd_lift(const Args& a) {
             out.append(code, from, end > code.size() ? code.size() - from : end - from);
             from = std::min(end, code.size());
             if (end + 4 > code.size() || code.compare(end, 4, "(c);") != 0) continue;
-            uint32_t a = 0;
+            uint32_t callee = 0;
             bool hex = true;
             for (size_t i = at + 3; i < end; ++i) {
                 const char ch = code[i];
                 hex = hex && std::isxdigit(static_cast<unsigned char>(ch));
-                a = a * 16 + uint32_t(std::isdigit(static_cast<unsigned char>(ch)) ? ch - '0' : (ch | 0x20) - 'a' + 10);
+                callee = callee * 16 + uint32_t(std::isdigit(static_cast<unsigned char>(ch)) ? ch - '0' : (ch | 0x20) - 'a' + 10);
             }
-            if (!hex || !leaves.contains(a)) continue;
+            if (!hex || !leaves.contains(callee)) continue;
             out += "_i";
-            used.insert(a);
+            used.insert(callee);
         }
         out.append(code, from, std::string::npos);
         std::string copies;
-        for (uint32_t a : used) copies += leaves.at(a);
+        for (uint32_t leaf : used) copies += leaves.at(leaf);
         code = copies + out;
     };
     std::println("{} small leaf functions copied into the files that call them", leaves.size());

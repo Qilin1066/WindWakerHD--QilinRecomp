@@ -2144,12 +2144,12 @@ struct Renderer::Impl {
                 if (!indexed) return i;
                 // Big-endian, or the _LE types little-endian.
                 if (wide) {
-                    const uint8_t* p = list + 4 * size_t(i);
-                    return big ? uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]
-                               : uint32_t(p[3]) << 24 | uint32_t(p[2]) << 16 | uint32_t(p[1]) << 8 | p[0];
+                    const uint8_t* w = list + 4 * size_t(i);
+                    return big ? uint32_t(w[0]) << 24 | uint32_t(w[1]) << 16 | uint32_t(w[2]) << 8 | w[3]
+                               : uint32_t(w[3]) << 24 | uint32_t(w[2]) << 16 | uint32_t(w[1]) << 8 | w[0];
                 }
-                const uint8_t* p = list + 2 * size_t(i);
-                return big ? uint32_t(p[0]) << 8 | p[1] : uint32_t(p[1]) << 8 | p[0];
+                const uint8_t* h = list + 2 * size_t(i);
+                return big ? uint32_t(h[0]) << 8 | h[1] : uint32_t(h[1]) << 8 | h[0];
             };
             const uint32_t n = remapped_count(remap, count);
             const Upload u = upload(uint64_t(n) * 4, 4);
