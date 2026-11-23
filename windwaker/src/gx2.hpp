@@ -23,8 +23,12 @@ struct Command {
     // command buffer then (a structure may be on the program's stack):
     // GX2Set*UniformReg's values, then the structures the call was given
     // (colour and depth buffers, surfaces, textures, samplers, shaders),
-    // word by word as read from guest memory.
-    std::vector<uint32_t> data;
+    // word by word as read from guest memory. Kept in the frame's words (or
+    // a display list's), from data_at: one buffer for the frame, not one
+    // for each of its thousands of commands. `data` points there once the
+    // frame is handed over.
+    uint32_t data_at = 0, data_size = 0;
+    const uint32_t* data = nullptr;
     static constexpr uint32_t kNone = ~0u;
     uint32_t structs[2] = {kNone, kNone};  // where in `data` each structure starts (kNone: none passed)
 
@@ -35,6 +39,7 @@ struct Command {
 
 struct Frame {
     std::vector<Command> commands;
+    std::vector<uint32_t> words;  // the commands' copied words (Command::data_at)
     uint64_t number = 0;
     // The scan buffers' sizes (the television's by its render mode; the
     // GamePad's is 854x480) and whether each is shown.

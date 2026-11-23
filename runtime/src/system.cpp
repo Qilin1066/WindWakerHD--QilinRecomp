@@ -137,6 +137,24 @@ void call_native_address(Cpu& c, uint32_t address) {
     if (g_after) g_after(c);
 }
 
+}  // namespace
+
+// An import's thunk (table.cpp), by the import's index: on_replaced without
+// the search for it.
+void call_import(Cpu& c, uint32_t index) {
+    const ImportEntry& e = g->program.imports[index];
+    const Native fn = g->natives[index];
+    if (!fn) [[unlikely]]
+        fatal(&c, "no native code yet for %s (%s), called from %08X", e.name, e.library, c.lr);
+    if (g->trace && traced(e.library, e.name)) [[unlikely]]
+        emit("trace: %s (r3=%08X r4=%08X r5=%08X) from %08X\n", e.name, c.r[3], c.r[4], c.r[5], c.lr);
+    if (g_before) g_before(c);
+    fn(c);
+    if (g_after) g_after(c);
+}
+
+namespace {
+
 void on_replaced(Cpu& c, uint32_t f) {
     const ImportEntry* e = import_at(f);
     if (!e) fatal(&c, "%08X was called as an import, and isn't one (from %08X)", f, c.lr);
