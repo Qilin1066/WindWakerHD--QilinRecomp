@@ -176,22 +176,28 @@ private:
     // placeholder until the function's uses are known.
     std::string sync_out() { return "@OUT@"; }
     std::string sync_in() { return "@IN@"; }
+    std::string sync_in_volatile() { return "@INV@"; }  // after a call to a function that keeps the ABI
 
 public:
     std::string expand(const std::string& code) const {
-        std::string out_s, in_s;
+        std::string out_s, in_s, in_v;  // in_v: only what a callee keeping the ABI may change
+        auto volatile_gpr = [](unsigned n) { return n == 0 || (n >= 3 && n <= 12); };
         for (unsigned n : gprs_) {
             out_s += std::format("c.r[{0}] = r{0}; ", n);
             in_s += std::format("r{0} = c.r[{0}]; ", n);
+            if (volatile_gpr(n)) in_v += std::format("r{0} = c.r[{0}]; ", n);
         }
         for (unsigned n : fprs_) {
             out_s += std::format("c.ps0[{0}] = f{0}; ", n);
             in_s += std::format("f{0} = c.ps0[{0}]; ", n);
+            if (n < 14) in_v += std::format("f{0} = c.ps0[{0}]; ", n);
         }
         for (unsigned n : ps1s_) {
             out_s += std::format("c.ps1[{0}] = p{0}; ", n);
             in_s += std::format("p{0} = c.ps1[{0}]; ", n);
+            if (n < 14) in_v += std::format("p{0} = c.ps1[{0}]; ", n);
         }
+        const size_t shared_from = in_s.size();  // what follows is read back after any call
         if (!crs_.empty()) {
             uint32_t keep = 0xFFFFFFFFu;
             std::string merged;
@@ -212,8 +218,9 @@ public:
                 out_s += std::format("c.xer_{0} = {0}; ", s);
                 in_s += std::format("{0} = c.xer_{0}; ", s);
             }
+        in_v += in_s.substr(shared_from);
         std::string r = code;
-        for (auto [ph, with] : {std::pair{std::string("@OUT@"), out_s}, std::pair{std::string("@IN@"), in_s}})
+        for (auto [ph, with] : {std::pair{std::string("@OUT@"), out_s}, std::pair{std::string("@INV@"), in_v}, std::pair{std::string("@IN@"), in_s}})
             for (size_t p; (p = r.find(ph)) != std::string::npos;) r.replace(p, ph.size(), with);
         return r;
     }
@@ -259,7 +266,8 @@ private:
 
     std::string call_to(uint32_t target) {
         callees_.insert(target);
-        return std::format("{} {}(c); {}", sync_out(), fn_name(target), sync_in());
+        const bool abi = f_.keeps_abi && f_.keeps_abi(target);
+        return std::format("{} {}(c); {}", sync_out(), fn_name(target), abi ? sync_in_volatile() : sync_in());
     }
 
     // A paired result: each half computed from the old values, then both written.

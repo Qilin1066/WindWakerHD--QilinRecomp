@@ -35,6 +35,10 @@ struct LiftInput {
     std::function<bool(uint32_t)> is_function;          // a known function start (tail and call targets)
     // A call target that is pure (idle.hpp), with its effects: lets poll loops call getters.
     std::function<bool(uint32_t, RegEffects&)> pure_call;
+    // A direct call target that keeps the calling convention: r1, r2 and
+    // r13-r31, f14-f31 (both halves) as it found them. After a call to one,
+    // only the volatile registers are read back (null: all, after every call).
+    std::function<bool(uint32_t)> keeps_abi;
 };
 
 struct Lifted {
