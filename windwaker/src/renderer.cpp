@@ -119,6 +119,14 @@ struct Stage {
     std::array<Words, 18> textures;
     std::array<Words, 18> samplers;
     std::array<std::array<float, 4>, 18> borders{};  // each sampler's border colour (GX2Set*SamplerBorderColor), RGBA
+    uint64_t units_version = 0;  // which textures, samplers and border colours these are, renderer-wide (0: none set)
+    // The descriptor set the last draw made of them, while nothing it was made of has changed.
+    struct {
+        uint64_t version = ~0ull, frame = ~0ull, targets = 0, textures = 0;
+        float scale = 0;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        uint32_t cubes = 0, volumes = 0, scaled = 0;
+    } last_set;
     Words shader;
 };
 
@@ -579,6 +587,7 @@ struct Renderer::Impl {
         }
         rt::log("renderer: %s buffer at %08X: %ux%u (%ux%u drawn, %u samples), GX2 format %03X, %u levels, %u layers",
                 depth ? "depth" : "colour", s.image, s.width, s.height, t.ew, t.eh, uint32_t(t.samples), s.format, s.levels, layers);
+        ++targets_version;
         Target& made = targets.emplace(key, t).first->second;
         if (older != targets.end()) {
             Target& o = older->second;
@@ -596,6 +605,7 @@ struct Renderer::Impl {
             barrier();
             retired[frame % kSlots].targets.push_back(std::move(o));
             targets.erase(older);
+            ++targets_version;
         }
         return made;
     }
@@ -922,13 +932,16 @@ struct Renderer::Impl {
         } else if (name == "GX2SetVertexTexture" || name == "GX2SetPixelTexture") {
             if (k.r[1] >= 18) rt::fatal(nullptr, "renderer: %s on unit %u", k.name, k.r[1]);
             stage_of().textures[k.r[1]] = copy_of(k, 0, 0x9C);
+            stage_of().units_version = ++units_versions;
         } else if (name == "GX2SetVertexSampler" || name == "GX2SetPixelSampler") {
             if (k.r[1] >= 18) rt::fatal(nullptr, "renderer: %s on unit %u", k.name, k.r[1]);
             stage_of().samplers[k.r[1]] = copy_of(k, 0, 0x0C);
+            stage_of().units_version = ++units_versions;
         } else if (name == "GX2SetVertexSamplerBorderColor" || name == "GX2SetPixelSamplerBorderColor") {
             // (unit, red, green, blue, alpha)
             if (k.r[0] >= 18) rt::fatal(nullptr, "renderer: %s on unit %u", k.name, k.r[0]);
             for (int i = 0; i < 4; ++i) stage_of().borders[k.r[0]][size_t(i)] = static_cast<float>(k.f[i]);
+            stage_of().units_version = ++units_versions;
         } else if (name == "GX2SetPointSize") {
             // (width, height): Vulkan's points are square, so the larger.
             const float size = static_cast<float>(std::max(k.f[0], k.f[1]));
@@ -1518,6 +1531,7 @@ struct Renderer::Impl {
             } else {
                 retired[frame % kSlots].keyed.emplace_back(it->first, std::move(it->second));
                 textures_.erase(it);
+                ++textures_version;
                 it = textures_.end();
             }
         }
@@ -1570,6 +1584,7 @@ struct Renderer::Impl {
             barrier();
             x.hash = hash_spans(x.spans);
             it = textures_.emplace(key, std::move(x)).first;
+            ++textures_version;
             ++texture_loads;
         }
         Texture& x = it->second;
@@ -1605,12 +1620,30 @@ struct Renderer::Impl {
     std::vector<uint32_t> written_pages;
     bool watching_writes = false;
     void note_writes() {
-        // Only where textures are (the query's time goes by the range).
-        uint32_t lo = 0xFFFFFFFFu, hi = 0;
+        // Only the textures' own memory (the query's time goes by the range
+        // asked about): their spans, page-aligned, sorted and merged where
+        // they're close.
+        written_ranges.clear();
         for (const auto& [key, x] : textures_)
-            for (const auto& [at, n] : x.spans) lo = std::min(lo, at), hi = std::max(hi, uint32_t(std::min<uint64_t>(uint64_t(at) + n, 0xFFFFFFFFu)));
-        watching_writes = rt::take_written_pages(written_pages, lo, hi);
-        if (!watching_writes || written_pages.empty()) return;
+            for (const auto& [at, n] : x.spans)
+                if (n) written_ranges.push_back({at & ~4095u, uint32_t(std::min<uint64_t>((uint64_t(at) + n + 4095) & ~uint64_t{4095}, 0xFFFFF000u))});
+        std::sort(written_ranges.begin(), written_ranges.end());
+        size_t merged = 0;
+        for (const auto& r : written_ranges) {
+            if (merged && r.first <= written_ranges[merged - 1].second + 0x10000) written_ranges[merged - 1].second = std::max(written_ranges[merged - 1].second, r.second);
+            else written_ranges[merged++] = r;
+        }
+        written_ranges.resize(merged);
+        written_pages.clear();
+        watching_writes = true;
+        for (const auto& [lo, hi] : written_ranges) {
+            if (!rt::take_written_pages(range_pages, lo, hi)) {
+                watching_writes = false;
+                return;
+            }
+            written_pages.insert(written_pages.end(), range_pages.begin(), range_pages.end());
+        }
+        if (written_pages.empty()) return;
         std::sort(written_pages.begin(), written_pages.end());
         for (auto& [key, x] : textures_) {
             if (x.changed) continue;
@@ -1623,6 +1656,8 @@ struct Renderer::Impl {
             }
         }
     }
+    std::vector<std::pair<uint32_t, uint32_t>> written_ranges;
+    std::vector<uint32_t> range_pages;
 
     // GX2Invalidate(mode, address, size): textures over memory the CPU wrote are read again.
     void invalidate(uint32_t mode, uint32_t address, uint32_t size) {
@@ -1710,7 +1745,23 @@ struct Renderer::Impl {
     }
 
     // One stage's textures and samplers, written to a new descriptor set.
+    // Counters for the texture set cache (Stage::last_set): the stages'
+    // units set, the render targets made or dropped, the textures read or dropped.
+    uint64_t units_versions = 0, targets_version = 0, textures_version = 0;
+
     VkDescriptorSet textures(Stage& sg, Units& units) {
+        // The same units as the stage's last draw, nothing they're made of changed: its set.
+        auto& c = sg.last_set;
+        if (!logging && c.version == sg.units_version && c.frame == frame && c.targets == targets_version && c.textures == textures_version &&
+            c.scale == draw_scale) {
+            units = {c.cubes, c.volumes, c.scaled};
+            return c.set;
+        }
+        const VkDescriptorSet set = make_textures(sg, units);
+        c = {sg.units_version, frame, targets_version, textures_version, draw_scale, set, units.cubes, units.volumes, units.targets};
+        return set;
+    }
+    VkDescriptorSet make_textures(Stage& sg, Units& units) {
         units = {};
         uint32_t& cubes = units.cubes;
         uint32_t& volumes = units.volumes;
@@ -2311,6 +2362,7 @@ struct Renderer::Impl {
         if (remake && !targets.empty()) {
             for (auto& [k, t] : targets) retired[index].targets.push_back(std::move(t));
             targets.clear();
+            ++targets_version;
             rt::log("renderer: render targets made again: %.0f%% of the game's resolution, MSAA %ux", double(scale) * 100.0, o.msaa);
         }
     }
