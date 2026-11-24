@@ -2287,17 +2287,17 @@ struct Renderer::Impl {
             // Each pixel twice: as the draw is, and with the depth test off (what the
             // depth test turned away is the difference).
             if (probing && probe_draws.size() + 2 * probe_pixels().size() <= kProbes) {
-                for (const bool depth : {true, false}) {
-                    if (!depth) vkCmdSetDepthTestEnable(cmd, VK_FALSE);
+                for (const bool probe_depth : {true, false}) {
+                    if (!probe_depth) vkCmdSetDepthTestEnable(cmd, VK_FALSE);
                     for (size_t i = 0; i < probe_pixels().size(); ++i) {
-                        const auto& p = probe_pixels()[i];
-                        const VkRect2D one{{int32_t(scaled_floor(p[0])), int32_t(scaled_floor(p[1]))}, {1, 1}};
-                        vkCmdSetScissor(cmd, 0, 1, &one);
-                        const uint32_t q = uint32_t(probe_draws.size());
-                        vkCmdBeginQuery(cmd, probe_pool, q, 0);
+                        const auto& probe_at = probe_pixels()[i];
+                        const VkRect2D probe_rect{{int32_t(scaled_floor(probe_at[0])), int32_t(scaled_floor(probe_at[1]))}, {1, 1}};
+                        vkCmdSetScissor(cmd, 0, 1, &probe_rect);
+                        const uint32_t query = uint32_t(probe_draws.size());
+                        vkCmdBeginQuery(cmd, probe_pool, query, 0);
                         call();
-                        vkCmdEndQuery(cmd, probe_pool, q);
-                        probe_draws.push_back({draws, i + (depth ? 0 : 0x10000)});
+                        vkCmdEndQuery(cmd, probe_pool, query);
+                        probe_draws.push_back({draws, i + (probe_depth ? 0 : 0x10000)});
                     }
                 }
                 vkCmdSetDepthTestEnable(cmd, want.depth_test);
@@ -2439,17 +2439,17 @@ struct Renderer::Impl {
             vkDeviceWaitIdle(gpu.device);
         }
         if (probing && !probe_draws.empty()) {
-            std::vector<uint64_t> samples(probe_draws.size());
-            vkGetQueryPoolResults(gpu.device, probe_pool, 0, uint32_t(samples.size()), samples.size() * sizeof(uint64_t), samples.data(),
+            std::vector<uint64_t> probe_samples(probe_draws.size());
+            vkGetQueryPoolResults(gpu.device, probe_pool, 0, uint32_t(probe_samples.size()), probe_samples.size() * sizeof(uint64_t), probe_samples.data(),
                                   sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-            std::ofstream out(dir + "/frame" + std::to_string(number) + "_pixel.txt");
-            out << "the draws reaching each pixel of their targets (samples passed; \"no depth\": with the depth test off)\n";
-            for (size_t i = 0; i < samples.size(); ++i)
-                if (samples[i]) {
-                    const size_t which = probe_draws[i].second;
-                    const auto& p = probe_pixels()[which & 0xFFFF];
-                    out << "pixel " << p[0] << "," << p[1] << ": draw " << probe_draws[i].first << ": " << samples[i]
-                        << (which & 0x10000 ? " no depth\n" : "\n");
+            std::ofstream probe_out(dir + "/frame" + std::to_string(number) + "_pixel.txt");
+            probe_out << "the draws reaching each pixel of their targets (samples passed; \"no depth\": with the depth test off)\n";
+            for (size_t i = 0; i < probe_samples.size(); ++i)
+                if (probe_samples[i]) {
+                    const size_t probe_which = probe_draws[i].second;
+                    const auto& probe_at = probe_pixels()[probe_which & 0xFFFF];
+                    probe_out << "pixel " << probe_at[0] << "," << probe_at[1] << ": draw " << probe_draws[i].first << ": " << probe_samples[i]
+                        << (probe_which & 0x10000 ? " no depth\n" : "\n");
                 }
         }
         probing = false;
