@@ -704,6 +704,10 @@ bool clouds(rt::Cpu& c) {
 // 10474AC4, 1048D0A8 (by the step itself) and 1046D9D4 to 1046D9E0 (by
 // the environment, fn_0246C08C).
 constexpr uint32_t kCounter = 0x0200E6EC;
+// The time of day (the game's state +0x4F24, 0 to 360, advanced by its rate
+// at +0x4F1C each step): its change a frame scaled by s (not across its
+// wrap to 0, and not a jump: a setting, or a sleep).
+constexpr uint32_t kTimeOfDay = 0x10473FD4;
 constexpr uint32_t kStepCounters[] = {0x101FF560, 0x10474AC4, 0x1048D0A8, 0x1046D9D4, 0x1046D9D8, 0x1046D9DC, 0x1046D9E0};
 bool counter(rt::Cpu& c) {
     if (g_tick) rt::call_original(c, kCounter);
@@ -719,7 +723,8 @@ constexpr uint32_t kGameStep = 0x025F16EC;
 // five seconds, at any frame rate (at 30 too): the game's speed, read from
 // its own state.
 struct Travel {
-    double link = 0, eye = 0, drained = 0;
+    double link = 0, eye = 0, drained = 0, day = 0;
+    float day_was = -1;
     uint32_t stamina_was = 0;
     float link_was[3] = {}, eye_was[3] = {};
     bool have = false;
@@ -730,6 +735,9 @@ void measure(rt::Cpu& c) {
     rt::call(c, 0x025200D8);
     const uint32_t info = c.r[3];
     c.r[3] = r3;
+    const float day = peekf(kTimeOfDay);
+    if (g_travel.day_was >= 0 && day >= g_travel.day_was && day - g_travel.day_was < 5.0f) g_travel.day += day - g_travel.day_was;
+    g_travel.day_was = day;
     const uint32_t stamina = rt::peek32(info + 0x5B4C);
     if (stamina < g_travel.stamina_was) g_travel.drained += g_travel.stamina_was - stamina;
     g_travel.stamina_was = stamina;
@@ -756,9 +764,9 @@ void measure(rt::Cpu& c) {
     const auto now = std::chrono::steady_clock::now();
     if (now - report >= std::chrono::seconds(5)) {
         const double secs = std::chrono::duration<double>(now - report).count();
-        rt::log("measure: Link went %.1f units a second, the camera's eye %.1f; swim stamina drained %.1f a second", g_travel.link / secs,
-                g_travel.eye / secs, g_travel.drained / secs);
-        g_travel.link = g_travel.eye = g_travel.drained = 0;
+        rt::log("measure: Link went %.1f units a second, the camera's eye %.1f; swim stamina drained %.1f a second; the time of day %.4f a second",
+                g_travel.link / secs, g_travel.eye / secs, g_travel.drained / secs, g_travel.day / secs);
+        g_travel.link = g_travel.eye = g_travel.drained = g_travel.day = 0;
         report = now;
     }
 }
@@ -803,8 +811,15 @@ struct KindFields {
     uint32_t kind;
     std::vector<uint32_t> offsets;  // floats
     std::vector<uint32_t> angles = {};  // 16-bit, turning steadily
+    // Exclusive: every field the process moves is here, and the per-function
+    // conversions pass through while it runs. Additive: only the fields
+    // measured still whole-step are here, and the conversions go on scaling
+    // the rest (a process moving only now and then by them).
+    bool exclusive = true;
 };
 const std::vector<KindFields> kScaledKinds = {
+    {320, {0x380, 0x384, 0x950, 0x954}, {}, false},  // idle at 144: these a whole step a frame (fn_02274A80, fn_02267B64)
+    {321, {0x9B4}, {}, false},                      // fn_0227D7E0
     {255, {}, {0x30E, 0x322}},  // turning at 799 a step: its facing, its model's
     {89, {0x110, 0x114, 0x118, 0x11C, 0x120, 0x124, 0x194, 0x198, 0x19C, 0x314, 0x318, 0x31C, 0x588, 0x58C, 0x590, 0x594, 0x598, 0x59C}, {0x554, 0x556, 0x568}},
     {173, {0x4AC, 0x4B0, 0x4B4, 0x4B8, 0x4BC, 0x4C0, 0x4C4, 0x4C8, 0x4CC, 0x4D0, 0x4D4, 0x4D8, 0x4DC, 0x4E0, 0x4E4, 0x4E8, 0x4EC, 0x4F0, 0x4F4, 0x4F8, 0x4FC, 0x500, 0x504, 0x508, 0x50C, 0x510, 0x514, 0x518, 0x51C, 0x520, 0x524, 0x528, 0x52C, 0x530, 0x534, 0x538, 0x53C, 0x540, 0x544, 0x548, 0x54C, 0x550, 0x554, 0x558, 0x55C, 0x560, 0x564, 0x568, 0x56C, 0x570, 0x574, 0x578, 0x57C, 0x580, 0x584, 0x588, 0x58C, 0x59C, 0x5A0, 0x5A4, 0x5A8, 0x5AC, 0x5B0, 0x5B4, 0x5B8, 0x5BC, 0x5C0, 0x5C4, 0x5C8, 0x5D8, 0x5DC, 0x5E0, 0x5E4, 0x5E8, 0x5EC, 0x5F0, 0x5F4, 0x5F8, 0x5FC, 0x600, 0x604, 0x608, 0x60C, 0x610, 0x614, 0x618, 0x61C, 0x620, 0x624, 0x628, 0x62C, 0x630, 0x634, 0x638, 0x63C, 0x640, 0x644, 0x648, 0x64C, 0x650, 0x654, 0x658, 0x65C, 0x660, 0x664, 0x668, 0x66C, 0x670, 0x674, 0x678, 0x67C, 0x680, 0x684, 0x688, 0x68C, 0x690, 0x694, 0x698, 0x69C, 0x6A0, 0x6A4, 0x6A8, 0x6AC, 0x6B0, 0x6B4, 0x6B8, 0x6C8, 0x6CC, 0x6D0, 0x6D4, 0x6D8, 0x6DC, 0x6E0, 0x6E4, 0x6E8, 0x6EC, 0x6F0, 0x6F4, 0x6F8, 0x6FC, 0x700, 0x704, 0x708, 0x70C, 0x710, 0x714, 0x718, 0x71C, 0x720, 0x724, 0x728, 0x72C, 0x730, 0x734, 0x738, 0x73C, 0x740, 0x744, 0x748, 0x74C, 0x750, 0x754, 0x758, 0x75C, 0x760, 0x764, 0x768, 0x76C, 0x770, 0x774, 0x778, 0x77C, 0x780, 0x784, 0x788, 0x78C, 0x790, 0x794, 0x798, 0x79C, 0x7A0, 0x7A4, 0x7A8, 0x7AC, 0x7B0, 0x7B4, 0x7B8, 0x7BC, 0x7C0, 0x7C4, 0x7C8, 0x7CC, 0x7D0, 0x7D4, 0x7D8, 0x7DC, 0x7E0, 0x7E4, 0x7E8, 0x7EC, 0x7F0, 0x7F4, 0x7F8, 0x7FC}},
@@ -849,7 +864,7 @@ void run_process(rt::Cpu& c) {
     const size_t n = std::min<size_t>(k->offsets.size(), 256), na = std::min<size_t>(k->angles.size(), 64);
     for (size_t i = 0; i < n; ++i) was[i] = peekf(process + k->offsets[i]);
     for (size_t i = 0; i < na; ++i) turned[i] = rt::peek16(process + k->angles[i]);
-    g_object_scaled = true;
+    g_object_scaled = k->exclusive;
     rt::call_original(c, kProcessExecute);
     g_object_scaled = false;
     const float t = static_cast<float>(g_step);
@@ -1014,8 +1029,14 @@ bool game_step(rt::Cpu& c) {
     uint32_t counted[std::size(kStepCounters)];
     for (size_t i = 0; i < std::size(kStepCounters); ++i) counted[i] = rt::peek32(kStepCounters[i]);
     link_fields_before(c);
+    const float day_was = peekf(kTimeOfDay);
     rt::call_original(c, kGameStep);
     link_fields_after();
+    {
+        const float day = peekf(kTimeOfDay);
+        if (std::isfinite(day) && std::isfinite(day_was) && day != day_was && std::abs(day - day_was) < 5.0f)
+            pokef(kTimeOfDay, day_was + (day - day_was) * static_cast<float>(g_step));
+    }
     if (!g_tick)
         for (size_t i = 0; i < std::size(kStepCounters); ++i) rt::poke32(kStepCounters[i], counted[i]);
     if (finding) compare_memory("one frame's logic (not a tick)");
