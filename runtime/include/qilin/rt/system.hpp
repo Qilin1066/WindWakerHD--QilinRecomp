@@ -134,7 +134,10 @@ void set_idle(IdleHook hook);
 
 // A Cpu for a new guest thread: zeroed registers, guest memory and the hooks.
 Cpu new_cpu();
-uint8_t* guest_base();
+// The guest's memory (set once, when it is reserved). Inline: the native
+// functions reach guest memory through it on every call.
+inline uint8_t* g_guest_base = nullptr;
+inline uint8_t* guest_base() { return g_guest_base; }
 
 // Call the guest function at `address` (lifted, or imported): fatal if there's none.
 void call(Cpu& c, uint32_t address);

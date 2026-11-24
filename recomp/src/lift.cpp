@@ -206,51 +206,82 @@ private:
     std::string sync_out() { return "@OUT@"; }
     std::string sync_in() { return "@IN@"; }
     std::string sync_in_volatile() { return "@INV@"; }  // after a call to a function that keeps the ABI
+    // Before a direct call to a function that keeps the ABI: the callee-saved
+    // registers (r14-r31, f14-f31, CR2-CR4) aren't written back. The callee
+    // saves and restores whatever the Cpu holds for them, and they aren't read
+    // back after the call (@INV@), so this function's own values stay right.
+    // Nothing else reads them as values: a native function or an override
+    // reads only the arguments, and longjmp can't work in lifted code anyway
+    // (a lifted function returns to its host caller, whatever LR says).
+    // Indirect calls, tail calls and returns write everything back.
+    std::string sync_out_abi() { return "@OUTA@"; }
 
 public:
     std::string expand(const std::string& code) const {
-        std::string out_s, in_s, in_v;  // in_v: only what a callee keeping the ABI may change
+        // in_v: only what a callee keeping the ABI may change; out_a: what it may read.
+        std::string out_s, out_a, in_s, in_v;
         auto volatile_gpr = [](unsigned n) { return n == 0 || (n >= 3 && n <= 12); };
+        auto saved_cr = [](unsigned n) { return n >= 2 && n <= 4; };
         for (unsigned n : gprs_) {
-            if (wgprs_.contains(n)) out_s += std::format("c.r[{0}] = r{0}; ", n);
+            if (wgprs_.contains(n)) {
+                out_s += std::format("c.r[{0}] = r{0}; ", n);
+                if (n < 14) out_a += std::format("c.r[{0}] = r{0}; ", n);
+            }
             in_s += std::format("r{0} = c.r[{0}]; ", n);
             if (volatile_gpr(n)) in_v += std::format("r{0} = c.r[{0}]; ", n);
         }
         for (unsigned n : fprs_) {
-            if (wfprs_.contains(n)) out_s += std::format("c.ps0[{0}] = f{0}; ", n);
+            if (wfprs_.contains(n)) {
+                out_s += std::format("c.ps0[{0}] = f{0}; ", n);
+                if (n < 14) out_a += std::format("c.ps0[{0}] = f{0}; ", n);
+            }
             in_s += std::format("f{0} = c.ps0[{0}]; ", n);
             if (n < 14) in_v += std::format("f{0} = c.ps0[{0}]; ", n);
         }
         for (unsigned n : ps1s_) {
-            if (wps1s_.contains(n)) out_s += std::format("c.ps1[{0}] = p{0}; ", n);
+            if (wps1s_.contains(n)) {
+                out_s += std::format("c.ps1[{0}] = p{0}; ", n);
+                if (n < 14) out_a += std::format("c.ps1[{0}] = p{0}; ", n);
+            }
             in_s += std::format("p{0} = c.ps1[{0}]; ", n);
             if (n < 14) in_v += std::format("p{0} = c.ps1[{0}]; ", n);
         }
-        const size_t shared_from = in_s.size();  // what follows is read back after any call
+        // What follows is read back after any call (CR2-CR4 not after one keeping the ABI).
         if (!crs_.empty()) {
-            uint32_t keep = 0xFFFFFFFFu;
-            std::string merged;
+            uint32_t keep = 0xFFFFFFFFu, keep_a = 0xFFFFFFFFu;
+            std::string merged, merged_a;
             for (unsigned n : crs_) {
-                in_s += std::format("cr{0} = (c.cr >> {1}) & 15u; ", n, 28 - 4 * n);
+                const std::string read = std::format("cr{0} = (c.cr >> {1}) & 15u; ", n, 28 - 4 * n);
+                in_s += read;
+                if (!saved_cr(n)) in_v += read;
                 if (!wcrs_.contains(n)) continue;
                 keep &= ~(15u << (28 - 4 * n));
                 merged += std::format(" | (cr{} << {})", n, 28 - 4 * n);
+                if (saved_cr(n)) continue;
+                keep_a &= ~(15u << (28 - 4 * n));
+                merged_a += std::format(" | (cr{} << {})", n, 28 - 4 * n);
             }
             if (!merged.empty()) out_s += std::format("c.cr = (c.cr & {}){}; ", hex(keep), merged);
+            if (!merged_a.empty()) out_a += std::format("c.cr = (c.cr & {}){}; ", hex(keep_a), merged_a);
         }
+        std::string specials_out, specials_in;
         for (const char* s : {"lr", "ctr"})
             if (specials_.contains(s)) {
-                if (wspecials_.contains(s)) out_s += std::format("c.{0} = {0}; ", s);
-                in_s += std::format("{0} = c.{0}; ", s);
+                if (wspecials_.contains(s)) specials_out += std::format("c.{0} = {0}; ", s);
+                specials_in += std::format("{0} = c.{0}; ", s);
             }
         for (const char* s : {"so", "ov", "ca"})
             if (specials_.contains(s)) {
-                if (wspecials_.contains(s)) out_s += std::format("c.xer_{0} = {0}; ", s);
-                in_s += std::format("{0} = c.xer_{0}; ", s);
+                if (wspecials_.contains(s)) specials_out += std::format("c.xer_{0} = {0}; ", s);
+                specials_in += std::format("{0} = c.xer_{0}; ", s);
             }
-        in_v += in_s.substr(shared_from);
+        out_s += specials_out;
+        out_a += specials_out;
+        in_s += specials_in;
+        in_v += specials_in;  // (the CR fields a callee may change are in it already)
         std::string r = code;
-        for (auto [ph, with] : {std::pair{std::string("@OUT@"), out_s}, std::pair{std::string("@INV@"), in_v}, std::pair{std::string("@IN@"), in_s}})
+        for (auto [ph, with] : {std::pair{std::string("@OUTA@"), out_a}, std::pair{std::string("@OUT@"), out_s},
+                                std::pair{std::string("@INV@"), in_v}, std::pair{std::string("@IN@"), in_s}})
             for (size_t p; (p = r.find(ph)) != std::string::npos;) r.replace(p, ph.size(), with);
         return r;
     }
@@ -297,7 +328,8 @@ private:
     std::string call_to(uint32_t target) {
         callees_.insert(target);
         const bool abi = f_.keeps_abi && f_.keeps_abi(target);
-        return std::format("{} {}(c); {}", sync_out(), fn_name(target), abi ? sync_in_volatile() : sync_in());
+        return abi ? std::format("{} {}(c); {}", sync_out_abi(), fn_name(target), sync_in_volatile())
+                   : std::format("{} {}(c); {}", sync_out(), fn_name(target), sync_in());
     }
 
     // A paired result: each half computed from the old values, then both written.
