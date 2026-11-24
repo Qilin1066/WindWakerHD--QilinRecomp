@@ -37,6 +37,7 @@ public:
         float light = 1.0f;       // the light and ambient-occlusion buffers', times `scale`
         float lod_bias = 0.0f;    // added to the game's compressed textures' LOD bias
         float bloom = 1.0f;       // the bloom's strength, times the game's
+        float occlusion = 1.0f;   // the ambient occlusion's strength, times the game's
         bool operator==(const Options&) const = default;
     };
     void set_options(const Options& o);

@@ -88,6 +88,7 @@ struct Settings {
     unsigned light_resolution = 100;  // the light and ambient-occlusion buffers', percent on top of internal_scale: 100-200
     int lod_bias = 0;                 // texture LOD bias in quarters (-8 to 8: -2 to +2), on the game's compressed textures
     unsigned bloom = 100;             // the bloom's strength, percent of the game's: 0-150
+    unsigned occlusion = 100;         // the ambient occlusion's strength, percent of the game's: 0-150
     unsigned anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     std::string gpu;                  // the graphics device's name (empty: the best one)
