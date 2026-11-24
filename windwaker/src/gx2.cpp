@@ -442,9 +442,15 @@ struct RecordSpec {
     uint8_t reads = 0;  // the memory it has the GPU read: 1 a vertex buffer, 2 a uniform block, 3 indices
     bool stack_args = false;   // integer arguments past the eighth, from the caller's stack
     bool uniform_regs = false;  // GX2Set*UniformReg: the values copied
+    bool fetch = false;         // GX2SetFetchShader: its attribute streams copied too
     const void* copied = nullptr;  // the structures copied (a Copied), or none
 };
 RecordSpec spec_of(const char* name);
+
+// GX2InitFetchShaderEx's records (below): the tag at the start of the buffer,
+// and each buffer's attribute streams (under g_mutex).
+constexpr uint32_t kAttribStream = 0x20, kFetchMagic = 0x51465331;  // "QFS1"
+std::map<uint32_t, std::vector<uint8_t>> g_fetch;
 
 void record(rt::Cpu& c, const char* name, const RecordSpec& spec) {
     g_recorded.fetch_add(1, std::memory_order_relaxed);
@@ -485,6 +491,25 @@ void record(rt::Cpu& c, const char* name, const RecordSpec& spec) {
     const size_t core = calling_core(c);
     const std::lock_guard g(g_mutex);
     Recording& t = target(core);
+    // GX2SetFetchShader: the attribute streams GX2InitFetchShaderEx kept for its
+    // buffer, as they are now (the second structure: big-endian words, eight a
+    // stream). The game makes its fetch shaders afresh every frame in buffers
+    // it reuses, often with other streams, before the renderer reaches the
+    // frame: looked up later, or kept by address, a draw got another
+    // shader's streams (the ground's colour as its position: drawn nowhere).
+    // Only while the buffer still holds the runtime's record (the game may have
+    // written a fetch shader of its own there since).
+    if (spec.fetch && k.structs[0] != Command::kNone) {
+        const uint32_t buffer = words[k.structs[0] + 0xC / 4];
+        const auto it = g_fetch.find(buffer);
+        if (it != g_fetch.end() && rt::mapped(buffer, 8) && rt::peek32(buffer) == kFetchMagic &&
+            rt::peek32(buffer + 4) * kAttribStream == it->second.size()) {
+            k.structs[1] = static_cast<uint32_t>(words.size());
+            const std::vector<uint8_t>& b = it->second;
+            for (size_t i = 0; i + 4 <= b.size(); i += 4)
+                words.push_back(uint32_t(b[i]) << 24 | uint32_t(b[i + 1]) << 16 | uint32_t(b[i + 2]) << 8 | b[i + 3]);
+        }
+    }
     if (k.reads && &t == &g_frame) copier_want(k.reads);
     k.data_at = static_cast<uint32_t>(t.words.size());
     k.data_size = static_cast<uint32_t>(words.size());
@@ -528,6 +553,7 @@ RecordSpec spec_of(const char* name) {
     RecordSpec s;
     s.stack_args = n == "GX2SetDepthStencilControl" || n == "GX2SetPolygonControl";
     s.uniform_regs = n.ends_with("UniformReg");
+    s.fetch = n == "GX2SetFetchShader";
     s.reads = n == "GX2SetAttribBuffer" ? 1 : n.ends_with("UniformBlock") ? 2 : n == "GX2DrawIndexedEx" ? 3 : 0;
     for (const Copied& w : kCopied)
         if (n == w.call) s.copied = &w;
@@ -663,13 +689,11 @@ void GX2GetContextStateDisplayList(rt::Cpu& c) {
 // bytes, then a 16-byte fetch for each attribute. The game allocates by it,
 // thousands of times (its particle heap has no room for more). The buffer
 // holds the runtime's own record instead: a tag and the attribute streams'
-// index in g_fetch, where the streams are kept.
-constexpr uint32_t kAttribStream = 0x20, kFetchMagic = 0x51465331;  // "QFS1"
+// key in g_fetch (above), where the streams are kept.
 uint32_t fetch_size(uint32_t attribs) {
     const uint32_t clauses = (attribs + 15) / 16;
     return (((clauses + 1) * 8 + 15) & ~15u) + 16 * attribs;
 }
-std::map<uint32_t, std::vector<uint8_t>> g_fetch;  // each fetch shader's attribute streams, by its buffer
 
 // uint32_t GX2CalcFetchShaderSizeEx(uint32_t attribs, GX2FetchShaderType, GX2TessellationMode)
 void GX2CalcFetchShaderSizeEx(rt::Cpu& c) {

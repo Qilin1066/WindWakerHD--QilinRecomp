@@ -147,6 +147,7 @@ struct State {
     std::array<Words, 8> colour;
     Words depth;
     Words fetch;
+    Words fetch_streams;  // its GX2AttribStreams as recorded with GX2SetFetchShader (eight words each), or none
     Stage vs, ps;
     struct Attrib {
         uint32_t address = 0, size = 0, stride = 0;
@@ -260,7 +261,9 @@ struct Renderer::Impl {
     }
     std::map<std::pair<uint64_t, uint32_t>, Module> module_of;  // by (the structure's hash, its program)
     std::map<std::vector<uint32_t>, VkPipeline> pipelines;
-    std::map<uint32_t, std::vector<uint8_t>> fetch_streams;  // by fetch shader program
+    // The streams of the fetch shaders the game wrote as microcode, by their program's
+    // address and a hash of the program (a buffer can be written again with another).
+    std::map<std::pair<uint32_t, uint64_t>, Words> microcode_streams;
     VkSampler sampler = VK_NULL_HANDLE, compare_sampler = VK_NULL_HANDLE;
     VkImage dummy = VK_NULL_HANDLE, dummy_depth = VK_NULL_HANDLE;
     VkDeviceMemory dummy_memory = VK_NULL_HANDLE, dummy_depth_memory = VK_NULL_HANDLE;
@@ -368,6 +371,29 @@ struct Renderer::Impl {
     }
     std::string draw_log;
     uint64_t draws = 0, skipped = 0, texture_loads = 0;
+    // QILIN_DUMP_PIXEL=x,y[;x,y...] (with the frame dump): which draws reach those pixels of
+    // their targets (in the console's pixels). Each draw is drawn once more first for each
+    // pixel, scissored to it, inside an occlusion query (so a blended draw blends twice there).
+    static constexpr uint32_t kProbes = 32768;
+    VkQueryPool probe_pool = VK_NULL_HANDLE;
+    std::vector<std::pair<uint64_t, size_t>> probe_draws;  // the draw and pixel each query is for
+    bool probing = false;
+    static const std::vector<std::array<uint32_t, 2>>& probe_pixels() {
+        static const auto at = [] {
+            std::vector<std::array<uint32_t, 2>> v;
+            const char* e = std::getenv("QILIN_DUMP_PIXEL");
+            unsigned x, y;
+            int used = 0;
+            while (e && std::sscanf(e, "%u,%u%n", &x, &y, &used) == 2) {
+                v.push_back({x, y});
+                e += used;
+                if (*e != ';') break;
+                ++e;
+            }
+            return v;
+        }();
+        return at;
+    }
 
     explicit Impl(host::Gpu& g) : gpu(g) {}
 
@@ -941,6 +967,8 @@ struct Renderer::Impl {
             copy_into(st->depth, k, 0, 0xAC);
         } else if (name == "GX2SetFetchShader") {
             copy_into(st->fetch, k, 0, 0x20);
+            if (k.has(1)) st->fetch_streams.assign(k.data + k.structs[1], k.data + k.data_size);
+            else st->fetch_streams.clear();
         } else if (name == "GX2SetVertexShader") {
             copy_into(st->vs.shader, k, 0, 0x134);
         } else if (name == "GX2SetPixelShader") {
@@ -1388,20 +1416,26 @@ struct Renderer::Impl {
         w[abi::kPointSize] = std::bit_cast<uint32_t>(std::min(r.point_size * draw_scale, gpu.large_points ? gpu.max_point_size : 1.0f));
         // Each input register's attribute: the fetch shader's stream with its semantic.
         if (st->fetch.empty()) rt::fatal(nullptr, "renderer: a draw with no fetch shader");
-        const uint32_t program = st->fetch[0xC / 4];
-        auto it = fetch_streams.find(program);
-        if (it == fetch_streams.end()) it = fetch_streams.emplace(program, gx2::fetch_streams(program)).first;
-        const std::vector<uint8_t>& streams = it->second;
-        if (streams.empty()) it->second = fetch_microcode(st->fetch);
-        auto be = [&](size_t at) {
-            return uint32_t(streams[at]) << 24 | uint32_t(streams[at + 1]) << 16 | uint32_t(streams[at + 2]) << 8 | streams[at + 3];
-        };
+        // The streams GX2InitFetchShaderEx was given, as recorded with the draw's
+        // GX2SetFetchShader; else the game wrote the fetch shader's microcode itself.
+        const Words* streams = &st->fetch_streams;
+        if (streams->empty()) {
+            const uint32_t program = st->fetch[0xC / 4], size = st->fetch[0x8 / 4];
+            if (!size || !rt::mapped(program, size)) rt::fatal(nullptr, "renderer: a fetch shader whose program (%u bytes at %08X) isn't memory", size, program);
+            const uint8_t* p = rt::guest_ptr(program);
+            uint64_t h = 0xCBF29CE484222325ull;
+            for (uint32_t i = 0; i < size; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+            auto it = microcode_streams.find({program, h});
+            if (it == microcode_streams.end()) it = microcode_streams.emplace(std::pair{program, h}, fetch_microcode(st->fetch)).first;
+            streams = &it->second;
+        }
+        auto be = [&](size_t at) { return (*streams)[at / 4]; };
         for (uint32_t i = 0; i < inputs; ++i) {
             uint32_t* e = w + abi::kAttribs + abi::kAttribWords * i;
             // No stream: not a type, so zeros, read from the zero buffer (the shader reads its address regardless).
             e[0] = uint32_t(zeros), e[1] = uint32_t(zeros >> 32), e[5] = 0x3F;
             // GX2AttribStream: location, buffer, offset, format, type, divisor, mask, endian swap.
-            for (size_t s = 0; s + 0x20 <= streams.size(); s += 0x20) {
+            for (size_t s = 0; s + 0x20 <= streams->size() * 4; s += 0x20) {
                 if (be(s) != f.semantics[i]) continue;
                 const uint32_t buffer = be(s + 4);
                 if (buffer >= 16) rt::fatal(nullptr, "renderer: an attribute stream from buffer %u", buffer);
@@ -1446,12 +1480,12 @@ struct Renderer::Impl {
 
     // A fetch shader the game made itself (Latte microcode, not through
     // GX2InitFetchShaderEx): its VTX clauses' semantic fetches, as
-    // GX2AttribStreams (big-endian, as gx2::fetch_streams gives them).
+    // GX2AttribStreams (eight words each, as GX2SetFetchShader's are recorded).
     // From AMD's R700 instruction set (chapter 10): CF words of 8 bytes, VTX
     // clauses of 16-byte fetches, RETURN at the end; vertex buffers are
     // fetch resources 160 up; an instanced stream's index comes from R0.y
     // or R0.z (GX2's two divisors) or R0.w (the instance itself).
-    std::vector<uint8_t> fetch_microcode(const Words& fs) {
+    Words fetch_microcode(const Words& fs) {
         const uint32_t size = fs[0x8 / 4], program = fs[0xC / 4];
         if (!size || !rt::mapped(program, size)) rt::fatal(nullptr, "renderer: a fetch shader whose program (%u bytes at %08X) isn't memory", size, program);
         const uint8_t* p = rt::guest_ptr(program);
@@ -1470,8 +1504,8 @@ struct Renderer::Impl {
             default: return -1;
             }
         };
-        std::vector<uint8_t> out;
-        auto put = [&](uint32_t v) { for (int i = 3; i >= 0; --i) out.push_back(static_cast<uint8_t>(v >> (8 * i))); };
+        Words out;
+        auto put = [&](uint32_t v) { out.push_back(v); };
         for (uint32_t cf = 0;; cf += 8) {
             const uint32_t w0 = le(cf), w1 = le(cf + 4);
             const uint32_t inst = (w1 >> 23) & 0x7F;
@@ -2204,7 +2238,15 @@ struct Renderer::Impl {
         want.blend = {u2f(r.blend_constant[0]), u2f(r.blend_constant[1]), u2f(r.blend_constant[2]), u2f(r.blend_constant[3])};
         want.bias_enable = ((pm >> 11) & 3) != 0;
         // POLY_OFFSET_FRONT_SCALE as the slope factor in 1/16ths, OFFSET the constant (open: to be checked by eye).
-        want.bias = {u2f(r.poly_offset[1]), u2f(r.poly_offset[4]), u2f(r.poly_offset[0]) / 16.0f};
+        // The slope term is the depth's change per pixel, and a target at k times the console's
+        // resolution has 1/k of it: the factor is multiplied by k, so the offset is the console's
+        // in the scene (a shadow map at 200% kept half its bias, and surfaces at a grazing angle
+        // to the light, Link's hair the most, shadowed themselves in patches).
+        static const bool no_slope_scale = [] {  // QILIN_RENDER_DEBUG=noslopescale: the factor as the game gave it
+            const char* e = std::getenv("QILIN_RENDER_DEBUG");
+            return e && std::string_view(e).find("noslopescale") != std::string_view::npos;
+        }();
+        want.bias = {u2f(r.poly_offset[1]), u2f(r.poly_offset[4]), u2f(r.poly_offset[0]) / 16.0f * (no_slope_scale ? 1.0f : draw_scale)};
         set_dynamic(want);
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof records, records);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 2, sets, 0, nullptr);
@@ -2226,6 +2268,12 @@ struct Renderer::Impl {
                           double(r.viewport[0]), double(r.viewport[1]), double(r.viewport[2]), double(r.viewport[3]), double(r.viewport[4]),
                           double(r.viewport[5]));
             draw_log += line;
+            if (want.bias_enable) {
+                std::snprintf(line, sizeof line, "    polygon offset %g %g %g %g %g (scale %g)\n", double(u2f(r.poly_offset[0])),
+                              double(u2f(r.poly_offset[1])), double(u2f(r.poly_offset[2])), double(u2f(r.poly_offset[3])),
+                              double(u2f(r.poly_offset[4])), double(draw_scale));
+                draw_log += line;
+            }
             for (uint32_t t = 0; t < 8; ++t)
                 if (!st->colour[t].empty() && ((ps.outputs >> t) & 1)) {
                     const Surface c = buffer_of(st->colour[t].data());
@@ -2235,6 +2283,28 @@ struct Renderer::Impl {
         }
         lap(kState);
         // The draw.
+        auto issue = [&](auto&& call) {
+            // Each pixel twice: as the draw is, and with the depth test off (what the
+            // depth test turned away is the difference).
+            if (probing && probe_draws.size() + 2 * probe_pixels().size() <= kProbes) {
+                for (const bool depth : {true, false}) {
+                    if (!depth) vkCmdSetDepthTestEnable(cmd, VK_FALSE);
+                    for (size_t i = 0; i < probe_pixels().size(); ++i) {
+                        const auto& p = probe_pixels()[i];
+                        const VkRect2D one{{int32_t(scaled_floor(p[0])), int32_t(scaled_floor(p[1]))}, {1, 1}};
+                        vkCmdSetScissor(cmd, 0, 1, &one);
+                        const uint32_t q = uint32_t(probe_draws.size());
+                        vkCmdBeginQuery(cmd, probe_pool, q, 0);
+                        call();
+                        vkCmdEndQuery(cmd, probe_pool, q);
+                        probe_draws.push_back({draws, i + (depth ? 0 : 0x10000)});
+                    }
+                }
+                vkCmdSetDepthTestEnable(cmd, want.depth_test);
+                vkCmdSetScissor(cmd, 0, 1, &want.scissor);
+            }
+            call();
+        };
         if (indexed || remap != Remap::none) {
             const uint32_t type = indexed ? k.r[2] : 1;
             if (type != 0 && type != 1 && type != 4 && type != 9) rt::fatal(nullptr, "renderer: index type %u", type);
@@ -2282,9 +2352,9 @@ struct Renderer::Impl {
                 break;
             }
             vkCmdBindIndexBuffer(cmd, u.buffer, u.offset, VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(cmd, n, instances, 0, int32_t(base), 0);
+            issue([&] { vkCmdDrawIndexed(cmd, n, instances, 0, int32_t(base), 0); });
         } else {
-            vkCmdDraw(cmd, count, instances, base, 0);
+            issue([&] { vkCmdDraw(cmd, count, instances, base, 0); });
         }
         ++draws;
         lap(kDraw);
@@ -2337,14 +2407,18 @@ struct Renderer::Impl {
             uint32_t level = 0;
         };
         std::vector<Item> items;
-        // The textures the frame read (uncompressed ones: a blit can't read BC), each level.
+        // The textures the frame read, each level: the 8-bit unsigned formats (a blit
+        // can't read BC; BC4 and BC5 decoded on the CPU, QILIN_DECODE_BC=1, are R8
+        // and RG8, and show in the red, and red and green, channels).
         std::vector<std::pair<std::vector<uint32_t>, Texture*>> all;
         for (auto& [key, x] : textures_) all.push_back({key, &x});
         for (auto& [key, x] : retired[number % kSlots].keyed) all.push_back({key, &x});
         rt::log("renderer: %zu textures, %zu dropped this frame", textures_.size(), retired[number % kSlots].keyed.size());
         for (auto& [key, xp] : all) {
             Texture& x = *xp;
-            if (x.format != VK_FORMAT_R8G8B8A8_UNORM && x.format != VK_FORMAT_R8G8B8A8_SRGB) continue;
+            if (x.format != VK_FORMAT_R8G8B8A8_UNORM && x.format != VK_FORMAT_R8G8B8A8_SRGB && x.format != VK_FORMAT_R8_UNORM &&
+                x.format != VK_FORMAT_R8G8_UNORM)
+                continue;
             for (uint32_t l = 0; l < x.levels; ++l) {
                 char name[96];
                 std::snprintf(name, sizeof name, "tex_%08X_%ux%u_l%u", key[0x24 / 4], std::max(key[1] >> l, 1u), std::max(key[2] >> l, 1u), l);
@@ -2364,6 +2438,21 @@ struct Renderer::Impl {
             const std::lock_guard q(host::queue_mutex());
             vkDeviceWaitIdle(gpu.device);
         }
+        if (probing && !probe_draws.empty()) {
+            std::vector<uint64_t> samples(probe_draws.size());
+            vkGetQueryPoolResults(gpu.device, probe_pool, 0, uint32_t(samples.size()), samples.size() * sizeof(uint64_t), samples.data(),
+                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            std::ofstream out(dir + "/frame" + std::to_string(number) + "_pixel.txt");
+            out << "the draws reaching each pixel of their targets (samples passed; \"no depth\": with the depth test off)\n";
+            for (size_t i = 0; i < samples.size(); ++i)
+                if (samples[i]) {
+                    const size_t which = probe_draws[i].second;
+                    const auto& p = probe_pixels()[which & 0xFFFF];
+                    out << "pixel " << p[0] << "," << p[1] << ": draw " << probe_draws[i].first << ": " << samples[i]
+                        << (which & 0x10000 ? " no depth\n" : "\n");
+                }
+        }
+        probing = false;
         for (const Item& it : items) {
             VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             ici.imageType = VK_IMAGE_TYPE_2D;
@@ -2582,6 +2671,17 @@ struct Renderer::Impl {
             return e && *e ? std::strtoull(e, nullptr, 10) : 0ull;
         }();
         logging = dump_at && f.number == dump_at;
+        probing = logging && !probe_pixels().empty();
+        if (probing) {
+            if (!probe_pool) {
+                VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                qi.queryType = VK_QUERY_TYPE_OCCLUSION;
+                qi.queryCount = kProbes;
+                check(vkCreateQueryPool(gpu.device, &qi, nullptr, &probe_pool), "vkCreateQueryPool");
+            }
+            vkCmdResetQueryPool(cmd, probe_pool, 0, kProbes);
+            probe_draws.clear();
+        }
         {
             const std::lock_guard g(options_mutex);
             if (!dump_wanted.empty()) {
@@ -2810,6 +2910,7 @@ Renderer::~Renderer() {
     vkDestroySampler(dev, d.sampler, nullptr);
     vkDestroySampler(dev, d.compare_sampler, nullptr);
     d.save_cache();
+    if (d.probe_pool) vkDestroyQueryPool(dev, d.probe_pool, nullptr);
     vkDestroyPipelineCache(dev, d.cache, nullptr);
     vkDestroyPipelineLayout(dev, d.layout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, d.set_layout, nullptr);
