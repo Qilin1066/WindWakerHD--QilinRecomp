@@ -9,6 +9,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 - Outset's ground, paths and house fronts were black: a draw could take another fetch shader's vertex layout, as the game makes its fetch shaders afresh each frame in buffers it reuses; each draw now keeps the layout it was given (`docs/graphics.md`). `QILIN_DUMP_PIXEL` lists the draws reaching chosen pixels of a dumped frame.
+- FXAA did little with the picture's smoothing off (`smooth = false`): it read the picture through the window's nearest-pixel sampler, so its blends along an edge snapped to whole pixels. It now blends between pixels itself (`host/shaders/fxaa.frag`).
 
 ### Added
 - **Above 30 frames a second, the general case** (`QILIN_STEPPED=1` beside `QILIN_FRAME_RATE`; being tried): the recompiler passes every store of state the game's actors move on a step at a time (4,561 of them, found in the code) through the runtime, which gives a continuous update the frame's share and leaves an event as the game made it. No actor needs finding and converting by hand; the moored boat, converted by hand the same day, comes out the same without its entry (`docs/frame-loop.md`).
