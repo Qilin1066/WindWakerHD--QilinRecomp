@@ -719,7 +719,10 @@ struct Renderer::Impl {
         retired[frame % kSlots].targets.push_back(std::move(old));
         t.ms_image = VK_NULL_HANDLE, t.ms_memory = VK_NULL_HANDLE, t.ms_views.clear();
         t.samples = VK_SAMPLE_COUNT_1_BIT;
-        note(std::string("a render target drawn with one sample from now on: ") + why);
+        char which[64];
+        std::snprintf(which, sizeof which, " (%s at %08X, %ux%u)", t.aspect == VK_IMAGE_ASPECT_COLOR_BIT ? "colour" : "depth", t.address,
+                      t.width, t.height);
+        note(std::string("a render target drawn with one sample from now on: ") + why + which);
     }
     void destroy_target(Target& t) {
         for (auto& [k, v] : t.views) vkDestroyImageView(gpu.device, v, nullptr);
