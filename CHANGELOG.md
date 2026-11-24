@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Removed
+- **MSAA** (the `msaa` setting and its line on the Graphics page): in play it did nothing, as the game draws its scene in deferred passes and the multisampled targets all fell back to one sample; the internal resolution (above 100%) smooths edges and everything else. A settings file that still has `msaa` reads as before (`docs/graphics.md`).
+
+### Fixed
+- Outset's ground, paths and house fronts were black: a draw could take another fetch shader's vertex layout, as the game makes its fetch shaders afresh each frame in buffers it reuses; each draw now keeps the layout it was given (`docs/graphics.md`). `QILIN_DUMP_PIXEL` lists the draws reaching chosen pixels of a dumped frame.
+
 ### Added
 - `qilin updates <game>`: everything the game moves on a step at a time, found in its code without running it (a value loaded, added to or scaled, and stored back to the same place), filed by the kind of process whose code it is: the list of what a frame rate above 30 has to scale (`docs/frame-loop.md`).
 - **Frame rates above 30 with the game's logic on every frame** (`QILIN_FRAME_RATE=n`, 30 to 480, for now an environment variable): each system that moves something on by a fixed amount a step is changed to move it on by the frame's share of a step. Done: animation (the frame controller) and particles; the rest runs too fast until it is changed (`docs/frame-loop.md`).

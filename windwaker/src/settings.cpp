@@ -201,13 +201,13 @@ const char* gamepad_screen_name(GamePadScreen g) {
 bool apply_preset(Settings& s, const std::string& name) {
     // (The bloom is taste, not performance: no preset changes it.)
     if (name == "original") {  // the console's picture: its resolution, filtering, shadows, no AA
-        s.scale = 100, s.anisotropy = 1, s.vsync = true, s.msaa = 1, s.fxaa = false, s.fsr = false;
+        s.scale = 100, s.anisotropy = 1, s.vsync = true, s.fxaa = false, s.fsr = false;
         s.shadow_resolution = 100, s.light_resolution = 100, s.lod_bias = 0;
     } else if (name == "low-end") {  // a Raspberry Pi 4-class board: 75%, FSR back up to the screen, smaller shadows
-        s.scale = 75, s.anisotropy = 1, s.vsync = true, s.msaa = 1, s.fxaa = false, s.fsr = true;
+        s.scale = 75, s.anisotropy = 1, s.vsync = true, s.fxaa = false, s.fsr = true;
         s.shadow_resolution = 50, s.light_resolution = 100, s.lod_bias = 0;
-    } else if (name == "desktop") {  // a desktop GPU: the screen's resolution, 4x MSAA, 16x anisotropic, sharper shadows
-        s.scale = 0, s.anisotropy = 16, s.vsync = true, s.msaa = 4, s.fxaa = false, s.fsr = true;  // scale: auto (the screen's height)
+    } else if (name == "desktop") {  // a desktop GPU: the screen's resolution, 16x anisotropic, sharper shadows
+        s.scale = 0, s.anisotropy = 16, s.vsync = true, s.fxaa = false, s.fsr = true;  // scale: auto (the screen's height)
         s.shadow_resolution = 200, s.light_resolution = 150, s.lod_bias = 0;
     } else {
         return false;
@@ -307,8 +307,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                     s.scale *= 100;
                 }
             } else if (name == "msaa") {
-                if (!number(s.msaa, 1, 8)) return false;
-                if (s.msaa & (s.msaa - 1)) return fail("msaa is 1, 2, 4 or 8");
+                // Taken off (2026-11-24: it did nothing in this game's deferred passes, and
+                // internal_scale supersamples): a file that still has it reads as before.
             } else if (name == "fxaa") {
                 if (!boolean(s.fxaa)) return false;
             } else if (name == "fsr") {
@@ -351,7 +351,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!number(s.gamepad_size, 10, 50)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (preset fullscreen monitor scaling smooth look scanlines mask internal_scale msaa fxaa fsr "
+                            "' (preset fullscreen monitor scaling smooth look scanlines mask internal_scale fxaa fsr"
                             "fsr_sharpness shadow_resolution light_resolution texture_lod_bias bloom anisotropy vsync gpu "
                             "performance_overlay match_refresh variable_refresh gamepad_screen gamepad_size)");
             }
@@ -446,8 +446,7 @@ std::string settings_text(const Settings& s) {
         "# Above 100% is sharper and smoother (supersampling); below, faster (FSR brings it back up). The GPU's\n"
         "# work grows with the square.\n"
         "internal_scale = " + (s.scale ? std::to_string(s.scale) + "%" : std::string("auto")) + "\n"
-        "# Anti-aliasing: msaa 1 (off), 2, 4 or 8 samples a pixel; fxaa smooths the finished picture's edges.\n"
-        "msaa = " + std::to_string(s.msaa) + "\n"
+        "# Anti-aliasing: fxaa smooths the finished picture's edges (internal_scale above 100% does it better).\n"
         "fxaa = " + b(s.fxaa) + "\n"
         "# AMD FSR 1: upscales the picture to the window, edges kept sharp (the plain look; not with integer\n"
         "# scaling). fsr_sharpness: 0 to 100.\n"

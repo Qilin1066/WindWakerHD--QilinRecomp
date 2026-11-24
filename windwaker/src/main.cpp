@@ -301,7 +301,6 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             uint32_t ww = 0, wh = 0;
             display.window_pixels(ww, wh);
             opts.scale = settings.scale ? float(settings.scale) / 100.0f : std::clamp(float(wh) / 1080.0f, 0.5f, 4.0f);
-            opts.msaa = settings.msaa;
             opts.anisotropy = settings.anisotropy;
             opts.shadow = float(settings.shadow_resolution) / 100.0f;
             opts.light = float(settings.light_resolution) / 100.0f;

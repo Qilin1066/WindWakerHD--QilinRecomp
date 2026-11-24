@@ -81,7 +81,6 @@ struct Settings {
     unsigned scanlines = 60;          // CRT: the gaps between raster lines, 0-100 (percent dark)
     unsigned mask = 30;               // CRT: the phosphor stripes, 0-100
     unsigned scale = 100;             // internal_scale: the game's own resolution in percent, 50-400; 0: auto (the screen's height)
-    unsigned msaa = 1;                // multisample anti-aliasing: 1 (off), 2, 4, 8
     bool fxaa = false;                // FXAA on the picture
     bool fsr = false;                 // AMD FSR 1 to upscale the picture to the window (plain look)
     unsigned fsr_sharpness = 80;      // FSR's sharpening, 0-100 (percent of its most)
