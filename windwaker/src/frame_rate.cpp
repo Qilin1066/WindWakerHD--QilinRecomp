@@ -350,6 +350,17 @@ bool g_tick = true;
 // A process scaled by its fields is running (below): the per-function
 // conversions pass through rather than scale twice.
 bool g_object_scaled = false;
+// A function converted by hand is running (Link's move step, the clouds):
+// the stepped stores inside it are left as the game makes them, its own
+// conversion scaling what it moved.
+bool g_by_hand = false;
+struct ByHand {
+    bool was = g_by_hand;
+    ByHand() { g_by_hand = true; }
+    ~ByHand() { g_by_hand = was; }
+    ByHand(const ByHand&) = delete;
+    ByHand& operator=(const ByHand&) = delete;
+};
 
 // ---------------------------------------------------------------- animation
 
@@ -750,7 +761,10 @@ bool link_move(rt::Cpu& c) {
     float pos[3];
     for (int k = 0; k < 3; ++k) pos[k] = peekf(link + 788 + 4 * k);
     const float vy = peekf(link + 832), gravity = peekf(link + 884);
-    rt::call_original(c, kLinkMove);
+    {
+        const ByHand by_hand;
+        rt::call_original(c, kLinkMove);
+    }
     const float t = static_cast<float>(g_step);
     const float vy_now = peekf(link + 832);
     for (int k = 0; k < 3; ++k) {
@@ -814,7 +828,10 @@ bool clouds(rt::Cpu& c) {
     thread_local std::vector<uint8_t> was;
     was.resize(static_cast<size_t>(count) * 56);
     std::memcpy(was.data(), rt::guest_ptr(work + 160), was.size());
-    rt::call_original(c, kClouds);
+    {
+        const ByHand by_hand;
+        rt::call_original(c, kClouds);
+    }
     const float t = static_cast<float>(g_step);
     for (int i = 0; i < count; ++i) {
         const uint32_t e = work + 160 + static_cast<uint32_t>(i) * 56;
@@ -1219,16 +1236,24 @@ std::vector<bool> g_stepped_skip;         // by kind: done by hand
 std::atomic<uint64_t> g_stepped_shares{0}, g_stepped_events{0};
 bool g_stepped_log = false;                               // QILIN_STEPPED_LOG: which kinds' code, every five seconds
 thread_local std::map<uint32_t, uint64_t> t_stepped_by_kind;  // shares given, by the code's kind
+// Why a store was taken for an event, counted (QILIN_STEPPED_LOG): never
+// seen, not updated the frame before, holding another value than was stored
+// (something else wrote it), following an event in the same frame, a count
+// that isn't a timer; and by kind, those whose value something else wrote.
+enum StepReason { kNew, kGap, kWritten, kChained, kPlain, kReasons };
+thread_local uint64_t t_step_reasons[kReasons] = {};
+thread_local std::map<uint32_t, uint64_t> t_written_by_kind;
 
-uint32_t stepped_store(rt::Cpu&, uint32_t a, uint32_t v, uint32_t code) {
-    if (g_step >= 1.0 || g_object_scaled || !t_game_thread) return v;
+// Is anything to be done for this code now?
+bool stepped_now(uint32_t code) {
+    if (g_step >= 1.0 || g_object_scaled || g_by_hand || !t_game_thread) return false;
+    const uint32_t kind = code >> 4;
+    return !(kind < g_stepped_skip.size() && g_stepped_skip[kind]);
+}
+// What to store at a, which held `old`, where the game made `made` (both of
+// the value's width).
+uint32_t stepped_value(uint32_t a, uint32_t old, uint32_t made, uint32_t code) {
     const uint32_t what = code & 15, kind = code >> 4;
-    if (kind < g_stepped_skip.size() && g_stepped_skip[kind]) return v;
-    const bool wide = what == rt::kSteppedFloat || what == rt::kSteppedCount32, half = what == rt::kSteppedHalf || what == rt::kSteppedCount16;
-    const uint32_t mask = wide ? 0xFFFFFFFFu : half ? 0xFFFFu : 0xFFu;
-    const uint32_t old = wide ? rt::peek32(a) : half ? rt::peek16(a) : rt::peek8(a);
-    const uint32_t made = v & mask;
-    if (old == made) return v;
     Stepped& e = t_stepped[a];
     const uint64_t frame = g_frames;
     const bool same_frame = e.frame == frame;
@@ -1258,10 +1283,39 @@ uint32_t stepped_store(rt::Cpu&, uint32_t a, uint32_t v, uint32_t code) {
         if (continuous && !e.plain && !g_tick) out = old;
         break;
     }
+    if (g_stepped_log) {
+        if (continuous && !(what >= rt::kSteppedCount16 && e.plain)) {
+            ++t_stepped_by_kind[kind];
+        } else {
+            const StepReason why = continuous ? kPlain : e.frame == 0 ? kNew : e.value != old ? kWritten : same_frame ? kChained : kGap;
+            ++t_step_reasons[why];
+            if (why == kWritten) ++t_written_by_kind[kind];
+        }
+    }
     e.frame = frame, e.value = out, e.continuous = continuous;
     ++(continuous ? g_stepped_shares : g_stepped_events);
-    if (g_stepped_log && continuous) ++t_stepped_by_kind[kind];
-    return (v & ~mask) | out;
+    return out;
+}
+uint32_t stepped_store(rt::Cpu&, uint32_t a, uint32_t v, uint32_t code) {
+    if (!stepped_now(code)) return v;
+    const uint32_t what = code & 15;
+    const bool wide = what == rt::kSteppedFloat || what == rt::kSteppedCount32, half = what == rt::kSteppedHalf || what == rt::kSteppedCount16;
+    const uint32_t mask = wide ? 0xFFFFFFFFu : half ? 0xFFFFu : 0xFFu;
+    const uint32_t old = wide ? rt::peek32(a) : half ? rt::peek16(a) : rt::peek8(a);
+    const uint32_t made = v & mask;
+    if (old == made) return v;
+    return (v & ~mask) | stepped_value(a, old, made, code);
+}
+// Floats stored some other way (a paired-single store, a vector helper
+// working in place): each of the n at a, which held `held`, as above.
+void stepped_fix(rt::Cpu&, uint32_t a, const uint32_t* held, uint32_t n, uint32_t code) {
+    if (!stepped_now(code)) return;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t at = a + 4 * i, made = rt::peek32(at);
+        if (made == held[i]) continue;
+        const uint32_t out = stepped_value(at, held[i], made, code);
+        if (out != made) rt::poke32(at, out);
+    }
 }
 
 bool game_step(rt::Cpu& c) {
@@ -1303,6 +1357,17 @@ bool game_step(rt::Cpu& c) {
             }
             rt::log("frame rate: shares a frame by the code's kind (65535: shared):%s", kinds.c_str());
             t_stepped_by_kind.clear();
+            std::string written;
+            for (const auto& [kind, n] : t_written_by_kind) {
+                char item[32];
+                std::snprintf(item, sizeof item, " %u:%.1f", kind, double(n) / frames);
+                written += item;
+            }
+            rt::log("frame rate: events a frame: %.1f new, %.1f after a gap, %.1f written by something else, %.1f after an event in the frame, %.1f counts that aren't timers; written by something else, by kind:%s",
+                    double(t_step_reasons[kNew]) / frames, double(t_step_reasons[kGap]) / frames, double(t_step_reasons[kWritten]) / frames,
+                    double(t_step_reasons[kChained]) / frames, double(t_step_reasons[kPlain]) / frames, written.c_str());
+            for (uint64_t& n : t_step_reasons) n = 0;
+            t_written_by_kind.clear();
         }
         report = now, frames_was = g_frames;
         const std::lock_guard g(g_rates_mutex);
@@ -1374,14 +1439,17 @@ void install_frame_rate(const char* program_sha256) {
             rt::override_function(kAddCalcAngleS, &add_calc_angle_s);
             timers_all(std::make_index_sequence<std::size(kTimers)>{});
             rt::override_function(kClouds, &clouds);
-            rt::override_function(kLinkMove, &link_move);
+            // QILIN_STEPPED_LINK (with QILIN_STEPPED): Link by the stepped stores too, his move step as the game wrote it.
+            const char* link_env = std::getenv("QILIN_STEPPED_LINK");
+            const bool link_stepped = link_env && *link_env && *link_env != '0';
+            if (!link_stepped) rt::override_function(kLinkMove, &link_move);
             rt::override_function(kSwimMeter, &swim_meter);
             if (const char* on = std::getenv("QILIN_STEPPED"); on && *on && *on != '0') {
                 g_stepped_on = true;
                 // Done by hand: Link (168: his move step, his height).
                 g_stepped_skip.assign(0x10000, false);
                 g_stepped_log = std::getenv("QILIN_STEPPED_LOG") != nullptr;
-                g_stepped_skip[168] = true;
+                g_stepped_skip[168] = !link_stepped;
                 if (const char* skip = std::getenv("QILIN_STEPPED_SKIP"))  // more kinds to leave be: n,n,...
                     for (const char* p = skip; *p;) {
                         char* end = nullptr;
@@ -1391,6 +1459,7 @@ void install_frame_rate(const char* program_sha256) {
                         p = *end == ',' ? end + 1 : end;
                     }
                 rt::g_stepped_store = &stepped_store;
+                rt::g_stepped_fix = &stepped_fix;
             }
             rt::log("frame rate: %u frames a second; the game's logic on every frame, scaled to its time%s", rate,
                     g_stepped_on ? "; stepped stores given their share (QILIN_STEPPED)" : "");

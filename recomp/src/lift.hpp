@@ -24,6 +24,14 @@
 
 namespace qilin {
 
+// A call of a vector helper to wrap (accumulate.hpp's stepped_calls): the
+// registers holding the pointers its three floats are stored and loaded
+// through (in_b 0: one input), and the code the runtime is given.
+struct SteppedCall {
+    uint32_t code = 0;
+    uint8_t out = 0, in_a = 0, in_b = 0;
+};
+
 struct LiftInput {
     uint32_t start = 0;
     std::vector<std::pair<uint32_t, ppc::Insn>> insns;  // reachable instructions, by address
@@ -43,6 +51,10 @@ struct LiftInput {
     // by the store's address, with the code the runtime is given: the value
     // goes through rt::stepped on its way to memory.
     std::map<uint32_t, uint32_t> stepped_stores;
+    // Calls of vector helpers that may update a vector in place: what the
+    // result's floats held is kept before the call, and the runtime mends
+    // them after it (rt::g_stepped_fix) when the result is one of the inputs.
+    std::map<uint32_t, SteppedCall> stepped_calls;
 };
 
 struct Lifted {
@@ -61,6 +73,7 @@ Lifted lift(const LiftInput& f);
 
 // The input for one of Cfg's functions.
 // `stepped`: the program's stepped stores (accumulate.hpp's stepped_stores), if any are to be passed through the runtime.
-LiftInput lift_input(const Cfg& cfg, const Function& f, const std::map<uint32_t, uint32_t>* stepped = nullptr);
+LiftInput lift_input(const Cfg& cfg, const Function& f, const std::map<uint32_t, uint32_t>* stepped = nullptr,
+                     const std::map<uint32_t, SteppedCall>* calls = nullptr);
 
 }  // namespace qilin

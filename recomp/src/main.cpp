@@ -376,6 +376,7 @@ int cmd_lift(const Args& a) {
     // through the runtime (none in a program without the game engine's
     // process profiles).
     const std::map<uint32_t, uint32_t> stepped = stepped_stores(cfg);
+    const std::map<uint32_t, SteppedCall> stepped_helper_calls = stepped_calls(cfg);
     const fs::path dir = *a.out;
     fs::create_directories(dir);
     // A file whose text is unchanged is left alone, so a build after an update
@@ -490,7 +491,7 @@ int cmd_lift(const Args& a) {
         if (!f.calls.empty() || !f.tails.empty() || !f.icalls.empty() || !f.itails.empty() || !f.jtabs.empty() || f.falls_into ||
             f.insns.size() > 32 || breaks_abi.contains(start))
             continue;
-        LiftInput input = lift_input(cfg, f, &stepped);
+        LiftInput input = lift_input(cfg, f, &stepped, &stepped_helper_calls);
         const Lifted l = lift(input);
         if (!l.ok) continue;
         const std::string open = std::format("void {}(Cpu& c) {{\n", fn_name(start));
@@ -542,7 +543,7 @@ int cmd_lift(const Args& a) {
     for (const auto& [start, f] : functions) {
         header += std::format("void {}(::qilin::rt::Cpu& c);\n", fn_name(start));
         table[start] = fn_name(start);
-        LiftInput input = lift_input(cfg, f, &stepped);
+        LiftInput input = lift_input(cfg, f, &stepped, &stepped_helper_calls);
         input.keeps_abi = [&](uint32_t t) {
             if (functions.contains(t)) return !breaks_abi.contains(t);
             const ImageImport* m = image.import_at(t);
@@ -602,7 +603,8 @@ int cmd_lift(const Args& a) {
 
     size_t insns = 0;
     for (const auto& [start, f] : functions) insns += f.insns.size();
-    if (!stepped.empty()) std::println("{} stepped stores passed through the runtime", stepped.size());
+    if (!stepped.empty())
+        std::println("{} stepped stores passed through the runtime, {} calls of vector helpers wrapped", stepped.size(), stepped_helper_calls.size());
     std::println("{} functions: {} lifted ({}), {} stubs; {} of {} instructions lifted ({}); {} imported functions; {} files",
                  n, lifted, percent(lifted, n, 1), stubs, lifted_insns, insns, percent(lifted_insns, insns, 1),
                  import_functions, files + 3);

@@ -27,6 +27,7 @@
 namespace qilin::rt {
 
 SteppedStore g_stepped_store = nullptr;  // cpu.hpp
+SteppedFix g_stepped_fix = nullptr;
 
 namespace {
 bool g_fast_fp = false;

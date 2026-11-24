@@ -28,10 +28,11 @@
 #include <vector>
 
 #include "cfg.hpp"
+#include "lift.hpp"
 
 namespace qilin {
 
-enum class UpdateWidth : uint8_t { f32, f64, s16, u16, u8, w32 };
+enum class UpdateWidth : uint8_t { f32, f64, s16, u16, u8, w32, pair };  // pair: two floats (a paired-single load and store)
 enum class UpdatePlace : uint8_t { field, element, global };
 
 struct Update {
@@ -86,6 +87,15 @@ Owners owners(const Cfg& cfg, const std::vector<ProcessProfile>& processes);
 // 8-bit and 32-bit values other than counts by one (sizes, pointers).
 inline constexpr uint32_t kSharedKind = 0xFFFF;
 std::map<uint32_t, uint32_t> stepped_stores(const Cfg& cfg);
+
+// Calls that update a vector in place through a helper: a small function
+// that only loads floats through one or two pointer arguments, adds,
+// subtracts or scales them, and stores three floats through another (the
+// SDK's vector add, subtract and scale). A call of one from the processes'
+// code may be `position += speed` (the result's pointer one of the inputs'):
+// which, only the registers at run time say, so the lifter wraps each such
+// call and the runtime looks. By the call's address.
+std::map<uint32_t, SteppedCall> stepped_calls(const Cfg& cfg);
 
 // The whole report: every update, under the kind that owns its function,
 // then those in code several kinds share, then the rest of the program.
