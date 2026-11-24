@@ -120,6 +120,20 @@ QILIN_INLINE void write8(Cpu& c, uint32_t a, uint32_t v) { write8(c.mem, a, v); 
 QILIN_INLINE void write16(Cpu& c, uint32_t a, uint32_t v) { write16(c.mem, a, v); }
 QILIN_INLINE void write32(Cpu& c, uint32_t a, uint32_t v) { write32(c.mem, a, v); }
 QILIN_INLINE void write64(Cpu& c, uint32_t a, uint64_t v) { write64(c.mem, a, v); }
+// A store of state the program moves on a step at a time (the recompiler's
+// accumulate.hpp finds them: a value loaded, added to or scaled, and stored
+// back): the lifted code passes what it is about to store through here, and
+// a program run at another rate than it was written for gives back the
+// frame's share of the change. The code says what is stored (the low four
+// bits: kStepped*) and whose code it is (the rest: a process kind). No hook:
+// the value as it is.
+using SteppedStore = uint32_t (*)(Cpu& c, uint32_t address, uint32_t value, uint32_t code);
+extern SteppedStore g_stepped_store;
+inline constexpr uint32_t kSteppedFloat = 0, kSteppedHalf = 1, kSteppedCount16 = 2, kSteppedCount8 = 3, kSteppedCount32 = 4;
+QILIN_INLINE uint32_t stepped(Cpu& c, uint32_t a, uint32_t v, uint32_t code) {
+    if (g_stepped_store) [[unlikely]] return g_stepped_store(c, a, v, code);
+    return v;
+}
 inline void zero_block(Cpu& c, uint32_t a) { std::memset(c.mem + (a & ~31u), 0, 32); }  // dcbz: the 32-byte block holding a
 
 // lwarx and stwcx.: the Wii U has three cores and guest threads really run at

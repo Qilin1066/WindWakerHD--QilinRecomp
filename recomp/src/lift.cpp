@@ -392,6 +392,12 @@ private:
             return a ? R(a) + plus(in.simm()) : std::format("{}u", static_cast<uint32_t>(in.simm()));
         };
         auto ea_x = [&]() { return std::format("{} + {}", RA0(a), R(b)); };
+        // What a store writes: through the runtime if it is a stepped store.
+        const auto stepped_it = f_.stepped_stores.find(pc);
+        auto stored = [&](const std::string& ea, const std::string& value) {
+            if (stepped_it == f_.stepped_stores.end()) return value;
+            return std::format("stepped(c, {}, {}, {}u)", ea, value, stepped_it->second);
+        };
         switch (in.op) {
         // ---------------------------------------------------------------- integer arithmetic
         case Op::addi: arith(d, a ? R(a) + plus(in.simm()) : std::format("{}u", static_cast<uint32_t>(in.simm()))); return true;
@@ -479,12 +485,12 @@ private:
             line(std::format("{{ const uint32_t ea = {}; {} = {}; {} = ea; }}", ea, W(d), load, W(a)));
             return true;
         }
-        case Op::stb: line(std::format("write8(m, {}, {});", ea_d(), R(d))); return true;
-        case Op::sth: line(std::format("write16(m, {}, {});", ea_d(), R(d))); return true;
-        case Op::stw: line(std::format("write32(m, {}, {});", ea_d(), R(d))); return true;
-        case Op::stbx: line(std::format("write8(m, {}, {});", ea_x(), R(d))); return true;
-        case Op::sthx: line(std::format("write16(m, {}, {});", ea_x(), R(d))); return true;
-        case Op::stwx: line(std::format("write32(m, {}, {});", ea_x(), R(d))); return true;
+        case Op::stb: line(std::format("write8(m, {}, {});", ea_d(), stored(ea_d(), R(d)))); return true;
+        case Op::sth: line(std::format("write16(m, {}, {});", ea_d(), stored(ea_d(), R(d)))); return true;
+        case Op::stw: line(std::format("write32(m, {}, {});", ea_d(), stored(ea_d(), R(d)))); return true;
+        case Op::stbx: line(std::format("write8(m, {}, {});", ea_x(), stored(ea_x(), R(d)))); return true;
+        case Op::sthx: line(std::format("write16(m, {}, {});", ea_x(), stored(ea_x(), R(d)))); return true;
+        case Op::stwx: line(std::format("write32(m, {}, {});", ea_x(), stored(ea_x(), R(d)))); return true;
         case Op::sthbrx: line(std::format("write16(m, {}, std::byteswap(static_cast<uint16_t>({})));", ea_x(), R(d))); return true;
         case Op::stwbrx: line(std::format("write32(m, {}, std::byteswap({}));", ea_x(), R(d))); return true;
         case Op::stbu: case Op::sthu: case Op::stwu: case Op::stbux: case Op::sthux: case Op::stwux: {
@@ -746,8 +752,8 @@ private:
                 line(std::format("{{ const uint32_t ea = {}; {} = fp::from_bits(read64(m, ea)); {} = ea; }}", ea, FW(d), W(a)));
             return true;
         }
-        case Op::stfs: line(std::format("write32(m, {}, fp::store_single({}));", ea_d(), F(d))); return true;
-        case Op::stfsx: line(std::format("write32(m, {}, fp::store_single({}));", ea_x(), F(d))); return true;
+        case Op::stfs: line(std::format("write32(m, {}, {});", ea_d(), stored(ea_d(), std::format("fp::store_single({})", F(d))))); return true;
+        case Op::stfsx: line(std::format("write32(m, {}, {});", ea_x(), stored(ea_x(), std::format("fp::store_single({})", F(d))))); return true;
         case Op::stfd: line(std::format("write64(m, {}, fp::bits({}));", ea_d(), F(d))); return true;
         case Op::stfdx: line(std::format("write64(m, {}, fp::bits({}));", ea_x(), F(d))); return true;
         case Op::stfiwx: line(std::format("write32(m, {}, static_cast<uint32_t>(fp::bits({})));", ea_x(), F(d))); return true;
@@ -843,12 +849,14 @@ Lifted lift(const LiftInput& f) {
     return out;
 }
 
-LiftInput lift_input(const Cfg& cfg, const Function& f) {
+LiftInput lift_input(const Cfg& cfg, const Function& f, const std::map<uint32_t, uint32_t>* stepped) {
     LiftInput in;
     in.start = f.start;
     for (uint32_t a : f.insns) {
         const Insn i = cfg.insn(a);
         in.insns.emplace_back(a, i);
+        if (stepped)
+            if (const auto it = stepped->find(a); it != stepped->end()) in.stepped_stores.insert(*it);
         if (i.op == Op::b && i.lk() && i.branch_target(a) == a + 4) in.not_calls.insert(a);
         if (cfg.image().branches_to_undefined_at.contains(a)) in.undefined_calls.insert(a);
         if (auto it = cfg.image().data_refs.find(a); it != cfg.image().data_refs.end()) in.data_refs.emplace(a, it->second);

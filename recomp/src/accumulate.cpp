@@ -580,6 +580,46 @@ Owners owners(const Cfg& cfg, const std::vector<ProcessProfile>& processes) {
     return o;
 }
 
+std::map<uint32_t, uint32_t> stepped_stores(const Cfg& cfg) {
+    const std::vector<ProcessProfile> processes = find_processes(cfg);
+    std::map<uint32_t, uint32_t> out;
+    if (processes.empty()) return out;
+    const Owners own = owners(cfg, processes);
+    for (const auto& [a, f] : cfg.functions()) {
+        uint32_t kind = 0;
+        if (const auto r = own.reached.find(a); r != own.reached.end()) {
+            if (r->second.size() > 8) continue;
+            kind = r->second.size() == 1 ? r->second[0] : kSharedKind;
+        } else if (const auto n = own.near.find(a); n != own.near.end()) {
+            kind = static_cast<uint32_t>(n->second);
+        } else {
+            continue;
+        }
+        for (const Update& u : find_updates(cfg, f)) {
+            const bool by_one = u.constant && (u.by == 1 || u.by == -1);
+            uint32_t what = 0;  // rt::kStepped*
+            switch (u.width) {
+            case UpdateWidth::f32: what = 0; break;
+            case UpdateWidth::s16: case UpdateWidth::u16: what = by_one ? 2 : 1; break;
+            case UpdateWidth::u8:
+                if (!by_one) continue;
+                what = 3;
+                break;
+            case UpdateWidth::w32:
+                if (!by_one) continue;
+                what = 4;
+                break;
+            default: continue;
+            }
+            const uint32_t code = kind << 4 | what;
+            // A store two updates end at (one a count, one not): the wider reading.
+            const auto [it, fresh] = out.emplace(u.store_at, code);
+            if (!fresh && (it->second & 15) != what) it->second = kind << 4 | std::min(it->second & 15, what);
+        }
+    }
+    return out;
+}
+
 std::string updates_report(const Cfg& cfg) {
     const std::vector<ProcessProfile> processes = find_processes(cfg);
     const Owners own = owners(cfg, processes);

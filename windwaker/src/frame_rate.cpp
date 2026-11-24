@@ -974,9 +974,10 @@ const std::vector<KindFields> kScaledKinds = {
     {476, {0xDC, 0xE0, 0xE4, 0xE8, 0xF0, 0x144, 0x14C, 0x150, 0x154, 0x158, 0x15C, 0x160, 0x164, 0x168, 0x16C, 0x170, 0x1E4, 0x1EC, 0x1F4, 0x1F8, 0x1FC, 0x204, 0x208, 0x20C, 0x250, 0x258, 0x260, 0x264, 0x268, 0x26C, 0x284, 0x28C, 0x294, 0x298, 0x29C, 0x2A0, 0x474, 0x47C, 0x480, 0x484, 0x488, 0x490, 0x4D0, 0x4D8, 0x52C, 0x534, 0x618, 0x61C, 0x620, 0x62C}},
 };
 std::atomic<uint64_t> g_objects_scaled{0};
+bool g_stepped_on = false;  // QILIN_STEPPED: the stepped stores do the work of the entries that aren't exclusive
 const KindFields* scaled_kind(uint32_t kind) {
     for (const KindFields& k : kScaledKinds)
-        if (k.kind == kind) return &k;
+        if (k.kind == kind) return g_stepped_on && !k.exclusive ? nullptr : &k;
     return nullptr;
 }
 
@@ -1187,7 +1188,84 @@ bool measure_only(rt::Cpu& c) {  // at 30: the step as it is, measured
     return true;
 }
 
+// ---------------------------------------------------------------- stepped stores
+
+// The general case (QILIN_STEPPED, with a frame rate): the recompiler finds
+// every place the game loads a value, adds to it or scales it, and stores it
+// back (recomp's accumulate.hpp), and in the code of the game's processes
+// the lifted code passes each such store through here. Whether one is a
+// step's worth (a position by its speed, a phase by its rate, a timer by
+// one) or an event (an impulse, a count of something) the code doesn't say,
+// so it is told by what happens: an address updated the frame before and
+// still holding what was stored then is being moved on continuously, and
+// gets the frame's share (a float the change times s; a 16-bit value the
+// same, the fraction kept; a count by one only on ticks); anything else (the
+// first update after a while, a value something else has set since) is an
+// event and stored as the game made it. A count updated twice in a frame (a
+// depth, a reference: up and down again) is never a timer and is left be.
+// Not while a process scaled by its fields runs (it is scaled after), and
+// not for the kinds done by hand.
+struct Stepped {
+    uint64_t frame = 0;       // the last frame it was updated
+    uint32_t value = 0;       // what was stored then
+    double part = 0;          // a 16-bit value's fraction owed
+    uint8_t updates = 0;      // in that frame
+    bool continuous = false;  // that update was a step's share
+    bool plain = false;       // a count that isn't a timer
+};
+thread_local std::unordered_map<uint32_t, Stepped> t_stepped;
+thread_local bool t_game_thread = false;  // the thread the game's logic runs on
+std::vector<bool> g_stepped_skip;         // by kind: done by hand
+std::atomic<uint64_t> g_stepped_shares{0}, g_stepped_events{0};
+bool g_stepped_log = false;                               // QILIN_STEPPED_LOG: which kinds' code, every five seconds
+thread_local std::map<uint32_t, uint64_t> t_stepped_by_kind;  // shares given, by the code's kind
+
+uint32_t stepped_store(rt::Cpu&, uint32_t a, uint32_t v, uint32_t code) {
+    if (g_step >= 1.0 || g_object_scaled || !t_game_thread) return v;
+    const uint32_t what = code & 15, kind = code >> 4;
+    if (kind < g_stepped_skip.size() && g_stepped_skip[kind]) return v;
+    const bool wide = what == rt::kSteppedFloat || what == rt::kSteppedCount32, half = what == rt::kSteppedHalf || what == rt::kSteppedCount16;
+    const uint32_t mask = wide ? 0xFFFFFFFFu : half ? 0xFFFFu : 0xFFu;
+    const uint32_t old = wide ? rt::peek32(a) : half ? rt::peek16(a) : rt::peek8(a);
+    const uint32_t made = v & mask;
+    if (old == made) return v;
+    Stepped& e = t_stepped[a];
+    const uint64_t frame = g_frames;
+    const bool same_frame = e.frame == frame;
+    const bool continuous = e.frame != 0 && e.value == old && (e.frame + 1 == frame || (same_frame && e.continuous));
+    uint32_t out = made;
+    switch (what) {
+    case rt::kSteppedFloat:
+        if (continuous) {
+            const float was = std::bit_cast<float>(old), now = std::bit_cast<float>(made);
+            if (std::isfinite(was) && std::isfinite(now)) out = std::bit_cast<uint32_t>(was + (now - was) * static_cast<float>(g_step));
+        }
+        break;
+    case rt::kSteppedHalf:
+        if (continuous) {
+            const int d = static_cast<int16_t>(static_cast<uint16_t>(made - old));
+            const double want = d * g_step + e.part;
+            const double whole = std::trunc(want);
+            e.part = want - whole;
+            out = static_cast<uint16_t>(old + static_cast<uint32_t>(static_cast<int>(whole)));
+        } else {
+            e.part = 0;
+        }
+        break;
+    default:  // a count by one
+        e.updates = same_frame ? static_cast<uint8_t>(std::min(e.updates + 1, 2)) : uint8_t{1};
+        if (e.updates > 1) e.plain = true;
+        if (continuous && !e.plain && !g_tick) out = old;
+        break;
+    }
+    e.frame = frame, e.value = out, e.continuous = continuous;
+    ++(continuous ? g_stepped_shares : g_stepped_events);
+    if (g_stepped_log && continuous) ++t_stepped_by_kind[kind];
+    return (v & ~mask) | out;
+}
+
 bool game_step(rt::Cpu& c) {
+    t_game_thread = true;
     const auto now = std::chrono::steady_clock::now();
     g_step = g_last_frame == std::chrono::steady_clock::time_point{}
                  ? 1.0
@@ -1203,6 +1281,7 @@ bool game_step(rt::Cpu& c) {
     if (g_frames % 3000 == 0) {
         g_turns.clear();
         g_angle_parts.clear();
+        std::erase_if(t_stepped, [](const auto& item) { return item.second.frame + 600 < g_frames; });  // objects long gone
     }
     static auto report = now;
     static uint64_t frames_was = 0;
@@ -1212,6 +1291,19 @@ bool game_step(rt::Cpu& c) {
         rt::log("frame rate: %.1f frames a second, the game's logic on each at %.3f of a 30 Hz step; a frame: %.0f animations, %.0f particles, %.0f actor moves, %.0f eases",
                 double(g_frames - frames_was) / secs, g_step, double(g_animations.exchange(0)) / frames, double(g_particles.exchange(0)) / frames,
                 double(g_moves.exchange(0)) / frames, double(g_eases.exchange(0)) / frames);
+        if (g_stepped_on)
+            rt::log("frame rate: stepped stores, a frame: %.0f given the frame's share, %.0f stored as made", double(g_stepped_shares.exchange(0)) / frames,
+                    double(g_stepped_events.exchange(0)) / frames);
+        if (g_stepped_log) {
+            std::string kinds;
+            for (const auto& [kind, n] : t_stepped_by_kind) {
+                char item[32];
+                std::snprintf(item, sizeof item, " %u:%.1f", kind, double(n) / frames);
+                kinds += item;
+            }
+            rt::log("frame rate: shares a frame by the code's kind (65535: shared):%s", kinds.c_str());
+            t_stepped_by_kind.clear();
+        }
         report = now, frames_was = g_frames;
         const std::lock_guard g(g_rates_mutex);
         if (g_rates.size() > 100000) g_rates.clear();  // controllers long gone
@@ -1284,7 +1376,24 @@ void install_frame_rate(const char* program_sha256) {
             rt::override_function(kClouds, &clouds);
             rt::override_function(kLinkMove, &link_move);
             rt::override_function(kSwimMeter, &swim_meter);
-            rt::log("frame rate: %u frames a second; the game's logic on every frame, scaled to its time", rate);
+            if (const char* on = std::getenv("QILIN_STEPPED"); on && *on && *on != '0') {
+                g_stepped_on = true;
+                // Done by hand: Link (168: his move step, his height).
+                g_stepped_skip.assign(0x10000, false);
+                g_stepped_log = std::getenv("QILIN_STEPPED_LOG") != nullptr;
+                g_stepped_skip[168] = true;
+                if (const char* skip = std::getenv("QILIN_STEPPED_SKIP"))  // more kinds to leave be: n,n,...
+                    for (const char* p = skip; *p;) {
+                        char* end = nullptr;
+                        const unsigned long k = std::strtoul(p, &end, 10);
+                        if (end == p) break;
+                        if (k < g_stepped_skip.size()) g_stepped_skip[k] = true;
+                        p = *end == ',' ? end + 1 : end;
+                    }
+                rt::g_stepped_store = &stepped_store;
+            }
+            rt::log("frame rate: %u frames a second; the game's logic on every frame, scaled to its time%s", rate,
+                    g_stepped_on ? "; stepped stores given their share (QILIN_STEPPED)" : "");
         }
     }
     if (g_measuring && !stepped) rt::override_function(kGameStep, &measure_only);
