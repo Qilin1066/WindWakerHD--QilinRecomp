@@ -706,11 +706,6 @@ void Menu::display_page() {
     if (ImGui::SliderInt("Bloom", &bloom, 0, 150, bloom == 100 ? "%d%% (the game's)" : "%d%%", ImGuiSliderFlags_AlwaysClamp))
         s_.bloom = unsigned(bloom);
     ImGui::TextDisabled("The glow round bright things: 80-90%% takes the edge off it.");
-    int occlusion = int(s_.occlusion);
-    if (ImGui::SliderInt("Ambient occlusion", &occlusion, 0, 150, occlusion == 100 ? "%d%% (the game's)" : "%d%%",
-                         ImGuiSliderFlags_AlwaysClamp))
-        s_.occlusion = unsigned(occlusion);
-    ImGui::TextDisabled("The soft shade where things meet; the game's leaves a dark rim round Link. 0 turns it off.");
     const float limit = display_.gpu().max_anisotropy;
     ImGui::BeginDisabled(limit <= 1.0f);
     static constexpr unsigned kAniso[] = {1, 2, 4, 8, 16};
