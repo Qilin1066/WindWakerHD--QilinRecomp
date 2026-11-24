@@ -56,6 +56,7 @@ int main() {
     // The enhancements: resolution in percent (or the other recomps' multiples), AA, FSR, shadows, LOD, bloom.
     changed.scale = 150, changed.fxaa = true, changed.fsr = true, changed.fsr_sharpness = 35;
     changed.shadow_resolution = 300, changed.light_resolution = 175, changed.lod_bias = -3, changed.bloom = 85;
+    changed.occlusion = 40;
     changed.controller = Controller::gamepad;
     check(parse_settings(settings_text(changed), back, error) && settings_text(back) == settings_text(changed),
           "the enhancements read back the same");
@@ -63,6 +64,7 @@ int main() {
     check(back.shadow_resolution == 300 && back.light_resolution == 175 && back.lod_bias == -3 && back.bloom == 85,
           "shadows, lights, LOD bias and bloom");
     check(back.controller == Controller::gamepad, "the controller");
+    check(back.occlusion == 40, "the ambient occlusion");
     {
         Settings t;
         check(parse_settings("[display]\ninternal_scale = 2\n", t, error) && t.scale == 200, "a multiple, as the other recomps write it");
@@ -74,6 +76,7 @@ int main() {
     check(refused("[display]\ninternal_scale = 450%\n", "line 2:"), "a scale over 400%");
     check(refused("[display]\ntexture_lod_bias = 0.3\n", "line 2:"), "a LOD bias that isn't in quarters");
     check(refused("[display]\nbloom = 200\n", "line 2:"), "bloom over 150");
+    check(refused("[display]\nambient_occlusion = 151\n", "line 2:"), "ambient occlusion over 150");
     check(refused("[controls]\ncontroller = remote\n", "line 2:"), "a controller that isn't one");
     check(refused("[display]\ninternal_scale = 9\n", "line 2:"), "a scale of 9");
     check(refused("[display]\ngamepad_screen = beside\n", "line 2:"), "an unknown GamePad screen");
