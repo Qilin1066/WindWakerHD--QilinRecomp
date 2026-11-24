@@ -243,6 +243,7 @@ void init(const Program& program) {
     g->trace = t && *t && std::strcmp(t, "0") != 0;
     g->trace_library = g->trace && std::strcmp(t, "1") != 0 ? t : "";
     if (!g->memory.reserve()) fatal(nullptr, "cannot reserve 4 GB of address space for the guest");
+    g_guest_base = g->memory.base();
     for (size_t i = 1; i < program.functions.size(); ++i)
         if (program.functions[i - 1].address >= program.functions[i].address) fatal(nullptr, "function table isn't sorted");
     for (size_t i = 1; i < program.imports.size(); ++i)
@@ -417,7 +418,6 @@ Cpu new_cpu() {
     return c;
 }
 
-uint8_t* guest_base() { return g->memory.base(); }
 
 bool take_written_pages(std::vector<uint32_t>& pages, uint32_t lo, uint32_t hi) { return g && g->memory.take_written_pages(pages, lo, hi); }
 
