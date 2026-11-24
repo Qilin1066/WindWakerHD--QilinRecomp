@@ -77,6 +77,16 @@ struct Owners {
 };
 Owners owners(const Cfg& cfg, const std::vector<ProcessProfile>& processes);
 
+// The stores to pass through the runtime (rt::stepped), by address, with
+// the code it is given: what is stored (rt::kStepped*, the low four bits) and
+// the kind whose code it is above them (kSharedKind: several kinds'). Taken:
+// floats and 16-bit values however they are updated, and counts by one of
+// any width, in code that one kind owns or at most eight share. Not taken:
+// the rest of the program (the engine's own counts, the libraries), and
+// 8-bit and 32-bit values other than counts by one (sizes, pointers).
+inline constexpr uint32_t kSharedKind = 0xFFFF;
+std::map<uint32_t, uint32_t> stepped_stores(const Cfg& cfg);
+
 // The whole report: every update, under the kind that owns its function,
 // then those in code several kinds share, then the rest of the program.
 std::string updates_report(const Cfg& cfg);

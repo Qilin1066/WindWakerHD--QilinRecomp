@@ -39,6 +39,10 @@ struct LiftInput {
     // r13-r31, f14-f31 (both halves) as it found them. After a call to one,
     // only the volatile registers are read back (null: all, after every call).
     std::function<bool(uint32_t)> keeps_abi;
+    // Stores of state the program moves on a step at a time (accumulate.hpp),
+    // by the store's address, with the code the runtime is given: the value
+    // goes through rt::stepped on its way to memory.
+    std::map<uint32_t, uint32_t> stepped_stores;
 };
 
 struct Lifted {
@@ -56,6 +60,7 @@ bool in_slice(const ppc::Insn& in, std::string* why = nullptr);
 Lifted lift(const LiftInput& f);
 
 // The input for one of Cfg's functions.
-LiftInput lift_input(const Cfg& cfg, const Function& f);
+// `stepped`: the program's stepped stores (accumulate.hpp's stepped_stores), if any are to be passed through the runtime.
+LiftInput lift_input(const Cfg& cfg, const Function& f, const std::map<uint32_t, uint32_t>* stepped = nullptr);
 
 }  // namespace qilin
