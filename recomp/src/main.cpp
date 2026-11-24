@@ -45,6 +45,7 @@
 
 #include <zstd.h>
 
+#include "accumulate.hpp"
 #include "assets.hpp"
 #include "bytes.hpp"
 #include "cfg.hpp"
@@ -88,6 +89,7 @@ int usage() {
                "  qilin cfg     <game> [--json out.json]\n"
                "  qilin coverage <game> [--list]\n"
                "  qilin suspects <game>\n"
+               "  qilin updates <game> [-o out.txt]   (state moved on a step at a time, by process kind)\n"
                "  qilin lift    <game> -o <dir> [--files n]\n"
                "  qilin wua     <file.wua>\n"
                "  qilin extract <file.wua> -o <folder> [--only prefix]\n"
@@ -330,6 +332,18 @@ int cmd_suspects(const Args& a) {
     std::string rejected;
     for (uint32_t r : cfg.rejected()) rejected += std::format(" {:08X}", r);
     std::println("{} suspects; rejected starts: {}{}", cfg.suspects().size(), cfg.rejected().size(), rejected);
+    return 0;
+}
+
+// What the program moves on a step at a time (accumulate.hpp), by process kind.
+int cmd_updates(const Args& a) {
+    const Image image = load_image(a);
+    Cfg cfg(image);
+    cfg.run();
+    const std::string report = updates_report(cfg);
+    Output out(a.out);
+    std::fputs(report.c_str(), out.get());
+    if (a.out) std::println("{}", report.substr(0, report.find(char(10))));
     return 0;
 }
 
@@ -1004,6 +1018,7 @@ int main(int argc, char** argv) {
         if (a.command == "cfg") return cmd_cfg(a);
         if (a.command == "coverage") return cmd_coverage(a);
         if (a.command == "suspects") return cmd_suspects(a);
+        if (a.command == "updates") return cmd_updates(a);
         if (a.command == "lift") return cmd_lift(a);
         if (a.command == "wua") return cmd_wua(a);
         if (a.command == "extract") return cmd_extract(a);
