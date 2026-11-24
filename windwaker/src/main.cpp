@@ -212,10 +212,16 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     auto last_frame = std::chrono::steady_clock::now();
     Running running{&loaded};
     windwaker::kernel::start_host(program_thread, &running);
+    // QILIN_EXIT_AFTER_MS=n: as if the player closed the window after n ms
+    // (for tests and timed runs).
+    const char* exit_ms = std::getenv("QILIN_EXIT_AFTER_MS");
+    const long exit_after = exit_ms && *exit_ms ? std::strtol(exit_ms, nullptr, 10) : 0;
+    const auto window_opened = std::chrono::steady_clock::now();
     bool rumbling = false;
     while (!running.done && display.poll()) {
         menu.tick();
         if (menu.quit_requested()) break;
+        if (exit_after > 0 && std::chrono::steady_clock::now() - window_opened > std::chrono::milliseconds(exit_after)) break;
         if (menu.take_dump_request()) renderer.dump_next(menu.dump_folder());
         // The controller the game is given. With the Pro Controller, the game
         // plays on the television alone: the GamePad's screen isn't shown, and

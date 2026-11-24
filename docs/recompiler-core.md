@@ -5,7 +5,7 @@ The decoder, the function discovery and control-flow pass, the lifter and their 
 ## What carries over unchanged
 
 - **Decoder** (`recomp/src/decoder.*`): table-driven, the 750 family's 222 instructions with the paired singles; reserved bits and invalid forms decode as invalid. Checked against GNU binutils over a sweep of the encoding space in CI (`tools/check/verify_decoder.py --sweep`).
-- **Lifter** (`recomp/src/lift.*`, `idle.*`): one C++ function per guest function over `qilin::rt::Cpu`; guest registers in host locals, written back around calls; floating point and paired singles bit-exact, by the rules the Wii recomps established for Broadway.
+- **Lifter** (`recomp/src/lift.*`, `idle.*`): one C++ function per guest function over `qilin::rt::Cpu`; guest registers in host locals, written back around calls (only those the function assigns: one it only reads still holds the `Cpu`'s value there); guest memory through a local copy of the base (`m`), since a store may alias the `Cpu` as far as the compiler knows and `c.mem` was reloaded after every store; floating point and paired singles bit-exact, by the rules the Wii recomps established for Broadway.
 - **Differential test** (`recomp/tests/difftest`): random encodings of every instruction the lifter handles, lifted at build time and run against an independent reference interpreter; and the floating-point helpers against exact rational arithmetic (`recomp/tests/fp`). Both run in CI on every platform.
 
 ## What the Wii U changes

@@ -124,42 +124,71 @@ public:
                 }
             }
         }
-        out.code = std::format("void {}(Cpu& c) {{\n{}{}}}\n", fn_name(f_.start), prologue(), body);
+        out.code = std::format("void {}(Cpu& c) {{\n{}{}}}\n", fn_name(f_.start), prologue(body), body);
         out.ok = true;
         return out;
     }
 
 private:
-    // Register uses, recorded as the body is emitted.
+    // Register uses, recorded as the body is emitted: R, F, P, CR and the
+    // specials' plain names read a register; W, FW, PW, CRW and the ...W
+    // names also mark it written. Only registers the function writes are
+    // written back to the Cpu at calls and returns: one it only reads still
+    // holds the Cpu's value there (read at the entry, and again after every
+    // call that may change it). CA is always taken as written.
     std::string R(unsigned n) {
         gprs_.insert(n);
         return std::format("r{}", n);
+    }
+    std::string W(unsigned n) {
+        wgprs_.insert(n);
+        return R(n);
     }
     std::string RA0(unsigned n) { return n == 0 ? "0u" : R(n); }
     std::string F(unsigned n) {  // an FPR's ps0
         fprs_.insert(n);
         return std::format("f{}", n);
     }
+    std::string FW(unsigned n) {
+        wfprs_.insert(n);
+        return F(n);
+    }
     std::string P(unsigned n) {  // an FPR's ps1
         ps1s_.insert(n);
         return std::format("p{}", n);
+    }
+    std::string PW(unsigned n) {
+        wps1s_.insert(n);
+        return P(n);
     }
     std::string CR(unsigned n) {
         crs_.insert(n);
         return std::format("cr{}", n);
     }
+    std::string CRW(unsigned n) {
+        wcrs_.insert(n);
+        return CR(n);
+    }
     std::string SO() { return use("so"); }
-    std::string OV() { return use("ov"); }
-    std::string CA() { return use("ca"); }
+    std::string SOW() { return use_w("so"); }
+    std::string OVW() { return use_w("ov"); }
+    std::string CA() { return use_w("ca"); }
     std::string LR() { return use("lr"); }
+    std::string LRW() { return use_w("lr"); }
     std::string CTR() { return use("ctr"); }
+    std::string CTRW() { return use_w("ctr"); }
     std::string use(const char* n) {
         specials_.insert(n);
         return n;
     }
+    std::string use_w(const char* n) {
+        wspecials_.insert(n);
+        return use(n);
+    }
 
-    std::string prologue() {
+    std::string prologue(const std::string& body) {
         std::string p;
+        if (body.find("(m, ") != std::string::npos || body.find("(c, m, ") != std::string::npos) p += "    const Mem m = c.mem;\n";
         for (unsigned n : gprs_) p += std::format("    uint32_t r{0} = c.r[{0}];\n", n);
         for (unsigned n : crs_) p += std::format("    uint32_t cr{0} = (c.cr >> {1}) & 15u;\n", n, 28 - 4 * n);
         for (unsigned n : fprs_) p += std::format("    double f{0} = c.ps0[{0}];\n", n);
@@ -183,17 +212,17 @@ public:
         std::string out_s, in_s, in_v;  // in_v: only what a callee keeping the ABI may change
         auto volatile_gpr = [](unsigned n) { return n == 0 || (n >= 3 && n <= 12); };
         for (unsigned n : gprs_) {
-            out_s += std::format("c.r[{0}] = r{0}; ", n);
+            if (wgprs_.contains(n)) out_s += std::format("c.r[{0}] = r{0}; ", n);
             in_s += std::format("r{0} = c.r[{0}]; ", n);
             if (volatile_gpr(n)) in_v += std::format("r{0} = c.r[{0}]; ", n);
         }
         for (unsigned n : fprs_) {
-            out_s += std::format("c.ps0[{0}] = f{0}; ", n);
+            if (wfprs_.contains(n)) out_s += std::format("c.ps0[{0}] = f{0}; ", n);
             in_s += std::format("f{0} = c.ps0[{0}]; ", n);
             if (n < 14) in_v += std::format("f{0} = c.ps0[{0}]; ", n);
         }
         for (unsigned n : ps1s_) {
-            out_s += std::format("c.ps1[{0}] = p{0}; ", n);
+            if (wps1s_.contains(n)) out_s += std::format("c.ps1[{0}] = p{0}; ", n);
             in_s += std::format("p{0} = c.ps1[{0}]; ", n);
             if (n < 14) in_v += std::format("p{0} = c.ps1[{0}]; ", n);
         }
@@ -202,20 +231,21 @@ public:
             uint32_t keep = 0xFFFFFFFFu;
             std::string merged;
             for (unsigned n : crs_) {
+                in_s += std::format("cr{0} = (c.cr >> {1}) & 15u; ", n, 28 - 4 * n);
+                if (!wcrs_.contains(n)) continue;
                 keep &= ~(15u << (28 - 4 * n));
                 merged += std::format(" | (cr{} << {})", n, 28 - 4 * n);
-                in_s += std::format("cr{0} = (c.cr >> {1}) & 15u; ", n, 28 - 4 * n);
             }
-            out_s += std::format("c.cr = (c.cr & {}){}; ", hex(keep), merged);
+            if (!merged.empty()) out_s += std::format("c.cr = (c.cr & {}){}; ", hex(keep), merged);
         }
         for (const char* s : {"lr", "ctr"})
             if (specials_.contains(s)) {
-                out_s += std::format("c.{0} = {0}; ", s);
+                if (wspecials_.contains(s)) out_s += std::format("c.{0} = {0}; ", s);
                 in_s += std::format("{0} = c.{0}; ", s);
             }
         for (const char* s : {"so", "ov", "ca"})
             if (specials_.contains(s)) {
-                out_s += std::format("c.xer_{0} = {0}; ", s);
+                if (wspecials_.contains(s)) out_s += std::format("c.xer_{0} = {0}; ", s);
                 in_s += std::format("{0} = c.xer_{0}; ", s);
             }
         in_v += in_s.substr(shared_from);
@@ -231,7 +261,7 @@ private:
         const unsigned bo = in.rd(), bi = in.ra();
         std::vector<std::string> parts;
         if (!(bo & 4)) {
-            pre += std::format("{0} -= 1u; ", CTR());
+            pre += std::format("{0} -= 1u; ", CTRW());
             parts.push_back((bo & 2) ? "ctr == 0u" : "ctr != 0u");
         }
         if (!(bo & 0x10)) {
@@ -272,13 +302,13 @@ private:
 
     // A paired result: each half computed from the old values, then both written.
     bool pair(std::string& out, unsigned d, const std::string& v0, const std::string& v1) {
-        out = std::format("    {{ const double t0 = {}; const double t1 = {}; {} = t0; {} = t1; }}\n", v0, v1, F(d), P(d));
+        out = std::format("    {{ const double t0 = {}; const double t1 = {}; {} = t0; {} = t1; }}\n", v0, v1, FW(d), PW(d));
         return true;
     }
 
     // A single-precision result: both halves of the FPR (Broadway with paired singles on).
     bool fill(std::string& out, unsigned d, const std::string& value) {
-        out = std::format("    {{ const double t = {}; {} = t; {} = t; }}\n", value, F(d), P(d));
+        out = std::format("    {{ const double t = {}; {} = t; {} = t; }}\n", value, FW(d), PW(d));
         return true;
     }
 
@@ -292,8 +322,8 @@ private:
         auto line = [&](std::string s) { out = "    " + s + "\n"; };
         // The result register, then the record form on it.
         auto arith = [&](unsigned dst, std::string expr) {
-            std::string s = std::format("{} = {};", R(dst), expr);
-            if (record_form) s += std::format(" {} = record(r{}, {});", CR(0), dst, SO());
+            std::string s = std::format("{} = {};", W(dst), expr);
+            if (record_form) s += std::format(" {} = record(r{}, {});", CRW(0), dst, SO());
             line(s);
         };
         // An imported variable's address is the runtime's, not the linked one:
@@ -339,8 +369,8 @@ private:
         case Op::neg: arith(d, std::format("0u - {}", R(a))); return true;
         case Op::addic: arith(d, std::format("add_carry({}, {}u, 0u, {})", R(a), static_cast<uint32_t>(in.simm()), CA())); return true;
         case Op::addic_rc:
-            line(std::format("{0} = add_carry({1}, {2}u, 0u, {3}); {4} = record({0}, {5});", R(d), R(a),
-                             static_cast<uint32_t>(in.simm()), CA(), CR(0), SO()));
+            line(std::format("{0} = add_carry({1}, {2}u, 0u, {3}); {4} = record({0}, {5});", W(d), R(a),
+                             static_cast<uint32_t>(in.simm()), CA(), CRW(0), SO()));
             return true;
         case Op::addc: arith(d, std::format("add_carry({}, {}, 0u, {})", R(a), R(b), CA())); return true;
         case Op::adde: arith(d, std::format("add_carry({}, {}, {}, {})", R(a), R(b), CA(), CA())); return true;
@@ -358,10 +388,10 @@ private:
         case Op::divw: arith(d, std::format("divw({}, {})", R(a), R(b))); return true;
         case Op::divwu: arith(d, std::format("divwu({}, {})", R(a), R(b))); return true;
         // ---------------------------------------------------------------- compare
-        case Op::cmp: line(std::format("{} = compare_signed(static_cast<int32_t>({}), static_cast<int32_t>({}), {});", CR(in.crfd()), R(a), R(b), SO())); return true;
-        case Op::cmpl: line(std::format("{} = compare_unsigned({}, {}, {});", CR(in.crfd()), R(a), R(b), SO())); return true;
-        case Op::cmpi: line(std::format("{} = compare_signed(static_cast<int32_t>({}), {}, {});", CR(in.crfd()), R(a), in.simm(), SO())); return true;
-        case Op::cmpli: line(std::format("{} = compare_unsigned({}, {}u, {});", CR(in.crfd()), R(a), in.uimm(), SO())); return true;
+        case Op::cmp: line(std::format("{} = compare_signed(static_cast<int32_t>({}), static_cast<int32_t>({}), {});", CRW(in.crfd()), R(a), R(b), SO())); return true;
+        case Op::cmpl: line(std::format("{} = compare_unsigned({}, {}, {});", CRW(in.crfd()), R(a), R(b), SO())); return true;
+        case Op::cmpi: line(std::format("{} = compare_signed(static_cast<int32_t>({}), {}, {});", CRW(in.crfd()), R(a), in.simm(), SO())); return true;
+        case Op::cmpli: line(std::format("{} = compare_unsigned({}, {}u, {});", CRW(in.crfd()), R(a), in.uimm(), SO())); return true;
         // ---------------------------------------------------------------- logical (rA = op(rS, ...))
         case Op::and_: arith(a, std::format("{} & {}", R(d), R(b))); return true;
         case Op::andc: arith(a, std::format("{} & ~{}", R(d), R(b))); return true;
@@ -371,8 +401,8 @@ private:
         case Op::nor: arith(a, std::format("~({} | {})", R(d), R(b))); return true;
         case Op::nand: arith(a, std::format("~({} & {})", R(d), R(b))); return true;
         case Op::eqv: arith(a, std::format("~({} ^ {})", R(d), R(b))); return true;
-        case Op::andi_rc: line(std::format("{0} = {1} & {2}u; {3} = record({0}, {4});", R(a), R(d), in.uimm(), CR(0), SO())); return true;
-        case Op::andis_rc: line(std::format("{0} = {1} & {2}u; {3} = record({0}, {4});", R(a), R(d), in.uimm() << 16, CR(0), SO())); return true;
+        case Op::andi_rc: line(std::format("{0} = {1} & {2}u; {3} = record({0}, {4});", W(a), R(d), in.uimm(), CRW(0), SO())); return true;
+        case Op::andis_rc: line(std::format("{0} = {1} & {2}u; {3} = record({0}, {4});", W(a), R(d), in.uimm() << 16, CRW(0), SO())); return true;
         case Op::ori: arith(a, std::format("{} | {}u", R(d), in.uimm())); return true;
         case Op::oris: arith(a, std::format("{} | {}u", R(d), in.uimm() << 16)); return true;
         case Op::xori: arith(a, std::format("{} ^ {}u", R(d), in.uimm())); return true;
@@ -393,54 +423,54 @@ private:
         case Op::sraw: arith(a, std::format("sraw({}, {}, {})", R(d), R(b), CA())); return true;
         case Op::srawi: arith(a, std::format("sraw({}, {}u, {})", R(d), b, CA())); return true;
         // ---------------------------------------------------------------- loads and stores
-        case Op::lbz: arith(d, std::format("read8(c, {})", ea_d())); return true;
-        case Op::lhz: arith(d, std::format("read16(c, {})", ea_d())); return true;
-        case Op::lha: arith(d, std::format("static_cast<uint32_t>(static_cast<int16_t>(read16(c, {})))", ea_d())); return true;
-        case Op::lwz: arith(d, std::format("read32(c, {})", ea_d())); return true;
-        case Op::lbzx: arith(d, std::format("read8(c, {})", ea_x())); return true;
-        case Op::lhzx: arith(d, std::format("read16(c, {})", ea_x())); return true;
-        case Op::lhax: arith(d, std::format("static_cast<uint32_t>(static_cast<int16_t>(read16(c, {})))", ea_x())); return true;
-        case Op::lwzx: arith(d, std::format("read32(c, {})", ea_x())); return true;
-        case Op::lhbrx: arith(d, std::format("std::byteswap(static_cast<uint16_t>(read16(c, {})))", ea_x())); return true;
-        case Op::lwbrx: arith(d, std::format("std::byteswap(read32(c, {}))", ea_x())); return true;
+        case Op::lbz: arith(d, std::format("read8(m, {})", ea_d())); return true;
+        case Op::lhz: arith(d, std::format("read16(m, {})", ea_d())); return true;
+        case Op::lha: arith(d, std::format("static_cast<uint32_t>(static_cast<int16_t>(read16(m, {})))", ea_d())); return true;
+        case Op::lwz: arith(d, std::format("read32(m, {})", ea_d())); return true;
+        case Op::lbzx: arith(d, std::format("read8(m, {})", ea_x())); return true;
+        case Op::lhzx: arith(d, std::format("read16(m, {})", ea_x())); return true;
+        case Op::lhax: arith(d, std::format("static_cast<uint32_t>(static_cast<int16_t>(read16(m, {})))", ea_x())); return true;
+        case Op::lwzx: arith(d, std::format("read32(m, {})", ea_x())); return true;
+        case Op::lhbrx: arith(d, std::format("std::byteswap(static_cast<uint16_t>(read16(m, {})))", ea_x())); return true;
+        case Op::lwbrx: arith(d, std::format("std::byteswap(read32(m, {}))", ea_x())); return true;
         case Op::lbzu: case Op::lhzu: case Op::lhau: case Op::lwzu:
         case Op::lbzux: case Op::lhzux: case Op::lhaux: case Op::lwzux: {
             const bool x = in.op == Op::lbzux || in.op == Op::lhzux || in.op == Op::lhaux || in.op == Op::lwzux;
             const std::string ea = x ? std::format("{} + {}", R(a), R(b)) : R(a) + plus(in.simm());
             std::string load;
             switch (in.op) {
-            case Op::lbzu: case Op::lbzux: load = "read8(c, ea)"; break;
-            case Op::lhzu: case Op::lhzux: load = "read16(c, ea)"; break;
-            case Op::lhau: case Op::lhaux: load = "static_cast<uint32_t>(static_cast<int16_t>(read16(c, ea)))"; break;
-            default: load = "read32(c, ea)"; break;
+            case Op::lbzu: case Op::lbzux: load = "read8(m, ea)"; break;
+            case Op::lhzu: case Op::lhzux: load = "read16(m, ea)"; break;
+            case Op::lhau: case Op::lhaux: load = "static_cast<uint32_t>(static_cast<int16_t>(read16(m, ea)))"; break;
+            default: load = "read32(m, ea)"; break;
             }
-            line(std::format("{{ const uint32_t ea = {}; {} = {}; {} = ea; }}", ea, R(d), load, R(a)));
+            line(std::format("{{ const uint32_t ea = {}; {} = {}; {} = ea; }}", ea, W(d), load, W(a)));
             return true;
         }
-        case Op::stb: line(std::format("write8(c, {}, {});", ea_d(), R(d))); return true;
-        case Op::sth: line(std::format("write16(c, {}, {});", ea_d(), R(d))); return true;
-        case Op::stw: line(std::format("write32(c, {}, {});", ea_d(), R(d))); return true;
-        case Op::stbx: line(std::format("write8(c, {}, {});", ea_x(), R(d))); return true;
-        case Op::sthx: line(std::format("write16(c, {}, {});", ea_x(), R(d))); return true;
-        case Op::stwx: line(std::format("write32(c, {}, {});", ea_x(), R(d))); return true;
-        case Op::sthbrx: line(std::format("write16(c, {}, std::byteswap(static_cast<uint16_t>({})));", ea_x(), R(d))); return true;
-        case Op::stwbrx: line(std::format("write32(c, {}, std::byteswap({}));", ea_x(), R(d))); return true;
+        case Op::stb: line(std::format("write8(m, {}, {});", ea_d(), R(d))); return true;
+        case Op::sth: line(std::format("write16(m, {}, {});", ea_d(), R(d))); return true;
+        case Op::stw: line(std::format("write32(m, {}, {});", ea_d(), R(d))); return true;
+        case Op::stbx: line(std::format("write8(m, {}, {});", ea_x(), R(d))); return true;
+        case Op::sthx: line(std::format("write16(m, {}, {});", ea_x(), R(d))); return true;
+        case Op::stwx: line(std::format("write32(m, {}, {});", ea_x(), R(d))); return true;
+        case Op::sthbrx: line(std::format("write16(m, {}, std::byteswap(static_cast<uint16_t>({})));", ea_x(), R(d))); return true;
+        case Op::stwbrx: line(std::format("write32(m, {}, std::byteswap({}));", ea_x(), R(d))); return true;
         case Op::stbu: case Op::sthu: case Op::stwu: case Op::stbux: case Op::sthux: case Op::stwux: {
             const bool x = in.op == Op::stbux || in.op == Op::sthux || in.op == Op::stwux;
             const std::string ea = x ? std::format("{} + {}", R(a), R(b)) : R(a) + plus(in.simm());
             const char* w = (in.op == Op::stbu || in.op == Op::stbux) ? "write8" : (in.op == Op::sthu || in.op == Op::sthux) ? "write16" : "write32";
-            line(std::format("{{ const uint32_t ea = {}; {}(c, ea, {}); {} = ea; }}", ea, w, R(d), R(a)));
+            line(std::format("{{ const uint32_t ea = {}; {}(m, ea, {}); {} = ea; }}", ea, w, R(d), W(a)));
             return true;
         }
         case Op::lmw: {
             std::string s = std::format("{{ const uint32_t ea = {};", ea_d());
-            for (unsigned r = d; r < 32; ++r) s += std::format(" {} = read32(c, ea + {}u);", R(r), 4 * (r - d));
+            for (unsigned r = d; r < 32; ++r) s += std::format(" {} = read32(m, ea + {}u);", W(r), 4 * (r - d));
             line(s + " }");
             return true;
         }
         case Op::stmw: {
             std::string s = std::format("{{ const uint32_t ea = {};", ea_d());
-            for (unsigned r = d; r < 32; ++r) s += std::format(" write32(c, ea + {}u, {});", 4 * (r - d), R(r));
+            for (unsigned r = d; r < 32; ++r) s += std::format(" write32(m, ea + {}u, {});", 4 * (r - d), R(r));
             line(s + " }");
             return true;
         }
@@ -455,21 +485,21 @@ private:
                 if (in.op == Op::lswi) {
                     std::string v;
                     for (unsigned i = 0; i < bytes; ++i)
-                        v += std::format("{}(read8(c, ea + {}u) << {})", i ? " | " : "", 4 * k + i, 24 - 8 * i);
-                    s += std::format(" {} = {};", R(r), v);
+                        v += std::format("{}(read8(m, ea + {}u) << {})", i ? " | " : "", 4 * k + i, 24 - 8 * i);
+                    s += std::format(" {} = {};", W(r), v);
                 } else {
                     for (unsigned i = 0; i < bytes; ++i)
-                        s += std::format(" write8(c, ea + {}u, static_cast<uint8_t>({} >> {}));", 4 * k + i, R(r), 24 - 8 * i);
+                        s += std::format(" write8(m, ea + {}u, static_cast<uint8_t>({} >> {}));", 4 * k + i, R(r), 24 - 8 * i);
                 }
             }
             line(s + " }");
             return true;
         }
         case Op::lwarx:
-            line(std::format("{} = lwarx(c, {});", R(d), ea_x()));
+            line(std::format("{} = lwarx(c, {});", W(d), ea_x()));
             return true;
         case Op::stwcx_rc:
-            line(std::format("{} = (stwcx(c, {}, {}) ? 2u : 0u) | {};", CR(0), ea_x(), R(d), SO()));
+            line(std::format("{} = (stwcx(c, {}, {}) ? 2u : 0u) | {};", CRW(0), ea_x(), R(d), SO()));
             return true;
         case Op::dcbz: line(std::format("zero_block(c, {});", ea_x())); return true;
         case Op::dcbf: case Op::dcbst: case Op::dcbt: case Op::dcbtst: case Op::icbi:
@@ -493,43 +523,43 @@ private:
             default: v = x + " ^ " + y; break;
             }
             const unsigned sh = 3 - (d & 3);
-            const std::string f = CR(d >> 2);
+            const std::string f = CRW(d >> 2);
             line(std::format("{{ const uint32_t v = {}; {} = ({} & {}u) | (v << {}u); }}", v, f, f, 15u & ~(1u << sh), sh));
             return true;
         }
-        case Op::mcrf: line(std::format("{} = {};", CR(in.crfd()), CR(in.crfs()))); return true;
+        case Op::mcrf: line(std::format("{} = {};", CRW(in.crfd()), CR(in.crfs()))); return true;
         case Op::mcrxr:
-            line(std::format("{} = ({} << 3) | ({} << 2) | ({} << 1); {} = 0u; {} = 0u; {} = 0u;", CR(in.crfd()), SO(), OV(), CA(), SO(), OV(), CA()));
+            line(std::format("{} = ({} << 3) | ({} << 2) | ({} << 1); {} = 0u; {} = 0u; {} = 0u;", CRW(in.crfd()), SOW(), OVW(), CA(), SOW(), OVW(), CA()));
             return true;
         case Op::mfcr: {
             std::string v;
             for (unsigned n = 0; n < 8; ++n) v += std::format("{}({} << {})", n ? " | " : "", CR(n), 28 - 4 * n);
-            line(std::format("{} = {};", R(d), v));
+            line(std::format("{} = {};", W(d), v));
             return true;
         }
         case Op::mtcrf: {
             std::string s;
             for (unsigned n = 0; n < 8; ++n)
-                if (in.crm() & (0x80u >> n)) s += std::format("{} = ({} >> {}) & 15u; ", CR(n), R(d), 28 - 4 * n);
+                if (in.crm() & (0x80u >> n)) s += std::format("{} = ({} >> {}) & 15u; ", CRW(n), R(d), 28 - 4 * n);
             line(s.empty() ? "/* mtcrf with an empty mask */" : s);
             return true;
         }
         // ---------------------------------------------------------------- special-purpose registers
         case Op::mfspr: {
             const unsigned n = in.spr();
-            if (n == kLr) line(std::format("{} = {};", R(d), LR()));
-            else if (n == kCtr) line(std::format("{} = {};", R(d), CTR()));
+            if (n == kLr) line(std::format("{} = {};", W(d), LR()));
+            else if (n == kCtr) line(std::format("{} = {};", W(d), CTR()));
             else if (n == kXer) {
-                line(std::format("{} = ({} << 31) | ({} << 30) | ({} << 29) | (c.xer_bc & 0x7Fu);", R(d), SO(), OV(), CA()));
-            } else line(std::format("{} = c.gqr[{}];", R(d), gqr_index(n)));
+                line(std::format("{} = ({} << 31) | ({} << 30) | ({} << 29) | (c.xer_bc & 0x7Fu);", W(d), SO(), OVW(), CA()));
+            } else line(std::format("{} = c.gqr[{}];", W(d), gqr_index(n)));
             return true;
         }
         case Op::mtspr: {
             const unsigned n = in.spr();
-            if (n == kLr) line(std::format("{} = {};", LR(), R(d)));
-            else if (n == kCtr) line(std::format("{} = {};", CTR(), R(d)));
+            if (n == kLr) line(std::format("{} = {};", LRW(), R(d)));
+            else if (n == kCtr) line(std::format("{} = {};", CTRW(), R(d)));
             else if (n == kXer)
-                line(std::format("{0} = {4} >> 31; {1} = ({4} >> 30) & 1u; {2} = ({4} >> 29) & 1u; c.xer_bc = {4} & 0x7Fu;", SO(), OV(), CA(), "", R(d)));
+                line(std::format("{0} = {4} >> 31; {1} = ({4} >> 30) & 1u; {2} = ({4} >> 29) & 1u; c.xer_bc = {4} & 0x7Fu;", SOW(), OVW(), CA(), "", R(d)));
             else line(std::format("c.gqr[{}] = {};", gqr_index(n), R(d)));
             return true;
         }
@@ -557,7 +587,7 @@ private:
             const uint32_t t = in.branch_target(pc);
             if (in.lk()) {
                 if (f_.not_calls.contains(pc)) {
-                    line(std::format("{} = {};", LR(), hex(pc + 4)));
+                    line(std::format("{} = {};", LRW(), hex(pc + 4)));
                     return true;
                 }
                 if (f_.undefined_calls.contains(pc)) {  // the program checks for it first: never reached
@@ -568,7 +598,7 @@ private:
                     error_ = std::format("call to {:08X}, which isn't a known function", t);
                     return false;
                 }
-                line(std::format("{} = {}; {}", LR(), hex(pc + 4), call_to(t)));
+                line(std::format("{} = {}; {}", LRW(), hex(pc + 4), call_to(t)));
                 return true;
             }
             if (present_.contains(t)) {
@@ -585,7 +615,7 @@ private:
             std::string pre;
             const std::string cond = condition(in, pre);
             if (in.lk()) {
-                pre += std::format("{} = {}; ", LR(), hex(pc + 4));
+                pre += std::format("{} = {}; ", LRW(), hex(pc + 4));
                 if (t == pc + 4) {  // the get-PC idiom: only LR changes
                     line(pre);
                     return true;
@@ -611,7 +641,7 @@ private:
             std::string pre;
             const std::string cond = condition(in, pre);
             if (in.lk()) {
-                line(std::format("{{ const uint32_t t = {0}; {1}{0} = {2}; if ({3}) {{ {4} c.hooks->call(c, t & ~3u); {5} }} }}", LR(), pre,
+                line(std::format("{{ const uint32_t t = {0}; {1}{0} = {2}; if ({3}) {{ {4} c.hooks->call(c, t & ~3u); {5} }} }}", LRW(), pre,
                                  hex(pc + 4), cond, sync_out(), sync_in()));
                 return true;
             }
@@ -633,17 +663,17 @@ private:
             std::string pre;
             const std::string cond = condition(in, pre);
             if (in.lk()) {
-                line(std::format("{}{} = {}; if ({}) {{ {} c.hooks->call(c, {} & ~3u); {} }}", pre, LR(), hex(pc + 4), cond, sync_out(), CTR(), sync_in()));
+                line(std::format("{}{} = {}; if ({}) {{ {} c.hooks->call(c, {} & ~3u); {} }}", pre, LRW(), hex(pc + 4), cond, sync_out(), CTR(), sync_in()));
                 return true;
             }
             line(std::format("{}if ({}) {{ {} c.hooks->call(c, {} & ~3u); return; }}", pre, cond, sync_out(), CTR()));
             return true;
         }
         // ---------------------------------------------------------------- floating point (rt::fp)
-        case Op::fadd: line(std::format("{} = fp::flush(fp::add({}, {}));", F(d), F(a), F(b))); return true;
-        case Op::fsub: line(std::format("{} = fp::flush(fp::sub({}, {}));", F(d), F(a), F(b))); return true;
-        case Op::fmul: line(std::format("{} = fp::flush(fp::mul({}, {}));", F(d), F(a), F(in.rc_reg()))); return true;
-        case Op::fdiv: line(std::format("{} = fp::flush(fp::div({}, {}));", F(d), F(a), F(b))); return true;
+        case Op::fadd: line(std::format("{} = fp::flush(fp::add({}, {}));", FW(d), F(a), F(b))); return true;
+        case Op::fsub: line(std::format("{} = fp::flush(fp::sub({}, {}));", FW(d), F(a), F(b))); return true;
+        case Op::fmul: line(std::format("{} = fp::flush(fp::mul({}, {}));", FW(d), F(a), F(in.rc_reg()))); return true;
+        case Op::fdiv: line(std::format("{} = fp::flush(fp::div({}, {}));", FW(d), F(a), F(b))); return true;
         case Op::fadds: return fill(out, d, std::format("fp::single(fp::add({}, {}))", F(a), F(b)));
         case Op::fsubs: return fill(out, d, std::format("fp::single(fp::sub({}, {}))", F(a), F(b)));
         case Op::fmuls: return fill(out, d, std::format("fp::single(fp::mul({}, fp::round25({})))", F(a), F(in.rc_reg())));
@@ -651,7 +681,7 @@ private:
         case Op::fmadd: case Op::fmsub: case Op::fnmadd: case Op::fnmsub: {
             const bool sub = in.op == Op::fmsub || in.op == Op::fnmsub, neg = in.op == Op::fnmadd || in.op == Op::fnmsub;
             const std::string v = std::format("fp::flush(fp::madd({}, {}, {}, {}))", F(a), F(in.rc_reg()), F(b), sub);
-            line(std::format("{} = {};", F(d), neg ? "fp::neg_unless_nan(" + v + ")" : v));
+            line(std::format("{} = {};", FW(d), neg ? "fp::neg_unless_nan(" + v + ")" : v));
             return true;
         }
         case Op::fmadds: case Op::fmsubs: case Op::fnmadds: case Op::fnmsubs: {
@@ -661,39 +691,39 @@ private:
         }
         case Op::frsp: return fill(out, d, std::format("fp::single({})", F(b)));
         case Op::fres: return fill(out, d, std::format("fp::estimate_reciprocal({})", F(b)));
-        case Op::frsqrte: line(std::format("{} = fp::estimate_rsqrt({});", F(d), F(b))); return true;
-        case Op::fctiw: line(std::format("{} = fp::to_int({}, false);", F(d), F(b))); return true;
-        case Op::fctiwz: line(std::format("{} = fp::to_int({}, true);", F(d), F(b))); return true;
-        case Op::fmr: line(std::format("{} = {};", F(d), F(b))); return true;
-        case Op::fneg: line(std::format("{} = fp::from_bits(fp::bits({}) ^ fp::kSign);", F(d), F(b))); return true;
-        case Op::fabs: line(std::format("{} = fp::from_bits(fp::bits({}) & ~fp::kSign);", F(d), F(b))); return true;
-        case Op::fnabs: line(std::format("{} = fp::from_bits(fp::bits({}) | fp::kSign);", F(d), F(b))); return true;
-        case Op::fsel: line(std::format("{} = {} >= -0.0 ? {} : {};", F(d), F(a), F(in.rc_reg()), F(b))); return true;
-        case Op::fcmpu: case Op::fcmpo: line(std::format("{} = fp::compare({}, {});", CR(in.crfd()), F(a), F(b))); return true;
+        case Op::frsqrte: line(std::format("{} = fp::estimate_rsqrt({});", FW(d), F(b))); return true;
+        case Op::fctiw: line(std::format("{} = fp::to_int({}, false);", FW(d), F(b))); return true;
+        case Op::fctiwz: line(std::format("{} = fp::to_int({}, true);", FW(d), F(b))); return true;
+        case Op::fmr: line(std::format("{} = {};", FW(d), F(b))); return true;
+        case Op::fneg: line(std::format("{} = fp::from_bits(fp::bits({}) ^ fp::kSign);", FW(d), F(b))); return true;
+        case Op::fabs: line(std::format("{} = fp::from_bits(fp::bits({}) & ~fp::kSign);", FW(d), F(b))); return true;
+        case Op::fnabs: line(std::format("{} = fp::from_bits(fp::bits({}) | fp::kSign);", FW(d), F(b))); return true;
+        case Op::fsel: line(std::format("{} = {} >= -0.0 ? {} : {};", FW(d), F(a), F(in.rc_reg()), F(b))); return true;
+        case Op::fcmpu: case Op::fcmpo: line(std::format("{} = fp::compare({}, {});", CRW(in.crfd()), F(a), F(b))); return true;
         // FP loads and stores: lfs fills both halves (the manual's bit conversion), lfd only ps0.
-        case Op::lfs: return fill(out, d, std::format("fp::load_single(read32(c, {}))", ea_d()));
-        case Op::lfsx: return fill(out, d, std::format("fp::load_single(read32(c, {}))", ea_x()));
-        case Op::lfd: line(std::format("{} = fp::from_bits(read64(c, {}));", F(d), ea_d())); return true;
-        case Op::lfdx: line(std::format("{} = fp::from_bits(read64(c, {}));", F(d), ea_x())); return true;
+        case Op::lfs: return fill(out, d, std::format("fp::load_single(read32(m, {}))", ea_d()));
+        case Op::lfsx: return fill(out, d, std::format("fp::load_single(read32(m, {}))", ea_x()));
+        case Op::lfd: line(std::format("{} = fp::from_bits(read64(m, {}));", FW(d), ea_d())); return true;
+        case Op::lfdx: line(std::format("{} = fp::from_bits(read64(m, {}));", FW(d), ea_x())); return true;
         case Op::lfsu: case Op::lfsux: case Op::lfdu: case Op::lfdux: {
             const bool x = in.op == Op::lfsux || in.op == Op::lfdux, s1 = in.op == Op::lfsu || in.op == Op::lfsux;
             const std::string ea = x ? std::format("{} + {}", R(a), R(b)) : R(a) + plus(in.simm());
             if (s1)
-                line(std::format("{{ const uint32_t ea = {}; const double t = fp::load_single(read32(c, ea)); {} = t; {} = t; {} = ea; }}", ea, F(d), P(d), R(a)));
+                line(std::format("{{ const uint32_t ea = {}; const double t = fp::load_single(read32(m, ea)); {} = t; {} = t; {} = ea; }}", ea, FW(d), PW(d), W(a)));
             else
-                line(std::format("{{ const uint32_t ea = {}; {} = fp::from_bits(read64(c, ea)); {} = ea; }}", ea, F(d), R(a)));
+                line(std::format("{{ const uint32_t ea = {}; {} = fp::from_bits(read64(m, ea)); {} = ea; }}", ea, FW(d), W(a)));
             return true;
         }
-        case Op::stfs: line(std::format("write32(c, {}, fp::store_single({}));", ea_d(), F(d))); return true;
-        case Op::stfsx: line(std::format("write32(c, {}, fp::store_single({}));", ea_x(), F(d))); return true;
-        case Op::stfd: line(std::format("write64(c, {}, fp::bits({}));", ea_d(), F(d))); return true;
-        case Op::stfdx: line(std::format("write64(c, {}, fp::bits({}));", ea_x(), F(d))); return true;
-        case Op::stfiwx: line(std::format("write32(c, {}, static_cast<uint32_t>(fp::bits({})));", ea_x(), F(d))); return true;
+        case Op::stfs: line(std::format("write32(m, {}, fp::store_single({}));", ea_d(), F(d))); return true;
+        case Op::stfsx: line(std::format("write32(m, {}, fp::store_single({}));", ea_x(), F(d))); return true;
+        case Op::stfd: line(std::format("write64(m, {}, fp::bits({}));", ea_d(), F(d))); return true;
+        case Op::stfdx: line(std::format("write64(m, {}, fp::bits({}));", ea_x(), F(d))); return true;
+        case Op::stfiwx: line(std::format("write32(m, {}, static_cast<uint32_t>(fp::bits({})));", ea_x(), F(d))); return true;
         case Op::stfsu: case Op::stfsux: case Op::stfdu: case Op::stfdux: {
             const bool x = in.op == Op::stfsux || in.op == Op::stfdux, s1 = in.op == Op::stfsu || in.op == Op::stfsux;
             const std::string ea = x ? std::format("{} + {}", R(a), R(b)) : R(a) + plus(in.simm());
             line(std::format("{{ const uint32_t ea = {}; {}; {} = ea; }}", ea,
-                             s1 ? std::format("write32(c, ea, fp::store_single({}))", F(d)) : std::format("write64(c, ea, fp::bits({}))", F(d)), R(a)));
+                             s1 ? std::format("write32(m, ea, fp::store_single({}))", F(d)) : std::format("write64(m, ea, fp::bits({}))", F(d)), W(a)));
             return true;
         }
         // ---------------------------------------------------------------- paired singles
@@ -707,9 +737,9 @@ private:
             const std::string ea = x ? (base == "0u" ? R(b) : std::format("{} + {}", base, R(b)))
                                      : (base == "0u" ? std::format("{}u", static_cast<uint32_t>(in.psq_d())) : base + plus(in.psq_d()));
             std::string s = std::format("{{ const uint32_t ea = {}; ", ea);
-            s += load ? std::format("psq_load(c, ea, {}, {}, {}, {});", i, w != 0, F(d), P(d))
-                      : std::format("psq_store(c, ea, {}, {}, {}, {});", i, w != 0, F(d), P(d));
-            if (u) s += std::format(" {} = ea;", R(a));
+            s += load ? std::format("psq_load(c, m, ea, {}, {}, {}, {});", i, w != 0, FW(d), PW(d))
+                      : std::format("psq_store(c, m, ea, {}, {}, {}, {});", i, w != 0, F(d), P(d));
+            if (u) s += std::format(" {} = ea;", W(a));
             line(s + " }");
             return true;
         }
@@ -756,8 +786,8 @@ private:
         case Op::ps_res: return pair(out, d, std::format("fp::estimate_reciprocal({})", F(b)), std::format("fp::estimate_reciprocal({})", P(b)));
         case Op::ps_rsqrte:
             return pair(out, d, std::format("fp::single(fp::estimate_rsqrt({}))", F(b)), std::format("fp::single(fp::estimate_rsqrt({}))", P(b)));
-        case Op::ps_cmpu0: case Op::ps_cmpo0: line(std::format("{} = fp::compare({}, {});", CR(in.crfd()), F(a), F(b))); return true;
-        case Op::ps_cmpu1: case Op::ps_cmpo1: line(std::format("{} = fp::compare({}, {});", CR(in.crfd()), P(a), P(b))); return true;
+        case Op::ps_cmpu0: case Op::ps_cmpo0: line(std::format("{} = fp::compare({}, {});", CRW(in.crfd()), F(a), F(b))); return true;
+        case Op::ps_cmpu1: case Op::ps_cmpo1: line(std::format("{} = fp::compare({}, {});", CRW(in.crfd()), P(a), P(b))); return true;
         default:
             error_ = std::format("{} isn't handled by the lifter", ppc::spec(in.op).name);
             return false;
@@ -767,8 +797,8 @@ private:
     const LiftInput& f_;
     std::set<uint32_t> present_, labels_, callees_;
     std::map<uint32_t, const JumpTable*> tables_;
-    std::set<unsigned> gprs_, crs_, fprs_, ps1s_;
-    std::set<std::string> specials_;
+    std::set<unsigned> gprs_, crs_, fprs_, ps1s_, wgprs_, wcrs_, wfprs_, wps1s_;
+    std::set<std::string> specials_, wspecials_;
     std::string error_;
 };
 

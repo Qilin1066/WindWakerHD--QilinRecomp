@@ -19,6 +19,9 @@
 #include <immintrin.h>  // fused(): MSVC's std::fma is a call even with /arch:AVX2
 #endif
 #endif
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>  // fp::round_to_int32
+#endif
 
 // The lifted code's hottest helpers are forced inline: in a large lifted
 // function the compiler's own limits otherwise leave a call (and its register
@@ -78,31 +81,45 @@ struct Cpu {
 // stacks. There are no hardware registers in a game's address space, so a load
 // or store is the access and nothing else; one outside what the runtime has
 // committed faults, and the runtime's fault handler reports it (report.hpp).
-QILIN_INLINE uint32_t read8(Cpu& c, uint32_t a) { return c.mem[a]; }
-QILIN_INLINE uint32_t read16(Cpu& c, uint32_t a) {
+//
+// Lifted code passes the base itself (`m`, a local copy of c.mem made at the
+// function's entry), not the Cpu: a store into guest memory may alias any
+// object as far as the compiler knows, the Cpu included, so with c.mem read
+// at each access it was loaded again after every store.
+using Mem = uint8_t*;
+QILIN_INLINE uint32_t read8(Mem m, uint32_t a) { return m[a]; }
+QILIN_INLINE uint32_t read16(Mem m, uint32_t a) {
     uint16_t v;
-    std::memcpy(&v, c.mem + a, 2);
+    std::memcpy(&v, m + a, 2);
     return std::byteswap(v);
 }
-QILIN_INLINE uint32_t read32(Cpu& c, uint32_t a) {
+QILIN_INLINE uint32_t read32(Mem m, uint32_t a) {
     uint32_t v;
-    std::memcpy(&v, c.mem + a, 4);
+    std::memcpy(&v, m + a, 4);
     return std::byteswap(v);
 }
-QILIN_INLINE uint64_t read64(Cpu& c, uint32_t a) { return uint64_t{read32(c, a)} << 32 | read32(c, a + 4); }
-QILIN_INLINE void write8(Cpu& c, uint32_t a, uint32_t v) { c.mem[a] = static_cast<uint8_t>(v); }
-QILIN_INLINE void write16(Cpu& c, uint32_t a, uint32_t v) {
+QILIN_INLINE uint64_t read64(Mem m, uint32_t a) { return uint64_t{read32(m, a)} << 32 | read32(m, a + 4); }
+QILIN_INLINE void write8(Mem m, uint32_t a, uint32_t v) { m[a] = static_cast<uint8_t>(v); }
+QILIN_INLINE void write16(Mem m, uint32_t a, uint32_t v) {
     const uint16_t s = std::byteswap(static_cast<uint16_t>(v));
-    std::memcpy(c.mem + a, &s, 2);
+    std::memcpy(m + a, &s, 2);
 }
-QILIN_INLINE void write32(Cpu& c, uint32_t a, uint32_t v) {
+QILIN_INLINE void write32(Mem m, uint32_t a, uint32_t v) {
     const uint32_t s = std::byteswap(v);
-    std::memcpy(c.mem + a, &s, 4);
+    std::memcpy(m + a, &s, 4);
 }
-QILIN_INLINE void write64(Cpu& c, uint32_t a, uint64_t v) {
-    write32(c, a, static_cast<uint32_t>(v >> 32));
-    write32(c, a + 4, static_cast<uint32_t>(v));
+QILIN_INLINE void write64(Mem m, uint32_t a, uint64_t v) {
+    write32(m, a, static_cast<uint32_t>(v >> 32));
+    write32(m, a + 4, static_cast<uint32_t>(v));
 }
+QILIN_INLINE uint32_t read8(Cpu& c, uint32_t a) { return read8(c.mem, a); }
+QILIN_INLINE uint32_t read16(Cpu& c, uint32_t a) { return read16(c.mem, a); }
+QILIN_INLINE uint32_t read32(Cpu& c, uint32_t a) { return read32(c.mem, a); }
+QILIN_INLINE uint64_t read64(Cpu& c, uint32_t a) { return read64(c.mem, a); }
+QILIN_INLINE void write8(Cpu& c, uint32_t a, uint32_t v) { write8(c.mem, a, v); }
+QILIN_INLINE void write16(Cpu& c, uint32_t a, uint32_t v) { write16(c.mem, a, v); }
+QILIN_INLINE void write32(Cpu& c, uint32_t a, uint32_t v) { write32(c.mem, a, v); }
+QILIN_INLINE void write64(Cpu& c, uint32_t a, uint64_t v) { write64(c.mem, a, v); }
 inline void zero_block(Cpu& c, uint32_t a) { std::memset(c.mem + (a & ~31u), 0, 32); }  // dcbz: the 32-byte block holding a
 
 // lwarx and stwcx.: the Wii U has three cores and guest threads really run at
@@ -237,7 +254,12 @@ inline double nan2(double a, double b) { return is_nan(a) ? quiet(a) : is_nan(b)
 inline double nan3(double a, double b, double c) { return is_nan(a) || is_nan(b) ? nan2(a, b) : is_nan(c) ? quiet(c) : default_nan(); }
 
 // a * b + c with one rounding: the FMA instruction where the build has it
-// (GCC and Clang inline std::fma then; MSVC needs the intrinsic).
+// (GCC and Clang inline std::fma then; MSVC needs the intrinsic). Without
+// it (x86-64's baseline, which the game is built for) std::fma is a call
+// into the C library's software fma.
+#if defined(__FMA__) || defined(__aarch64__) || defined(_M_ARM64) || (defined(_MSC_VER) && !defined(__clang__) && defined(__AVX2__))
+#define QILIN_HOST_FMA 1
+#endif
 QILIN_INLINE double fused(double a, double b, double c) {
 #if defined(_MSC_VER) && !defined(__clang__) && defined(__AVX2__)
     return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(b), _mm_set_sd(c)));
@@ -260,8 +282,16 @@ inline double add(double a, double b) { return a + b; }
 inline double sub(double a, double b) { return a - b; }
 inline double mul(double a, double b) { return a * b; }
 inline double div(double a, double b) { return a / b; }
+// Fused where the host has the instruction; else a product and a sum, not
+// the C library's software fma (a call costing tens of cycles, on every
+// multiply-add). For singles the product is exact in a double (24-bit
+// significands), so only the sum rounds before the rounding to single.
+#if defined(QILIN_HOST_FMA)
 inline double madd(double a, double c, double b, bool subtract) { return fused(a, c, subtract ? -b : b); }
-inline double madd_single(double a, double c, double b, bool subtract) { return fused(a, c, subtract ? -b : b); }
+#else
+inline double madd(double a, double c, double b, bool subtract) { return a * c + (subtract ? -b : b); }
+#endif
+inline double madd_single(double a, double c, double b, bool subtract) { return madd(a, c, b, subtract); }
 }  // namespace fast
 #else
 inline namespace exact {
@@ -341,13 +371,24 @@ inline double neg_unless_nan(double d) { return is_nan(d) ? d : -d; }
 
 // fctiw / fctiwz: the integer in the low word, 0xFFF80000 above it (and the
 // next bit up set for a negative value that converts to zero).
+// The range checks are on b itself, so the conversion is one instruction:
+// rounded to nearest (ties to even, the host's mode) the result passes
+// 2^31 - 1 from 2147483647.5 up and goes below -2^31 under -2147483648.5;
+// truncated, from 2^31 up and at -2147483649 and below. (std::trunc and
+// std::nearbyint are calls into the C library on x86-64's baseline.)
+inline int32_t round_to_int32(double b) {
+#if defined(__SSE2__) || defined(_M_X64)
+    return _mm_cvtsd_si32(_mm_set_sd(b));  // MXCSR's rounding: to nearest
+#else
+    return static_cast<int32_t>(std::nearbyint(b));
+#endif
+}
 inline double to_int(double b, bool truncate) {
     uint32_t v;
-    const double r = truncate ? std::trunc(b) : std::nearbyint(b);
     if (is_nan(b)) v = 0x80000000u;
-    else if (r >= 2147483648.0) v = 0x7FFFFFFFu;
-    else if (r < -2147483648.0) v = 0x80000000u;
-    else v = static_cast<uint32_t>(static_cast<int32_t>(r));
+    else if (truncate ? b >= 2147483648.0 : b >= 2147483647.5) v = 0x7FFFFFFFu;
+    else if (truncate ? b <= -2147483649.0 : b < -2147483648.5) v = 0x80000000u;
+    else v = static_cast<uint32_t>(truncate ? static_cast<int32_t>(b) : round_to_int32(b));
     uint64_t out = 0xFFF8000000000000ull | v;
     if (v == 0 && std::signbit(b)) out |= 0x100000000ull;
     return from_bits(out);
@@ -372,6 +413,11 @@ QILIN_COLD_OUTLINE double load_single_denormal(uint32_t x) {
     return from_bits(((v & 0x80000000u) << 32) | (exp << 52) | ((frac & 0x7FFFFF) << 29));
 }
 QILIN_INLINE double load_single(uint32_t x) {
+    // A normal single: the host's conversion, which is exact and gives the
+    // same bits (not for zeros and denormals, which DAZ would flush, nor for
+    // a signalling NaN, which it would make quiet).
+    if (const uint32_t e = (x >> 23) & 0xFF; e != 0 && e != 0xFF) [[likely]]
+        return static_cast<double>(std::bit_cast<float>(x));
     const uint64_t v = x, e = (v >> 23) & 0xFF;
     if (e == 0 && (v & 0x7FFFFF) != 0) [[unlikely]]
         return load_single_denormal(x);
@@ -380,14 +426,19 @@ QILIN_INLINE double load_single(uint32_t x) {
     const uint64_t y = (e > 0 && e < 255) ? !(e >> 7) : (e >> 7), z = y << 61 | y << 60 | y << 59;
     return from_bits(((v & 0xC0000000u) << 32) | z | ((v & 0x3FFFFFFFu) << 29));
 }
-inline uint32_t store_single(double d) {
-    const uint64_t x = bits(d);
-    const uint32_t e = static_cast<uint32_t>((x >> 52) & 0x7FF);
-    if (e > 896 || (x & ~kSign) == 0 || e < 874)  // below 874 the manual says undefined; this is what hardware does
-        return static_cast<uint32_t>(((x >> 32) & 0xC0000000u) | ((x >> 29) & 0x3FFFFFFFu));
+// stfs of a value in a single's denormal range (rare: out of line, so
+// store_single inlines into the lifted code; the compiler left it a call).
+QILIN_COLD_OUTLINE uint32_t store_single_denormal(uint64_t x, uint32_t e) {
     uint32_t t = static_cast<uint32_t>(0x80000000u | ((x & kFrac) >> 21));
     t >>= (905 - e);
     return t | static_cast<uint32_t>((x >> 32) & 0x80000000u);
+}
+QILIN_INLINE uint32_t store_single(double d) {
+    const uint64_t x = bits(d);
+    const uint32_t e = static_cast<uint32_t>((x >> 52) & 0x7FF);
+    if (e > 896 || (x & ~kSign) == 0 || e < 874) [[likely]]  // below 874 the manual says undefined; this is what hardware does
+        return static_cast<uint32_t>(((x >> 32) & 0xC0000000u) | ((x >> 29) & 0x3FFFFFFFu));
+    return store_single_denormal(x, e);
 }
 
 // fres and frsqrte: Broadway's estimate tables (base, decrement), measured on
@@ -459,7 +510,9 @@ inline double estimate_rsqrt(double v) {
 enum class Quant : unsigned { kFloat = 0, kU8 = 4, kU16 = 5, kS8 = 6, kS16 = 7 };
 inline bool quant_valid(unsigned type) { return type == 0 || type >= 4; }
 inline unsigned quant_size(unsigned type) { return type == 0 ? 4 : (type == 4 || type == 6) ? 1 : 2; }
-inline float pow2f(int e) { return std::ldexp(1.0f, e); }
+// 2^e for e in -63..63 (a GQR's scale), built from its bits: std::ldexp is a
+// call into the C library. Every such power is a normal single.
+inline float pow2f(int e) { return std::bit_cast<float>(static_cast<uint32_t>(127 + e) << 23); }
 inline int signed_scale(unsigned s) { return s < 32 ? static_cast<int>(s) : static_cast<int>(s) - 64; }
 
 // One loaded element (raw is the big-endian value read, zero-extended) to its double.
@@ -525,20 +578,20 @@ QILIN_OUTLINE void psq_store_quantized(Cpu& c, uint32_t ea, unsigned i, bool w, 
     write(ea, fp::quantize(type, scale, ps0));
     if (!w) write(ea + n, fp::quantize(type, scale, ps1));
 }
-QILIN_INLINE void psq_load(Cpu& c, uint32_t ea, unsigned i, bool w, double& ps0, double& ps1) {
+QILIN_INLINE void psq_load(Cpu& c, Mem m, uint32_t ea, unsigned i, bool w, double& ps0, double& ps1) {
     if (((c.gqr[i] >> 16) & 7) == 0) [[likely]] {  // floats: lfs's conversion, two at a time
-        const double v0 = fp::load_single(read32(c, ea));
-        const double v1 = w ? 1.0 : fp::load_single(read32(c, ea + 4));
+        const double v0 = fp::load_single(read32(m, ea));
+        const double v1 = w ? 1.0 : fp::load_single(read32(m, ea + 4));
         ps0 = v0;
         ps1 = v1;
         return;
     }
     psq_load_quantized(c, ea, i, w, ps0, ps1);
 }
-QILIN_INLINE void psq_store(Cpu& c, uint32_t ea, unsigned i, bool w, double ps0, double ps1) {
+QILIN_INLINE void psq_store(Cpu& c, Mem m, uint32_t ea, unsigned i, bool w, double ps0, double ps1) {
     if ((c.gqr[i] & 7) == 0) [[likely]] {
-        write32(c, ea, fp::store_single_ftz(ps0));
-        if (!w) write32(c, ea + 4, fp::store_single_ftz(ps1));
+        write32(m, ea, fp::store_single_ftz(ps0));
+        if (!w) write32(m, ea + 4, fp::store_single_ftz(ps1));
         return;
     }
     psq_store_quantized(c, ea, i, w, ps0, ps1);
