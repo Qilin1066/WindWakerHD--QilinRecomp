@@ -1349,6 +1349,37 @@ void test_updates() {
     CHECK(found[1].store_at == base + 0x1C && found[1].width == UpdateWidth::s16 && found[1].offset == 12 && found[1].constant && found[1].by == -1);
     CHECK(found[2].store_at == base + 0x34 && found[2].width == UpdateWidth::w32 && found[2].offset == 24 && found[2].added && !found[2].eased);
     CHECK(describe(found[1]).contains("r3+C") && describe(found[1]).contains("-1"));
+
+    // Paired singles: two floats loaded, added to and stored back; one alone (W) the same.
+    const std::vector<uint32_t> paired = {
+        0xE0230000,  // psq_l f1,0(r3),0,0
+        0x1021102A,  // ps_add f1,f1,f2
+        0xF0230000,  // psq_st f1,0(r3),0,0
+        0xE0238008,  // psq_l f1,8(r3),1,0
+        0x1021102A,  // ps_add f1,f1,f2
+        0xF0238008,  // psq_st f1,8(r3),1,0
+        0xE0230010,  // psq_l f1,16(r3),0,0   stored elsewhere: not one
+        0xF0230018,  // psq_st f1,24(r3),0,0
+        0x4E800020,  // blr
+    };
+    std::vector<uint8_t> paired_bytes;
+    for (const uint32_t w : paired)
+        for (int shift = 24; shift >= 0; shift -= 8) paired_bytes.push_back(static_cast<uint8_t>(w >> shift));
+    Image image2;
+    image2.entry = base;
+    CHECK(image2.add({"text", true, base, static_cast<uint32_t>(paired_bytes.size()), paired_bytes}));
+    Cfg cfg2(image2);
+    cfg2.run();
+    const auto it2 = cfg2.functions().find(base);
+    CHECK(it2 != cfg2.functions().end());
+    if (it2 == cfg2.functions().end()) return;
+    const std::vector<Update> found2 = find_updates(cfg2, it2->second);
+    CHECK(found2.size() == 2);
+    if (found2.size() != 2) return;
+    CHECK(found2[0].width == UpdateWidth::pair && found2[0].offset == 0 && found2[0].store_at == base + 8 && found2[0].added);
+    CHECK(found2[1].width == UpdateWidth::f32 && found2[1].offset == 8 && found2[1].store_at == base + 0x14);
+    // A program without the engine's process profiles has nothing to pass through the runtime.
+    CHECK(stepped_stores(cfg2).empty() && stepped_calls(cfg2).empty());
 }
 
 int main() {

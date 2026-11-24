@@ -130,6 +130,11 @@ QILIN_INLINE void write64(Cpu& c, uint32_t a, uint64_t v) { write64(c.mem, a, v)
 using SteppedStore = uint32_t (*)(Cpu& c, uint32_t address, uint32_t value, uint32_t code);
 extern SteppedStore g_stepped_store;
 inline constexpr uint32_t kSteppedFloat = 0, kSteppedHalf = 1, kSteppedCount16 = 2, kSteppedCount8 = 3, kSteppedCount32 = 4;
+// The same for floats stored some other way (a paired-single store, a
+// vector helper called to work in place): the lifted code keeps what the n
+// floats at the address held, lets the store happen, and has them mended.
+using SteppedFix = void (*)(Cpu& c, uint32_t address, const uint32_t* held, uint32_t n, uint32_t code);
+extern SteppedFix g_stepped_fix;
 QILIN_INLINE uint32_t stepped(Cpu& c, uint32_t a, uint32_t v, uint32_t code) {
     if (g_stepped_store) [[unlikely]] return g_stepped_store(c, a, v, code);
     return v;

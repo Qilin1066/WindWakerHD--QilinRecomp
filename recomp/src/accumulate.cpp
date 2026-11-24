@@ -176,7 +176,8 @@ struct Scan {
 
     bool inside(uint32_t a) const { return a >= f.start && a < f.end; }
 
-    void load(State& s, uint32_t pc, const Insn& in, UpdateWidth width, bool fp, bool indexed) {
+    void load(State& s, uint32_t pc, const Insn& in, UpdateWidth width, bool fp, bool indexed) { load(s, pc, in, width, fp, indexed, in.simm()); }
+    void load(State& s, uint32_t pc, const Insn& in, UpdateWidth width, bool fp, bool indexed, int32_t disp) {
         Taint t;
         const unsigned ra = in.ra(), rd = in.rd();
         if (ra != 0 && ra != 1) {
@@ -189,10 +190,10 @@ struct Scan {
                 if (in.rb() == 1) t = {};
             } else if (s.k[ra]) {
                 t.place = UpdatePlace::global;
-                t.address = *s.k[ra] + static_cast<uint32_t>(in.simm());
+                t.address = *s.k[ra] + static_cast<uint32_t>(disp);
             } else {
                 t.place = UpdatePlace::field;
-                t.base = static_cast<uint8_t>(ra), t.offset = in.simm();
+                t.base = static_cast<uint8_t>(ra), t.offset = disp;
             }
         }
         if (fp) {
@@ -204,11 +205,12 @@ struct Scan {
         }
     }
 
-    void store(const State& s, uint32_t pc, const Insn& in, UpdateWidth width, bool fp, bool indexed) {
+    void store(const State& s, uint32_t pc, const Insn& in, UpdateWidth width, bool fp, bool indexed) { store(s, pc, in, width, fp, indexed, in.simm()); }
+    void store(const State& s, uint32_t pc, const Insn& in, UpdateWidth width, bool fp, bool indexed, int32_t disp) {
         const Reg& reg = fp ? s.f[in.rd()] : s.g[in.rd()];
-        for (const Taint& t : reg.t) store_of(s, pc, in, width, indexed, t);
+        for (const Taint& t : reg.t) store_of(s, pc, in, width, indexed, disp, t);
     }
-    void store_of(const State& s, uint32_t pc, const Insn& in, UpdateWidth width, bool indexed, const Taint& t) {
+    void store_of(const State& s, uint32_t pc, const Insn& in, UpdateWidth width, bool indexed, int32_t disp, const Taint& t) {
         if (t.stage != Stage::updated) return;
         const bool width_fits = t.width == width || (width == UpdateWidth::u16 && t.width == UpdateWidth::s16);
         if (!width_fits) return;
@@ -219,9 +221,9 @@ struct Scan {
         if (indexed) {
             here.place = UpdatePlace::element, here.base = static_cast<uint8_t>(ra), here.index = static_cast<uint8_t>(in.rb());
         } else if (s.k[ra]) {
-            here.place = UpdatePlace::global, here.address = *s.k[ra] + static_cast<uint32_t>(in.simm());
+            here.place = UpdatePlace::global, here.address = *s.k[ra] + static_cast<uint32_t>(disp);
         } else {
-            here.place = UpdatePlace::field, here.base = static_cast<uint8_t>(ra), here.offset = in.simm();
+            here.place = UpdatePlace::field, here.base = static_cast<uint8_t>(ra), here.offset = disp;
         }
         if (!t.same_place(here)) return;
         if (t.constant && t.by == 0 && !t.scaled) return;  // added and taken away again
@@ -334,6 +336,26 @@ struct Scan {
         case Op::stwx: store(s, pc, in, UpdateWidth::w32, false, true); return;
         case Op::stfsx: store(s, pc, in, UpdateWidth::f32, true, true); return;
         case Op::stfdx: store(s, pc, in, UpdateWidth::f64, true, true); return;
+
+        // Paired singles: floats (the quantisation register 0's type, as the
+        // game's compiler uses them), two at a time or one.
+        case Op::psq_l:
+            if (in.psq_i() != 0) break;
+            load(s, pc, in, in.psq_w() ? UpdateWidth::f32 : UpdateWidth::pair, true, false, in.psq_d());
+            return;
+        case Op::psq_st:
+            if (in.psq_i() != 0) break;
+            store(s, pc, in, in.psq_w() ? UpdateWidth::f32 : UpdateWidth::pair, true, false, in.psq_d());
+            return;
+        case Op::ps_mr: set_f(s, in.rd(), Reg{s.f[in.rb()]}); return;
+        case Op::ps_add: set_f(s, in.rd(), add_of(s.f[in.ra()], s.f[in.rb()])); return;
+        case Op::ps_sub: set_f(s, in.rd(), add_of(s.f[in.ra()], s.f[in.rb()], false)); return;
+        case Op::ps_mul: case Op::ps_muls0: case Op::ps_muls1: set_f(s, in.rd(), scale_of(s.f[in.ra()], s.f[in.rc_reg()])); return;
+        case Op::ps_madd: case Op::ps_madds0: case Op::ps_madds1: case Op::ps_nmsub: {
+            const Reg product = scale_of(s.f[in.ra()], s.f[in.rc_reg()]);
+            set_f(s, in.rd(), add_of(s.f[in.rb()], product));
+            return;
+        }
 
         // Copies.
         case Op::fmr: case Op::frsp: set_f(s, in.rd(), Reg{s.f[in.rb()]}); return;
@@ -451,6 +473,7 @@ const char* width_name(UpdateWidth w) {
     case UpdateWidth::u16: return "u16";
     case UpdateWidth::u8: return "u8";
     case UpdateWidth::w32: return "word";
+    case UpdateWidth::pair: return "pair";
     }
     return "?";
 }
@@ -599,7 +622,7 @@ std::map<uint32_t, uint32_t> stepped_stores(const Cfg& cfg) {
             const bool by_one = u.constant && (u.by == 1 || u.by == -1);
             uint32_t what = 0;  // rt::kStepped*
             switch (u.width) {
-            case UpdateWidth::f32: what = 0; break;
+            case UpdateWidth::f32: case UpdateWidth::pair: what = 0; break;
             case UpdateWidth::s16: case UpdateWidth::u16: what = by_one ? 2 : 1; break;
             case UpdateWidth::u8:
                 if (!by_one) continue;
@@ -615,6 +638,91 @@ std::map<uint32_t, uint32_t> stepped_stores(const Cfg& cfg) {
             // A store two updates end at (one a count, one not): the wider reading.
             const auto [it, fresh] = out.emplace(u.store_at, code);
             if (!fresh && (it->second & 15) != what) it->second = kind << 4 | std::min(it->second & 15, what);
+        }
+    }
+    return out;
+}
+
+namespace {
+
+// A vector helper (stepped_calls): the register its three floats are stored
+// through and those its floats are loaded through, or nothing.
+struct Helper {
+    unsigned out = 0, in_a = 0, in_b = 0;
+};
+std::optional<Helper> vector_helper(const Cfg& cfg, const Function& f) {
+    if (f.insns.size() < 3 || f.insns.size() > 14 || !f.calls.empty() || !f.tails.empty() || !f.icalls.empty() || !f.itails.empty() ||
+        !f.jtabs.empty() || f.falls_into)
+        return std::nullopt;
+    Helper h;
+    unsigned stored = 0;
+    bool arithmetic = false;
+    std::set<unsigned> ins;
+    for (size_t k = 0; k < f.insns.size(); ++k) {
+        const Insn in = cfg.insn(f.insns[k]);
+        const bool last = k + 1 == f.insns.size();
+        switch (in.op) {
+        case Op::psq_l: case Op::lfs:
+            if (in.ra() < 3 || in.ra() > 5 || (in.op == Op::psq_l && in.psq_i() != 0)) return std::nullopt;
+            ins.insert(in.ra());
+            break;
+        case Op::psq_st: case Op::stfs:
+            if (in.ra() < 3 || in.ra() > 5 || (in.op == Op::psq_st && in.psq_i() != 0)) return std::nullopt;
+            if (h.out && h.out != in.ra()) return std::nullopt;
+            h.out = in.ra();
+            stored += in.op == Op::psq_st && !in.psq_w() ? 2 : 1;
+            break;
+        case Op::ps_add: case Op::ps_sub: case Op::fadds: case Op::fsubs: case Op::ps_mul: case Op::ps_muls0: case Op::ps_muls1: case Op::fmuls:
+            arithmetic = true;
+            break;
+        case Op::bclr:
+            if (!last || in.lk() || in.rd() != 20) return std::nullopt;
+            break;
+        default: return std::nullopt;
+        }
+    }
+    ins.erase(h.out);  // one that works on its result's own floats is told by its other input
+    if (!h.out || stored != 3 || !arithmetic || ins.empty() || ins.size() > 2) return std::nullopt;
+    h.in_a = *ins.begin();
+    h.in_b = ins.size() == 2 ? *ins.rbegin() : 0;
+    return h;
+}
+
+// The kind whose code a function is, for the stepped stores: one kind's, or
+// at most eight kinds' (kSharedKind); nothing for the rest of the program.
+std::optional<uint32_t> stepped_owner(const Owners& own, uint32_t a) {
+    if (const auto r = own.reached.find(a); r != own.reached.end()) {
+        if (r->second.size() > 8) return std::nullopt;
+        return r->second.size() == 1 ? r->second[0] : kSharedKind;
+    }
+    if (const auto n = own.near.find(a); n != own.near.end()) return static_cast<uint32_t>(n->second);
+    return std::nullopt;
+}
+
+}  // namespace
+
+std::map<uint32_t, SteppedCall> stepped_calls(const Cfg& cfg) {
+    const std::vector<ProcessProfile> processes = find_processes(cfg);
+    std::map<uint32_t, SteppedCall> out;
+    if (processes.empty()) return out;
+    std::map<uint32_t, Helper> helpers;
+    for (const auto& [a, f] : cfg.functions())
+        if (const auto h = vector_helper(cfg, f)) helpers.emplace(a, *h);
+    if (helpers.empty()) return out;
+    const Owners own = owners(cfg, processes);
+    for (const auto& [a, f] : cfg.functions()) {
+        if (helpers.contains(a)) continue;
+        const std::optional<uint32_t> kind = stepped_owner(own, a);
+        if (!kind) continue;
+        for (const uint32_t pc : f.insns) {
+            const Insn in = cfg.insn(pc);
+            if (in.op != Op::b || !in.lk()) continue;
+            const auto h = helpers.find(in.branch_target(pc));
+            if (h == helpers.end()) continue;
+            SteppedCall call;
+            call.code = *kind << 4;  // floats
+            call.out = static_cast<uint8_t>(h->second.out), call.in_a = static_cast<uint8_t>(h->second.in_a), call.in_b = static_cast<uint8_t>(h->second.in_b);
+            out.emplace(pc, call);
         }
     }
     return out;
