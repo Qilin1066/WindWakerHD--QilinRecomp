@@ -199,7 +199,7 @@ const char* gamepad_screen_name(GamePadScreen g) {
 }
 
 bool apply_preset(Settings& s, const std::string& name) {
-    // (The bloom and ambient occlusion are taste, not performance: no preset changes them.)
+    // (The bloom is taste, not performance: no preset changes it.)
     if (name == "original") {  // the console's picture: its resolution, filtering, shadows, no AA
         s.scale = 100, s.anisotropy = 1, s.vsync = true, s.fxaa = false, s.fsr = false;
         s.shadow_resolution = 100, s.light_resolution = 100, s.lod_bias = 0;
@@ -306,9 +306,10 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                     if (!number(s.scale, 1, 4)) return false;
                     s.scale *= 100;
                 }
-            } else if (name == "msaa") {
-                // Taken off (2026-11-24: it did nothing in this game's deferred passes, and
-                // internal_scale supersamples): a file that still has it reads as before.
+            } else if (name == "msaa" || name == "ambient_occlusion") {
+                // Taken off (2026-11-24): MSAA did nothing in this game's deferred passes, and
+                // internal_scale supersamples; the ambient occlusion is the game's own, as on the
+                // console, not a setting (the owner's call). A file that still has either reads as before.
             } else if (name == "fxaa") {
                 if (!boolean(s.fxaa)) return false;
             } else if (name == "fsr") {
@@ -321,8 +322,6 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!number(s.light_resolution, 100, 200)) return false;
             } else if (name == "bloom") {
                 if (!number(s.bloom, 0, 150)) return false;
-            } else if (name == "ambient_occlusion") {
-                if (!number(s.occlusion, 0, 150)) return false;
             } else if (name == "texture_lod_bias") {
                 // A decimal in quarters, -2 to +2: "-0.5", "+1", "0.25".
                 char* end = nullptr;
@@ -354,7 +353,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             } else {
                 return fail("[display] has no '" + name +
                             "' (preset fullscreen monitor scaling smooth look scanlines mask internal_scale fxaa fsr"
-                            "fsr_sharpness shadow_resolution light_resolution texture_lod_bias bloom ambient_occlusion anisotropy vsync gpu "
+                            "fsr_sharpness shadow_resolution light_resolution texture_lod_bias bloom anisotropy vsync gpu "
                             "performance_overlay match_refresh variable_refresh gamepad_screen gamepad_size)");
             }
             continue;
@@ -463,8 +462,6 @@ std::string settings_text(const Settings& s) {
         "texture_lod_bias = " + lod_text(s.lod_bias) + "\n"
         "# The bloom (the glow round bright things), percent of the game's: 0 to 150.\n"
         "bloom = " + std::to_string(s.bloom) + "\n"
-        "# The ambient occlusion (the soft shade where things meet, and round characters), percent of the game's: 0 to 150.\n"
-        "ambient_occlusion = " + std::to_string(s.occlusion) + "\n"
         "# Texture filtering at an angle: 1 (the console's), 2, 4, 8 or 16.\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
         "# vsync: true, no tearing; false, the lowest latency.\n"
