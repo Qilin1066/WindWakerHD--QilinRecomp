@@ -54,12 +54,12 @@ int main() {
     check(back.controls[kCtlZR].empty() && back.controls[kCtlA].size() == 2, "the controls");
 
     // The enhancements: resolution in percent (or the other recomps' multiples), AA, FSR, shadows, LOD, bloom.
-    changed.scale = 150, changed.msaa = 8, changed.fxaa = true, changed.fsr = true, changed.fsr_sharpness = 35;
+    changed.scale = 150, changed.fxaa = true, changed.fsr = true, changed.fsr_sharpness = 35;
     changed.shadow_resolution = 300, changed.light_resolution = 175, changed.lod_bias = -3, changed.bloom = 85;
     changed.controller = Controller::gamepad;
     check(parse_settings(settings_text(changed), back, error) && settings_text(back) == settings_text(changed),
           "the enhancements read back the same");
-    check(back.scale == 150 && back.msaa == 8 && back.fxaa && back.fsr && back.fsr_sharpness == 35, "resolution, AA and FSR");
+    check(back.scale == 150 && back.fxaa && back.fsr && back.fsr_sharpness == 35, "resolution, AA and FSR");
     check(back.shadow_resolution == 300 && back.light_resolution == 175 && back.lod_bias == -3 && back.bloom == 85,
           "shadows, lights, LOD bias and bloom");
     check(back.controller == Controller::gamepad, "the controller");
@@ -68,8 +68,9 @@ int main() {
         check(parse_settings("[display]\ninternal_scale = 2\n", t, error) && t.scale == 200, "a multiple, as the other recomps write it");
         check(parse_settings("[display]\ninternal_scale = 75%\n", t, error) && t.scale == 75, "a percentage");
         check(parse_settings("[display]\ntexture_lod_bias = -0.5\n", t, error) && t.lod_bias == -2, "a LOD bias in quarters");
+        check(parse_settings("[display]\nmsaa = 4\n", t, error) && settings_text(t).find("msaa") == std::string::npos,
+              "a file from before MSAA was taken off reads, and loses the line");
     }
-    check(refused("[display]\nmsaa = 3\n", "line 2:"), "MSAA of 3");
     check(refused("[display]\ninternal_scale = 450%\n", "line 2:"), "a scale over 400%");
     check(refused("[display]\ntexture_lod_bias = 0.3\n", "line 2:"), "a LOD bias that isn't in quarters");
     check(refused("[display]\nbloom = 200\n", "line 2:"), "bloom over 150");

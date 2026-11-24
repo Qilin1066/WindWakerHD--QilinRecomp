@@ -688,15 +688,6 @@ void Menu::display_page() {
     ImGui::TextDisabled("More lessens the haloes of light round edges.");
 
     ImGui::SeparatorText("Anti-aliasing and upscaling");
-    static constexpr unsigned kMsaa[] = {1, 2, 4, 8};
-    std::snprintf(label, sizeof label, s_.msaa == 1 ? "Off" : "%ux", s_.msaa);
-    if (ImGui::BeginCombo("MSAA", label)) {
-        for (unsigned m : kMsaa) {
-            std::snprintf(label, sizeof label, m == 1 ? "Off" : "%ux", m);
-            if (ImGui::Selectable(label, s_.msaa == m)) s_.msaa = m;
-        }
-        ImGui::EndCombo();
-    }
     ImGui::Checkbox("FXAA (smooths the finished picture's edges)", &s_.fxaa);
     ImGui::Checkbox("AMD FSR 1 (upscales to the window, edges kept sharp)", &s_.fsr);
     if (s_.fsr) {
