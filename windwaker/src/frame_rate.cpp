@@ -132,7 +132,8 @@ uint64_t find_between_at() {
 void keep_memory() {
     constexpr uint32_t kPage = 0x10000;
     g_kept.clear();
-    for (uint64_t a = 0x10000000; a < 0x60000000; a += kPage) {
+    for (uint64_t a = 0x10000000; a < 0xF6000000; a += kPage) {  // MEM2, and MEM1 (0xF4000000, 32 MB)
+        if (a == 0x60000000) a = 0xF4000000;
         const uint32_t p = uint32_t(a);
         if (!rt::mapped(p, kPage)) continue;
         if (g_kept.empty() || g_kept.back().start + g_kept.back().words.size() * 4 != p) g_kept.push_back({p, {}});
@@ -184,6 +185,148 @@ void compare_memory(const char* what) {
     rt::log("between: %s: %u words changed (%u floats stepped by a neighbour, %u words up or down by one); by 64 KiB block:%s", what, changed, stepped,
             counted, hist.c_str());
     rt::log("%s", sample.c_str());
+}
+
+// QILIN_FIND_WHOLE=t: from t seconds in, every word of the guest's memory
+// that changes from one frame's start to the next is followed over eight
+// frames more, as a float and as two 16-bit halves. Logged: those whose
+// change a frame is steadier than their change divided by s (a value moved
+// on a whole step a frame changes by about the same amount each frame; one
+// scaled by s changes in step with s), moving the same way every frame.
+// State still moved on a whole step a frame, wherever it lives. Above 30
+// frames a second only; over those frames s is set to 0.25 and 0.75 in turn
+// (game time keeps its pace), so the two kinds of change can't look alike.
+constexpr int kWholeFrames = 8;
+struct Whole {
+    uint32_t addr, last;
+    float d[3][kWholeFrames];  // the float's change, the high half's, the low half's
+    uint8_t mask;              // 1 float, 2 high half, 4 low half: still a candidate
+};
+std::vector<Whole> g_whole;
+std::vector<double> g_whole_steps;
+int g_whole_phase = 0;
+double g_whole_from = -1;
+std::map<uint32_t, uint32_t> g_whole_processes;  // the processes run while it follows them: address, kind
+// The process an address is in (within 0x2000 of one's start), as text.
+std::string whole_owner(uint32_t addr) {
+    auto it = g_whole_processes.upper_bound(addr);
+    if (it == g_whole_processes.begin()) return "";
+    --it;
+    if (addr - it->first >= 0x2000) return "";
+    char text[48];
+    std::snprintf(text, sizeof text, " [kind %u +%X]", it->second, addr - it->first);
+    return text;
+}
+// s for this frame while the search runs (from the frame that keeps memory
+// to the last it compares), else the clock's.
+double whole_step(double since_start, double step) {
+    if (g_whole_from < 0 || since_start < g_whole_from || g_whole_phase >= kWholeFrames) return step;
+    return g_whole_phase % 2 ? 0.25 : 0.75;
+}
+bool plain_float(uint32_t w) {
+    const float f = std::bit_cast<float>(w);
+    return std::isfinite(f) && std::abs(f) < 1e7f && (f == 0 || std::abs(f) > 1e-6f);
+}
+// The change of each reading from was to now; clears what no longer moves.
+uint8_t whole_delta(uint32_t was, uint32_t now, uint8_t mask, float out[3]) {
+    out[0] = plain_float(was) && plain_float(now) ? std::bit_cast<float>(now) - std::bit_cast<float>(was) : 0;
+    out[1] = static_cast<int16_t>((now >> 16) - (was >> 16));
+    out[2] = static_cast<int16_t>((now & 0xFFFF) - (was & 0xFFFF));
+    for (int r = 0; r < 3; ++r)
+        if (out[r] == 0) mask &= ~(1u << r);
+    return mask;
+}
+// The spread of xs relative to their mean (all of one sign: else infinite).
+double relative_spread(const double* xs, int n) {
+    double mean = 0;
+    for (int i = 0; i < n; ++i) mean += xs[i];
+    mean /= n;
+    double var = 0;
+    for (int i = 0; i < n; ++i) {
+        if ((xs[i] > 0) != (mean > 0)) return 1e30;
+        var += (xs[i] - mean) * (xs[i] - mean);
+    }
+    return std::sqrt(var / n) / std::abs(mean);
+}
+void find_whole(double since_start, double step) {
+    static double last_step = 1.0;  // the s of the frame whose change is compared now
+    const double made_with = last_step;
+    last_step = step;
+    if (g_whole_from < 0 || g_whole_phase > kWholeFrames || since_start < g_whole_from) return;
+    if (g_whole_phase == 0) {
+        keep_memory();
+        ++g_whole_phase;
+        return;
+    }
+    // The change since the last frame's start was made with the last frame's s.
+    const int frame = g_whole_phase - 1;
+    if (g_whole_phase == 1) {
+        for (const Kept& k : g_kept)
+            for (size_t i = 0; i < k.words.size(); ++i) {
+                const uint32_t addr = k.start + uint32_t(i * 4), now = rt::peek32(addr);
+                if (now == k.words[i]) continue;
+                Whole w{addr, now, {}, 0};
+                float d[3];
+                w.mask = whole_delta(k.words[i], now, 7, d);
+                for (int r = 0; r < 3; ++r) w.d[r][0] = d[r];
+                if (w.mask) g_whole.push_back(w);
+            }
+        g_kept.clear();
+        g_kept.shrink_to_fit();
+        rt::log("whole: %zu words changed in a frame; following them", g_whole.size());
+    } else {
+        std::vector<Whole> kept;
+        for (Whole& w : g_whole) {
+            const uint32_t now = rt::peek32(w.addr);
+            float d[3];
+            w.mask = whole_delta(w.last, now, w.mask, d);
+            if (!w.mask) continue;
+            for (int r = 0; r < 3; ++r) w.d[r][frame] = d[r];
+            w.last = now;
+            kept.push_back(w);
+        }
+        g_whole = std::move(kept);
+    }
+    g_whole_steps.push_back(made_with);
+    if (++g_whole_phase <= kWholeFrames) return;
+    // g_whole_steps[i] is the s of the frame whose change is d[.][i].
+    std::string steps;
+    for (int i = 0; i < kWholeFrames; ++i) {
+        char item[16];
+        std::snprintf(item, sizeof item, " %.3f", g_whole_steps[i]);
+        steps += item;
+    }
+    std::string out;
+    std::map<uint32_t, unsigned> blocks;
+    unsigned found = 0;
+    static const char* kReading[3] = {"float", "high half", "low half"};
+    for (const Whole& w : g_whole)
+        for (int r = 0; r < 3; ++r) {
+            if (!(w.mask & (1u << r))) continue;
+            double raw[kWholeFrames], per_step[kWholeFrames];
+            for (int i = 0; i < kWholeFrames; ++i) raw[i] = w.d[r][i], per_step[i] = w.d[r][i] / g_whole_steps[i];
+            const double a = relative_spread(raw, kWholeFrames), b = relative_spread(per_step, kWholeFrames);
+            if (!(a < 0.5 * b) || a > 0.2) continue;
+            if (r == 0 && std::abs(raw[0]) < 1e-5 * std::max(1.0, double(std::abs(std::bit_cast<float>(w.last))))) continue;  // rounding
+            ++found;
+            ++blocks[w.addr & ~0xFFFFu];
+            if (out.size() > 60000) continue;
+            char line[200];
+            std::snprintf(line, sizeof line, "\n  %08X = %08X (%g): %s %+g a frame (spread %.3f; over s %.3f)", w.addr, w.last,
+                          double(std::bit_cast<float>(w.last)), kReading[r], raw[0], a, b);
+            out += line;
+            out += whole_owner(w.addr);
+        }
+    std::string hist;
+    for (const auto& [blk, n] : blocks) {
+        char item[32];
+        std::snprintf(item, sizeof item, " %08X:%u", blk, n);
+        hist += item;
+    }
+    g_whole_processes.clear();
+    rt::log("whole: %u readings moved about the same every frame over %d frames (s:%s); by 64 KiB block:%s%s", found, kWholeFrames, steps.c_str(),
+            hist.c_str(), out.c_str());
+    g_whole.clear();
 }
 
 // ---------------------------------------------------------------- the time scale
@@ -820,10 +963,11 @@ struct KindFields {
 const std::vector<KindFields> kScaledKinds = {
     {320, {0x380, 0x384, 0x950, 0x954}, {}, false},  // idle at 144: these a whole step a frame (fn_02274A80, fn_02267B64)
     {321, {0x9B4}, {}, false},                      // fn_0227D7E0
+    {68, {}, {0x644, 0x646}, false},                // the moored boat's bobbing phases: its position is set from them
     {255, {}, {0x30E, 0x322}},  // turning at 799 a step: its facing, its model's
     {89, {0x110, 0x114, 0x118, 0x11C, 0x120, 0x124, 0x194, 0x198, 0x19C, 0x314, 0x318, 0x31C, 0x588, 0x58C, 0x590, 0x594, 0x598, 0x59C}, {0x554, 0x556, 0x568}},
     {173, {0x4AC, 0x4B0, 0x4B4, 0x4B8, 0x4BC, 0x4C0, 0x4C4, 0x4C8, 0x4CC, 0x4D0, 0x4D4, 0x4D8, 0x4DC, 0x4E0, 0x4E4, 0x4E8, 0x4EC, 0x4F0, 0x4F4, 0x4F8, 0x4FC, 0x500, 0x504, 0x508, 0x50C, 0x510, 0x514, 0x518, 0x51C, 0x520, 0x524, 0x528, 0x52C, 0x530, 0x534, 0x538, 0x53C, 0x540, 0x544, 0x548, 0x54C, 0x550, 0x554, 0x558, 0x55C, 0x560, 0x564, 0x568, 0x56C, 0x570, 0x574, 0x578, 0x57C, 0x580, 0x584, 0x588, 0x58C, 0x59C, 0x5A0, 0x5A4, 0x5A8, 0x5AC, 0x5B0, 0x5B4, 0x5B8, 0x5BC, 0x5C0, 0x5C4, 0x5C8, 0x5D8, 0x5DC, 0x5E0, 0x5E4, 0x5E8, 0x5EC, 0x5F0, 0x5F4, 0x5F8, 0x5FC, 0x600, 0x604, 0x608, 0x60C, 0x610, 0x614, 0x618, 0x61C, 0x620, 0x624, 0x628, 0x62C, 0x630, 0x634, 0x638, 0x63C, 0x640, 0x644, 0x648, 0x64C, 0x650, 0x654, 0x658, 0x65C, 0x660, 0x664, 0x668, 0x66C, 0x670, 0x674, 0x678, 0x67C, 0x680, 0x684, 0x688, 0x68C, 0x690, 0x694, 0x698, 0x69C, 0x6A0, 0x6A4, 0x6A8, 0x6AC, 0x6B0, 0x6B4, 0x6B8, 0x6C8, 0x6CC, 0x6D0, 0x6D4, 0x6D8, 0x6DC, 0x6E0, 0x6E4, 0x6E8, 0x6EC, 0x6F0, 0x6F4, 0x6F8, 0x6FC, 0x700, 0x704, 0x708, 0x70C, 0x710, 0x714, 0x718, 0x71C, 0x720, 0x724, 0x728, 0x72C, 0x730, 0x734, 0x738, 0x73C, 0x740, 0x744, 0x748, 0x74C, 0x750, 0x754, 0x758, 0x75C, 0x760, 0x764, 0x768, 0x76C, 0x770, 0x774, 0x778, 0x77C, 0x780, 0x784, 0x788, 0x78C, 0x790, 0x794, 0x798, 0x79C, 0x7A0, 0x7A4, 0x7A8, 0x7AC, 0x7B0, 0x7B4, 0x7B8, 0x7BC, 0x7C0, 0x7C4, 0x7C8, 0x7CC, 0x7D0, 0x7D4, 0x7D8, 0x7DC, 0x7E0, 0x7E4, 0x7E8, 0x7EC, 0x7F0, 0x7F4, 0x7F8, 0x7FC}},
-    {194, {0x314, 0x31C, 0x33C, 0x37C, 0x384}},
+    {194, {0x314, 0x318, 0x31C, 0x33C, 0x344, 0x37C, 0x380, 0x384}},  // +318, +344, +380 seen whole-step idle (QILIN_FIND_WHOLE)
     {476, {0xDC, 0xE0, 0xE4, 0xE8, 0xF0, 0x144, 0x14C, 0x150, 0x154, 0x158, 0x15C, 0x160, 0x164, 0x168, 0x16C, 0x170, 0x1E4, 0x1EC, 0x1F4, 0x1F8, 0x1FC, 0x204, 0x208, 0x20C, 0x250, 0x258, 0x260, 0x264, 0x268, 0x26C, 0x284, 0x28C, 0x294, 0x298, 0x29C, 0x2A0, 0x474, 0x47C, 0x480, 0x484, 0x488, 0x490, 0x4D0, 0x4D8, 0x52C, 0x534, 0x618, 0x61C, 0x620, 0x62C}},
 };
 std::atomic<uint64_t> g_objects_scaled{0};
@@ -886,14 +1030,49 @@ void run_process(rt::Cpu& c) {
     ++g_objects_scaled;
 }
 bool process_execute(rt::Cpu& c) {
+    if (g_whole_phase >= 1 && g_whole_phase <= kWholeFrames) {
+        const uint32_t p = rt::peek32(c.r[3] + 12);
+        if (p >= 0x10000000 && rt::mapped(p, 16)) g_whole_processes[p] = rt::peek16(p + 8);
+    }
     if (g_tools_on) return tools_execute(c);
     run_process(c);
     return true;
+}
+// QILIN_LOG_FIELDS=kind:offset,offset,...@t[,n] (hex offsets, t seconds):
+// from t seconds in, the first process of that kind seen has those fields'
+// values logged after its logic, a line a frame for n frames (90 if not
+// given; as floats and as words, with the frame's s and whether it is a
+// tick): what a field is, a phase stepping
+// on, a value set outright, or one following another.
+uint32_t g_log_kind = 0, g_log_process = 0;
+std::vector<uint32_t> g_log_offsets;
+double g_log_from = 0;
+int g_log_left = 90;
+void log_fields(uint32_t process, double secs) {
+    if (g_log_left <= 0 || secs < g_log_from || rt::peek16(process + 8) != g_log_kind) return;
+    if (!g_log_process) g_log_process = process;
+    if (process != g_log_process) return;
+    --g_log_left;
+    std::string out;
+    for (const uint32_t o : g_log_offsets) {
+        char item[64];
+        std::snprintf(item, sizeof item, " +%X %.7g (%08X)", o, peekf(process + o), rt::peek32(process + o));
+        out += item;
+    }
+    rt::log("fields: kind %u at %08X, s %.3f%s:%s", g_log_kind, process, g_step, g_tick ? " (tick)" : "", out.c_str());
 }
 bool tools_execute(rt::Cpu& c) {
     if (!g_watch_fields.empty()) {
         const uint32_t p = rt::peek32(c.r[3] + 12);
         if (p >= 0x10000000 && rt::mapped(p, 16)) watch_fields(p);
+    }
+    if (g_log_kind) {
+        const uint32_t p = rt::peek32(c.r[3] + 12);
+        if (p >= 0x10000000 && rt::mapped(p, 0x1000)) {
+            run_process(c);
+            log_fields(p, std::chrono::duration<double>(std::chrono::steady_clock::now() - g_actor_start).count());
+            return true;
+        }
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_actor_start).count();
     const bool on = secs >= g_actor_from && secs < g_actor_from + g_actor_for && !(g_frames > 0 && !g_tick && false);
@@ -996,6 +1175,9 @@ bool game_step(rt::Cpu& c) {
                  ? 1.0
                  : std::min(1.0, std::chrono::duration<double>(now - g_last_frame).count() * 30.0);
     g_last_frame = now;
+    static const auto started = now;
+    const double since_start = std::chrono::duration<double>(now - started).count();
+    if (g_step < 1.0) g_step = whole_step(since_start, g_step);
     ++g_frames;
     g_tick_time += g_step;
     g_tick = g_tick_time >= 1.0 - 1e-9;
@@ -1021,11 +1203,11 @@ bool game_step(rt::Cpu& c) {
         const char* e = std::getenv("QILIN_FIND_BETWEEN_SECONDS");
         return e && *e ? std::strtod(e, nullptr) : 0.0;
     }();
-    static const auto started = now;
     const bool due = (find_between_at() && g_frames >= find_between_at()) ||
                      (find_seconds > 0 && std::chrono::duration<double>(now - started).count() >= find_seconds);
     const bool finding = due && !g_tick && !found_once;
     if (finding) keep_memory(), found_once = true;
+    else if (g_step < 1.0) find_whole(since_start, g_step);
     uint32_t counted[std::size(kStepCounters)];
     for (size_t i = 0; i < std::size(kStepCounters); ++i) counted[i] = rt::peek32(kStepCounters[i]);
     link_fields_before(c);
@@ -1098,6 +1280,17 @@ void install_frame_rate(const char* program_sha256) {
             p = *end == ',' ? end + 1 : end;
         }
     }
+    if (const char* e = std::getenv("QILIN_FIND_WHOLE"); e && *e) g_whole_from = std::strtod(e, nullptr);
+    if (const char* e = std::getenv("QILIN_LOG_FIELDS"); e && *e) {
+        char* end = nullptr;
+        g_log_kind = static_cast<uint32_t>(std::strtoul(e, &end, 10));
+        while (*end == ':' || *end == ',') {
+            g_log_offsets.push_back(static_cast<uint32_t>(std::strtoul(end + 1, &end, 16)));
+        }
+        if (*end == '@') g_log_from = std::strtod(end + 1, &end);
+        if (*end == ',') g_log_left = static_cast<int>(std::strtol(end + 1, &end, 10));
+        if (g_log_offsets.empty()) rt::fatal(nullptr, "QILIN_LOG_FIELDS is kind:offset,offset,...@seconds, not %s", e);
+    }
     const char* actor_fields = std::getenv("QILIN_ACTOR_FIELDS");
     if (actor_fields && *actor_fields) {  // t[,seconds]
         char* end = nullptr;
@@ -1106,7 +1299,7 @@ void install_frame_rate(const char* program_sha256) {
     }
     else g_actor_from = 1e9;  // never
     g_actor_start = std::chrono::steady_clock::now();
-    g_tools_on = (actor_fields && *actor_fields) || !g_watch_fields.empty();
+    g_tools_on = (actor_fields && *actor_fields) || !g_watch_fields.empty() || g_log_kind;
     if (g_tools_on || stepped) rt::override_function(kProcessExecute, &process_execute);
 }
 
