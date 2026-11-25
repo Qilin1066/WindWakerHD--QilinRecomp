@@ -30,7 +30,7 @@ namespace rt = qilin::rt;
 
 namespace {
 
-// The build the addresses are for (frame_rate.cpp's kBczpV0).
+// The build the addresses are for: the game executable's SHA-256 (the EU release).
 constexpr const char* kBczpV0 = "f9f461738949a09481dc1a31c01ad27db813c4c6058fdd7d015624a4146bbf0b";
 
 // void PSMTXConcat(const Mtx a, const Mtx b, Mtx ab): ab = a b, 3x4 matrices

@@ -196,50 +196,20 @@ void GX2SetDRCScale(rt::Cpu& c) {
 
 // QILIN_SWAP_INTERVAL=n: the game's own (two for this game) overridden, for
 // finding out how its logic keeps time.
-uint32_t refresh_ticks();
 void GX2SetSwapInterval(rt::Cpu& c) {
     static const uint32_t forced = [] {
         const char* e = std::getenv("QILIN_SWAP_INTERVAL");
         return e && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
     }();
-    g_swap_interval = (forced ? forced : std::max<uint32_t>(c.r[3], 1)) * refresh_ticks();
+    g_swap_interval = forced ? forced : std::max<uint32_t>(c.r[3], 1);
     if (forced) rt::log("GX2: swap interval %u (the game asked for %u)", forced, c.r[3]);
 }
 
 // The display's refreshes, at 60 Hz from GX2Init: the number of the one
-// at or before `t`, and when refresh `n` happens. QILIN_FRAME_RATE=n (a
-// frames a second, 30 to 480: the game keeps its speed by the clock, so any
-// rate works): the game (swapping every second refresh) paced
-// to n frames a second, with the refreshes counted in eighths
-// (refresh_ticks; the swap interval scaled to match), so a frame that comes
-// late is shown within a sixteenth of a frame, not at the next refresh.
-// The game's logic keeps its speed by the clock (frame_rate.cpp).
-// QILIN_FRAME_RATE=n: a frame's time, 1/n seconds (0 without it).
-double frame_rate_period() {
-    static const double period = [] {
-        const char* e = std::getenv("QILIN_FRAME_RATE");
-        return e && *e ? 1.0 / std::strtod(e, nullptr) : 0.0;
-    }();
-    return period;
-}
-uint32_t refresh_ticks() {
-    static const uint32_t ticks = [] {
-        const char* e = std::getenv("QILIN_FRAME_RATE");
-        return e && *e ? 8u : 1u;
-    }();
-    return ticks;
-}
+// at or before `t`, and when refresh `n` happens.
 kernel::Clock::duration refresh_period() {
-    static const kernel::Clock::duration period = [] {
-        double hz = 60.0;
-        if (const char* e = std::getenv("QILIN_FRAME_RATE"); e && *e) {
-            const unsigned n = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
-            if (n < 30 || n > 480) rt::fatal(nullptr, "QILIN_FRAME_RATE=%s: 30 to 480 frames a second", e);
-            hz = 2.0 * n * refresh_ticks();
-            rt::log("GX2: paced to %u frames a second", n);
-        }
-        return std::chrono::duration_cast<kernel::Clock::duration>(std::chrono::duration<double>(1.0 / hz));
-    }();
+    static const kernel::Clock::duration period =
+        std::chrono::duration_cast<kernel::Clock::duration>(std::chrono::duration<double>(1.0 / 60.0));
     return period;
 }
 int64_t refresh_at(kernel::Clock::time_point t) { return (t - g_vsync_epoch) / refresh_period(); }
@@ -289,26 +259,6 @@ void GX2SwapScanBuffers(rt::Cpu&) {
         uint64_t was = g_gpu_clock.load();
         while (was < now && !g_gpu_clock.compare_exchange_weak(was, now)) {}
     }
-    if (const double period = frame_rate_period(); period > 0) {
-        // QILIN_FRAME_RATE: the swap waits (once, precisely) until a frame's
-        // time after the last flip, then flips there and then; the game's own
-        // wait for the flip (GX2WaitForVsync until GX2GetSwapStatus's flips
-        // catch up) finds it done. Its logic keeps time by the clock, so
-        // there's nothing to pace to the refreshes.
-        static kernel::Clock::time_point last{};
-        const auto due = last + std::chrono::duration_cast<kernel::Clock::duration>(std::chrono::duration<double>(period));
-        if (kernel::Clock::now() < due) {
-            const auto waited_from = kernel::Clock::now();
-            kernel::sleep_until(due);
-            g_wait_ns_swap += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(kernel::Clock::now() - waited_from).count());
-        }
-        last = std::max(due, kernel::Clock::now() - std::chrono::duration_cast<kernel::Clock::duration>(std::chrono::duration<double>(period)));
-        const std::lock_guard g(g_mutex);
-        catch_up_flips(kernel::Clock::now());
-        ++g_swaps;
-        ++g_flips;
-        g_last_flip = calendar_ticks();
-    } else
     for (;;) {  // both scan buffers queued: until the first flips
         kernel::Clock::time_point until;
         {
@@ -427,7 +377,6 @@ Recording& target(size_t core) {
     return g_open_recording[core] ? *g_open_recording[core] : g_frame;
 }
 
-std::atomic<uint64_t> g_recorded{0};  // drawing calls recorded so far (gx2::commands_recorded)
 
 // The structures a call is given that are copied when it's recorded.
 struct Copied {
@@ -453,7 +402,6 @@ constexpr uint32_t kAttribStream = 0x20, kFetchMagic = 0x51465331;  // "QFS1"
 std::map<uint32_t, std::vector<uint8_t>> g_fetch;
 
 void record(rt::Cpu& c, const char* name, const RecordSpec& spec) {
-    g_recorded.fetch_add(1, std::memory_order_relaxed);
     Command k{name, {}, {}, {}, {}};
     std::memcpy(k.r, &c.r[3], sizeof k.r);
     for (int i = 0; i < 8; ++i) k.f[i] = c.ps0[1 + i];
@@ -1047,9 +995,7 @@ void gpu_wait_idle() {
     if (g_renderer) gpu_thread().wait_idle();
 }
 
-// QILIN_WATCH=address[,address...] (hex, guest), and addresses added while
-// running (gx2::watch_address: QILIN_WATCH_FIELDS, frame_rate.cpp): on
-// Windows, the pages holding them are made read-only at each frame's end,
+// QILIN_WATCH=address[,address...] (hex, guest): on Windows, the pages holding them are made read-only at each frame's end,
 // and every write to them is counted with the lifted function that made it
 // (each write single-stepped, the page protected again after it). Every 300
 // frames, for each address: the writers so far, and whether they wrote the
@@ -1151,66 +1097,8 @@ void arm(uint64_t frame) {
         }
     }
 }
-void add(uint32_t address) {
-    const std::lock_guard g(g_mutex);
-    g_wanted.push_back(address);
-}
 }  // namespace watch
 #endif
-
-// QILIN_FIND_STEPS=n: at frame n the guest's memory is kept, and at frame
-// n+1 every float that grew by exactly the value of a float near it (an
-// animation's frame += rate, a position += speed) is logged with the
-// offset of that step, for finding the game's per-frame state (roadmap
-// step 8, docs/frame-loop.md). Big-endian words.
-void find_steps(uint64_t frame) {
-    static const uint64_t at = [] {
-        const char* e = std::getenv("QILIN_FIND_STEPS");
-        return e && *e ? std::strtoull(e, nullptr, 10) : 0ull;
-    }();
-    if (!at || (frame != at && frame != at + 1)) return;
-    static std::vector<std::pair<uint32_t, std::vector<uint32_t>>> kept;  // (start, words) of each mapped range
-    constexpr uint32_t kPage = 0x10000;
-    if (frame == at) {
-        for (uint64_t a = 0x10000000; a < 0x60000000; a += kPage) {
-            const uint32_t p = uint32_t(a);
-            if (!rt::mapped(p, kPage)) continue;
-            if (kept.empty() || kept.back().first + kept.back().second.size() * 4 != p) kept.push_back({p, {}});
-            for (uint32_t i = 0; i < kPage; i += 4) kept.back().second.push_back(rt::peek32(p + i));
-        }
-        rt::log("steps: kept %zu ranges at frame %llu", kept.size(), static_cast<unsigned long long>(frame));
-        return;
-    }
-    std::map<int, unsigned> by_offset;
-    std::string sample;
-    unsigned found = 0;
-    for (const auto& [start, words] : kept) {
-        for (size_t i = 2; i + 2 < words.size(); ++i) {
-            const uint32_t addr = start + uint32_t(i * 4);
-            const float was = std::bit_cast<float>(words[i]), now = std::bit_cast<float>(rt::peek32(addr));
-            if (!(std::isfinite(was) && std::isfinite(now)) || was == now || std::abs(was) > 1e5f) continue;
-            for (int off : {-8, -4, 4, 8}) {
-                const float rate = std::bit_cast<float>(rt::peek32(uint32_t(int64_t(addr) + off)));
-                if (!(rate >= 0.05f && rate <= 4.0f) || std::abs(now - (was + rate)) > 1e-5f * std::max(1.0f, std::abs(now))) continue;
-                ++by_offset[off];
-                if (++found <= 300) {
-                    char line[256];
-                    std::snprintf(line, sizeof line, "  %08X %g -> %g (rate %g at %+d) | %08X %08X %08X %08X %08X %08X\n", addr, double(was), double(now),
-                                  double(rate), off, rt::peek32(addr - 16), rt::peek32(addr - 12), rt::peek32(addr - 8), rt::peek32(addr - 4),
-                                  rt::peek32(addr), rt::peek32(addr + 4));
-                    sample += line;
-                }
-                break;
-            }
-        }
-    }
-    std::string hist;
-    for (const auto& [off, n] : by_offset) hist += " " + std::to_string(off) + ":" + std::to_string(n);
-    rt::log("steps: %u floats stepped by a neighbour between frames %llu and %llu; by the step's offset:%s", found,
-            static_cast<unsigned long long>(at), static_cast<unsigned long long>(frame), hist.c_str());
-    rt::log("%s", sample.c_str());
-    kept.clear();
-}
 
 // The copier: what the frame being recorded reads of the game's memory,
 // copied on a thread of its own as the draws are recorded (FrameMemory).
@@ -1293,7 +1181,6 @@ void copier_want(uint64_t key) {
 }
 
 void end_frame() {
-    find_steps(g_frames + 1);
 #if defined(_WIN32)
     watch::arm(g_frames + 1);
 #endif
@@ -1443,14 +1330,6 @@ void provide_gx2() { rt::provide(kGx2); }
 void set_present_sink(void (*sink)(uint32_t tv, uint32_t drc, uint64_t frame)) { g_present = sink; }
 
 namespace gx2 {
-uint64_t commands_recorded() { return g_recorded.load(std::memory_order_relaxed); }
-void watch_address(uint32_t address) {
-#if defined(_WIN32)
-    watch::add(address);
-#else
-    (void)address;
-#endif
-}
 
 const uint8_t* FrameMemory::find(uint32_t address, uint32_t size) const { return FrameMemory_find(*this, address, size); }
 
