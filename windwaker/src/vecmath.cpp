@@ -11,6 +11,7 @@
 // ps_madd does with the host's floating point (QILIN_FAST_FP), so the results
 // are the lifted code's, bit for bit (QILIN_NATIVE_MATH=check compares them).
 #include "vecmath.hpp"
+#include "yaz0.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -257,7 +258,8 @@ void install_native_math(const char* program_sha256, bool fast_fp) {
     rt::override_function(kMtxTimesMtx44, check ? &product<kMtxTimesMtx44, 16, 3, mtx_times_mtx44, true>
                                                 : &product<kMtxTimesMtx44, 16, 3, mtx_times_mtx44, false>);
     rt::override_function(kMtxInverse, check ? &mtx_inverse_check : &mtx_inverse);
-    rt::log("native math: the matrix products and inverse%s", check ? ", checked against the lifted code" : "");
+    install_native_yaz0(check);
+    rt::log("native math: the matrix products and inverse, the Yaz0 decoder%s", check ? ", checked against the lifted code" : "");
 }
 
 }  // namespace windwaker
