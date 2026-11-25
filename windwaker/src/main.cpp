@@ -217,12 +217,31 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     const char* exit_ms = std::getenv("QILIN_EXIT_AFTER_MS");
     const long exit_after = exit_ms && *exit_ms ? std::strtol(exit_ms, nullptr, 10) : 0;
     const auto window_opened = std::chrono::steady_clock::now();
+    // QILIN_DUMP_SECONDS=t,t,... (with QILIN_DUMP_DIR): the frame at each of
+    // those seconds dumped (as QILIN_DUMP_FRAME does one), into the folder's
+    // "at-<t>": for looking at a run nobody watches.
+    std::vector<double> dump_seconds;
+    if (const char* e = std::getenv("QILIN_DUMP_SECONDS"))
+        for (const char* at = e; *at;) {
+            char* end = nullptr;
+            const double t = std::strtod(at, &end);
+            if (end == at) break;
+            dump_seconds.push_back(t);
+            at = *end == ',' ? end + 1 : end;
+        }
+    size_t dumps_made = 0;
     bool rumbling = false;
     while (!running.done && display.poll()) {
         menu.tick();
         if (menu.quit_requested()) break;
         if (exit_after > 0 && std::chrono::steady_clock::now() - window_opened > std::chrono::milliseconds(exit_after)) break;
         if (menu.take_dump_request()) renderer.dump_next(menu.dump_folder());
+        if (dumps_made < dump_seconds.size() &&
+            std::chrono::steady_clock::now() - window_opened > std::chrono::duration<double>(dump_seconds[dumps_made])) {
+            const char* dir = std::getenv("QILIN_DUMP_DIR");
+            renderer.dump_next(std::filesystem::path(dir && *dir ? dir : "qilin-dump") / ("at-" + std::to_string(static_cast<int>(dump_seconds[dumps_made]))));
+            ++dumps_made;
+        }
         // The controller the game is given. With the Pro Controller, the game
         // plays on the television alone: the GamePad's screen isn't shown, and
         // it isn't touched or turned.
