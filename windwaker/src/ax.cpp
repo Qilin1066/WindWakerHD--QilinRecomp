@@ -657,6 +657,10 @@ void AXSetVoiceLpf(rt::Cpu& c) {
     v.lpf.on = on == ax::kLpfOn;
     v.lpf.y1 = static_cast<int16_t>(rt::peek16(a + 2));
     v.lpf.a0 = rt::peek16(a + 4), v.lpf.b0 = rt::peek16(a + 6);
+    if (ax_log() && v.lpf.on) {
+        static int logged = 0;
+        if (logged++ < 40) rt::log("AX: voice %u's low-pass on: a0 %04X b0 %04X", (c.r[3] - g_voice_base) / kVoiceSize, v.lpf.a0, v.lpf.b0);
+    }
 }
 // void AXSetVoiceLpfCoefs(AXVoice*, uint16_t a0, uint16_t b0)
 void AXSetVoiceLpfCoefs(rt::Cpu& c) {
@@ -675,6 +679,12 @@ void AXSetVoiceBiquad(rt::Cpu& c) {
     v.biquad.on = on == ax::kBiquadOn;
     v.biquad.x1 = s16(2), v.biquad.x2 = s16(4), v.biquad.y1 = s16(6), v.biquad.y2 = s16(8);
     v.biquad.b0 = s16(10), v.biquad.b1 = s16(12), v.biquad.b2 = s16(14), v.biquad.a1 = s16(16), v.biquad.a2 = s16(18);
+    if (ax_log() && v.biquad.on) {
+        static int logged = 0;
+        if (logged++ < 40)
+            rt::log("AX: voice %u's biquad on: b %d %d %d, a %d %d", (c.r[3] - g_voice_base) / kVoiceSize, v.biquad.b0, v.biquad.b1,
+                    v.biquad.b2, v.biquad.a1, v.biquad.a2);
+    }
 }
 // void AXSetVoiceBiquadCoefs(AXVoice*, uint16_t b0, b1, b2, a1, a2)
 void AXSetVoiceBiquadCoefs(rt::Cpu& c) {
@@ -740,6 +750,7 @@ void AXRegisterAuxCallback(rt::Cpu& c) {
     const std::lock_guard g(g_mutex);
     g_aux[device][bus].callback = c.r[6];
     g_aux[device][bus].context = c.r[7];
+    if (ax_log()) rt::log("AX: device %u's aux bus %u: callback %08X, context %08X", device, bus, c.r[6], c.r[7]);
     c.r[3] = kOk;
 }
 // AXResult AXSetAuxReturnVolume(AXDeviceType, uint32_t id, uint32_t bus, uint16_t volume): 1.15.
@@ -751,6 +762,7 @@ void AXSetAuxReturnVolume(rt::Cpu& c) {
     }
     const std::lock_guard g(g_mutex);
     g_aux[device][bus].return_volume = static_cast<float>(c.r[6] & 0xFFFF) / 32768.0f;
+    if (ax_log()) rt::log("AX: device %u's aux bus %u: return volume %04X", device, bus, c.r[6] & 0xFFFF);
     c.r[3] = kOk;
 }
 // AXResult AXRegisterDeviceFinalMixCallback(AXDeviceType, AXDeviceFinalMixCallback): 0 removes it.
