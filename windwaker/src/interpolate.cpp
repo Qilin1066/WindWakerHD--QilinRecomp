@@ -186,11 +186,14 @@ Stats Plan::build(Frame& cur, const Frame& prev, const Frame* before) {
         const auto it = earlier.find(key);
         if (it == earlier.end()) continue;
         const std::vector<uint32_t>& ps = it->second;
-        if (ps.size() == cs.size() || ps.size() * cs.size() > 4096) {
+        if (ps.size() * cs.size() > 4096) {
             for (size_t i = 0; i < std::min(ps.size(), cs.size()); ++i) pair[cs[i]] = int32_t(ps[i]);
             continue;
         }
-        // The closest pairs first, over the whole group.
+        // The closest pairs first, over the whole group, even with as many in
+        // both (things drawn in an order that changes, as what's see-through
+        // is sorted by its distance each frame); where they're as close
+        // (where they are isn't known), in order.
         struct Candidate {
             float d;
             uint32_t c, p;
@@ -203,7 +206,7 @@ Stats Plan::build(Frame& cur, const Frame& prev, const Frame* before) {
                 const float* y = prev.draws[j].print;
                 all.push_back({(x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2]), c, j});
             }
-        std::sort(all.begin(), all.end(), [](const Candidate& x, const Candidate& y) { return x.d < y.d || (x.d == y.d && x.c < y.c); });
+        std::stable_sort(all.begin(), all.end(), [](const Candidate& x, const Candidate& y) { return x.d < y.d; });
         std::unordered_map<uint32_t, bool> taken;
         for (const Candidate& k : all)
             if (pair[k.c] < 0 && !taken[k.p]) pair[k.c] = int32_t(k.p), taken[k.p] = true;
@@ -238,9 +241,18 @@ Stats Plan::build(Frame& cur, const Frame& prev, const Frame* before) {
             if (before->regions[size_t(c)].size == rb.size) h = before->floats(c);
         }
         const uint32_t vecs = ra.size / 16;
-        auto lerp = [&](uint32_t v, uint8_t mask) {
-            lerps_.push_back({uint32_t(a), ra.at + v * 16, rb.at + v * 16, v * 16, mask});
+        auto lerp = [&](uint32_t v, uint8_t mask, uint8_t steady) {
+            lerps_.push_back({uint32_t(a), ra.at + v * 16, rb.at + v * 16, v * 16, mask, steady});
             ++s.vectors;
+        };
+        // The components of vec4 v that changed by no more than half their size.
+        auto steady = [&](uint32_t v) {
+            uint8_t m = 0;
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t i = v * 4 + c;
+                if (std::fabs(n[i] - p[i]) <= 0.5f * std::max({std::fabs(n[i]), std::fabs(p[i]), 1e-6f})) m |= uint8_t(1 << c);
+            }
+            return m;
         };
         for (uint32_t v = 0; v < vecs;) {
             if (std::memcmp(n + v * 4, p + v * 4, 16) == 0) {
@@ -272,15 +284,26 @@ Stats Plan::build(Frame& cur, const Frame& prev, const Frame* before) {
                 M3 u0, u1;
                 const bool turns = det(m0) > 0 && det(m1) > 0 && rotation_of(m0, u0) && rotation_of(m1, u1);
                 const double angle = turns ? angle_between(u0, u1) : 0.0;
+                double moved;
                 {
                     const double l0 = std::sqrt(t0[0] * t0[0] + t0[1] * t0[1] + t0[2] * t0[2]);
                     const double l1 = std::sqrt(t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]);
                     const double d = std::sqrt((t1[0] - t0[0]) * (t1[0] - t0[0]) + (t1[1] - t0[1]) * (t1[1] - t0[1]) + (t1[2] - t0[2]) * (t1[2] - t0[2]));
+                    moved = d / std::max({l0, l1, 1e-3});
                     if (turns) angles.push_back(float(angle));
-                    moves.push_back(float(d / std::max({l0, l1, 1e-3})));
+                    moves.push_back(float(moved));
                 }
-                if (!turns || projective || angle < kSlerpFrom) {
-                    for (uint32_t i = 0; i < k; ++i) lerp(v + i, 0xF);  // all of it, whole numbers too: a transform's parts go together
+                // Moved more than half its distance in a frame: somewhere else
+                // (put there, or not the same thing: a draw matched wrongly),
+                // not moving there; shown where it is.
+                if (moved > 0.5) {
+                    ++s.held;
+                } else if (!turns || projective || angle < kSlerpFrom) {
+                    // All of it, whole numbers too, and carried on past cur all or
+                    // none of it: a transform's parts go together.
+                    bool calm = true;
+                    for (uint32_t i = 0; i < k; ++i) calm = calm && steady(v + i) == 0xF;
+                    for (uint32_t i = 0; i < k; ++i) lerp(v + i, 0xF, calm ? 0xF : 0);
                 } else if (angle >= kSnapFrom) {
                     ++s.held;
                 } else {
@@ -311,7 +334,7 @@ Stats Plan::build(Frame& cur, const Frame& prev, const Frame* before) {
                 if (held(x, y, h ? h + v * 4 + c : nullptr)) ++s.held;
                 else mask |= uint8_t(1 << c);
             }
-            if (mask) lerp(v, mask);
+            if (mask) lerp(v, mask, steady(v));
             ++v;
         }
     }
@@ -341,8 +364,10 @@ void Plan::apply(const Frame& cur, const Frame& prev, float alpha) const {
                 out[c] = n[c];
                 continue;
             }
-            float v = p[c] + (n[c] - p[c]) * alpha;
-            if (alpha > 1.0f) {
+            // Past cur, only what moved steadily carries on; what jumped stays at cur.
+            const float a = alpha > 1.0f && !((l.steady >> c) & 1) ? 1.0f : alpha;
+            float v = p[c] + (n[c] - p[c]) * a;
+            if (a > 1.0f) {
                 if (p[c] >= 0.0f && n[c] >= 0.0f) v = std::max(v, 0.0f);
                 if (p[c] >= 0.0f && n[c] >= 0.0f && p[c] <= 1.0f && n[c] <= 1.0f) v = std::min(v, 1.0f);
             }

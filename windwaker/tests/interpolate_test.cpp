@@ -111,21 +111,36 @@ int main() {
         check(near(v[1], 0.25f), "steady motion is");
     }
     // Past the newer frame (extrapolated): motion goes on as it was; a fade
-    // stays within 0-1 and a size doesn't go below 0. restore() puts the
-    // frame's own values back.
+    // stays within 0-1; a value that jumped (over half its size) stays where
+    // it is. restore() puts the frame's own values back.
     {
         Made a, b;
         a.reserve(), b.reserve();
-        a.draw(1, {10.5f, 0.6f, 0.3f, -2.5f});
+        a.draw(1, {10.5f, 0.6f, 0.2f, -2.5f});
         b.draw(1, {12.5f, 0.9f, 0.1f, -1.5f});
+        a.draw(2, {0.25f, 3.5f, 0.75f, 0.5f});
+        b.draw(2, {0.75f, 3.25f, 0.75f, 0.5f});
         Plan plan;
         plan.build(b.f, a.f, nullptr);
         plan.apply(b.f, a.f, 1.5f);
         const std::vector<float>& v = b.uploads[0];
-        check(near(v[0], 13.5f) && near(v[3], -1.0f), "extrapolated half a frame on");
-        check(v[1] == 1.0f && v[2] == 0.0f, "a fade kept within 0-1");
+        check(near(v[0], 13.5f) && near(v[3], -1.0f) && near(v[2], 0.05f), "extrapolated half a frame on");
+        check(v[1] == 1.0f, "a fade kept within 0-1");
+        check(b.uploads[1][0] == 0.75f && near(b.uploads[1][1], 3.125f), "a jump stays put, what moved steadily goes on");
         plan.restore(b.f);
         check(v[0] == 12.5f && v[1] == 0.9f && v[2] == 0.1f && v[3] == -1.5f, "restored");
+    }
+    // Drawn in another order (sorted by distance each frame): each still
+    // with itself, by where it is.
+    {
+        Made a, b;
+        a.reserve(), b.reserve();
+        a.draw(9, {1.5f, 0, 0, 0}, 0.0f), a.draw(9, {2.5f, 0, 0, 0}, 10.0f);
+        b.draw(9, {2.75f, 0, 0, 0}, 10.2f), b.draw(9, {1.75f, 0, 0, 0}, 0.2f);
+        Plan plan;
+        plan.build(b.f, a.f, nullptr);
+        plan.apply(b.f, a.f, 0.5f);
+        check(near(b.uploads[0][0], 2.625f) && near(b.uploads[1][0], 1.625f), "matched by place, not order");
     }
     // A draw that comes: the two that were there pair with the nearest, the
     // new one (between them) has no match and keeps its values.
