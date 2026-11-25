@@ -21,7 +21,8 @@ struct Loaded {
 // Copies the executable's sections to their linked addresses (so none of its
 // relocations needs applying), backs its import slots, and lays out the
 // memory around it. rt::init must have run.
-Loaded load_program(const qilin::Rpx& rpx);
+// mem1_size: MEM1's size (0: the console's 32 MB).
+Loaded load_program(const qilin::Rpx& rpx, uint32_t mem1_size = 0);
 
 // On this host thread, as the main guest thread: the heaps (the program's
 // __preinit_user, or the system's defaults), then the program from its entry

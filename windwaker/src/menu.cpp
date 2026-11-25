@@ -667,6 +667,19 @@ void Menu::display_page() {
     }
     char label[96];
     ImGui::SeparatorText("Resolution");
+    {
+        static constexpr const char* kShapes[] = {"off", "auto", "21:9", "32:9"};
+        static constexpr const char* kShapeLabels[] = {"Off (16:9, the game's)", "The screen's shape", "21:9", "32:9"};
+        int at = -1;
+        for (int i = 0; i < 4; ++i)
+            if (s_.widescreen == kShapes[i]) at = i;
+        if (ImGui::BeginCombo("Widescreen", at >= 0 ? kShapeLabels[at] : s_.widescreen.c_str())) {
+            for (int i = 0; i < 4; ++i)
+                if (ImGui::Selectable(kShapeLabels[i], i == at)) s_.widescreen = kShapes[i];
+            ImGui::EndCombo();
+        }
+        ImGui::TextDisabled("Wider shows more to each side; the menus and the HUD stay in the middle. From the next start.");
+    }
     bool automatic = s_.scale == 0;
     if (ImGui::Checkbox("Match the screen", &automatic)) s_.scale = automatic ? 0 : 100;
     ImGui::SameLine();

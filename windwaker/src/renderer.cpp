@@ -2639,7 +2639,7 @@ struct Renderer::Impl {
         const std::lock_guard g(published_mutex);
         if (tv_new) {
             const Picture& p = tv[index];
-            published.tv = {p.image, p.view, p.width, p.height, 16.0f / 9.0f, f.tv_height};  // lines: the game's own
+            published.tv = {p.image, p.view, p.width, p.height, float(f.tv_width) / float(f.tv_height), f.tv_height};  // lines: the game's own
         }
         if (drc_new) {
             const Picture& p = drc[index];

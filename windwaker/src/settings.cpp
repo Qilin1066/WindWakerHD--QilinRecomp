@@ -1,5 +1,6 @@
 #include "settings.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -141,6 +142,14 @@ std::string binding_label(const Binding& b) {
 // The GamePad's face buttons where they sit on it: A on the right, B at the
 // bottom, X at the top, Y on the left. On an Xbox-style pad those places are
 // B, A, Y and X.
+float widescreen_aspect(const Settings& s, uint32_t w, uint32_t h) {
+    constexpr float kSixteenNine = 16.0f / 9.0f;
+    if (s.widescreen == "auto") return w && h ? std::max(kSixteenNine, float(w) / float(h)) : kSixteenNine;
+    unsigned a = 0, b = 0;
+    if (std::sscanf(s.widescreen.c_str(), "%u:%u", &a, &b) == 2 && a && b) return std::max(kSixteenNine, float(a) / float(b));
+    return kSixteenNine;
+}
+
 Settings default_settings() {
     Settings s;
     s.controls[kCtlA] = {pad(host::kPadB), key("K")};
@@ -291,6 +300,14 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!number(s.scanlines, 0, 100)) return false;
             } else if (name == "mask") {
                 if (!number(s.mask, 0, 100)) return false;
+            } else if (name == "widescreen") {
+                if (v != "off" && v != "auto") {
+                    unsigned w = 0, h = 0;
+                    char tail = 0;
+                    if (std::sscanf(v.c_str(), "%u:%u%c", &w, &h, &tail) != 2 || !w || !h || w * 9 < h * 16 || w * 9 > h * 32)
+                        return fail("widescreen is off, auto, or a shape from 16:9 to 32:9 (21:9)");
+                }
+                s.widescreen = v;
             } else if (name == "internal_scale") {
                 // auto, a percentage (50% to 400%), or a multiple (1 to 4, as the other Qilin recomps write it)
                 if (v == "auto" || v == "0") {
@@ -352,7 +369,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!number(s.gamepad_size, 10, 50)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (preset fullscreen monitor scaling smooth look scanlines mask internal_scale fxaa fsr"
+                            "' (preset fullscreen monitor scaling smooth look scanlines mask widescreen internal_scale fxaa fsr "
                             "fsr_sharpness shadow_resolution light_resolution texture_lod_bias bloom anisotropy vsync gpu "
                             "performance_overlay match_refresh variable_refresh gamepad_screen gamepad_size)");
             }
@@ -443,6 +460,9 @@ std::string settings_text(const Settings& s) {
         "look = " + (s.look == host::Look::crt ? "crt" : "plain") + "\n"
         "scanlines = " + std::to_string(s.scanlines) + "\n"
         "mask = " + std::to_string(s.mask) + "\n"
+        "# Widescreen: off (16:9, the game's), auto (the screen's shape), or a shape such as 21:9 or 32:9. Wider\n"
+        "# shows more to each side; the menus and the HUD stay in the middle. From the next start.\n"
+        "widescreen = " + s.widescreen + "\n"
         "# The game's resolution, in percent of its own (1920x1080): 50% to 400%, or auto (the screen's height).\n"
         "# Above 100% is sharper and smoother (supersampling); below, faster (FSR brings it back up). The GPU's\n"
         "# work grows with the square.\n"
