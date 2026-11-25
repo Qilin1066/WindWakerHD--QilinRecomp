@@ -692,8 +692,10 @@ const rt::NativeEntry kThreads[] = {
     {"coreinit", "OSIsInterruptEnabled", OSIsInterruptEnabled},
 };
 
-// The switch points around every native call.
-void before_native(rt::Cpu& c) { preempt(c); }
+// The switch point at every native call: after it, once. (One before it as
+// well cost a second check on every one of the game's tens of thousands of
+// calls a frame, and switched no sooner: a thread made ready while this one
+// ran guest code is switched to at the end of the call either way.)
 void after_native(rt::Cpu& c) { preempt(c); }
 
 // Poll loops give the core to an equal or better thread: on the console a
@@ -1272,7 +1274,7 @@ void set_small_data(uint32_t r2, uint32_t r13) {
 
 void provide_threads() {
     rt::provide(kThreads);
-    rt::set_native_hooks(before_native, after_native);
+    rt::set_native_hooks(nullptr, after_native);
     rt::set_idle(on_idle);
 }
 

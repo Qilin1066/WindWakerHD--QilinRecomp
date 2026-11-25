@@ -116,7 +116,6 @@ const ImportEntry* import_at(uint32_t address) {
     return it != imp.end() && it->address == address ? &*it : nullptr;
 }
 
-void on_call(Cpu& c, uint32_t target) { call(c, target); }
 void on_trap(Cpu& c, uint32_t pc, const char* why) { fatal(&c, "guest trap at %08X: %s", pc, why); }
 // An import's thunk: run the native function, or stop and name what's missing.
 NativeHook g_before = nullptr, g_after = nullptr;
@@ -200,7 +199,7 @@ void on_idle(Cpu& c) {
     if (g_idle) g_idle(c);
 }
 
-const CpuHooks kHooks{on_call, on_trap, on_replaced, on_idle};
+const CpuHooks kHooks{call, on_trap, on_replaced, on_idle};  // (indirect calls straight to rt::call)
 
 // The guest's call stack from its back chain: each frame's first word points
 // to the caller's frame, whose second word holds the saved LR.
