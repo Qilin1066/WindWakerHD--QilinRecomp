@@ -100,6 +100,7 @@ private:
         uint32_t region, cur_at, prev_at;  // the region (cur's), and the vec4's byte offset in each frame's bytes
         uint32_t dst_at;                   // its byte offset in the region
         uint8_t mask;                      // the components blended (the rest are cur's)
+        uint8_t steady;                    // the components that didn't jump (over half their size): carried on past cur too
     };
     struct Turn {
         uint32_t region, dst_at, cur_at;

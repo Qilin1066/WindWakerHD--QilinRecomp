@@ -2202,6 +2202,8 @@ struct Renderer::Impl {
                 if (g < 0 || iframe().regions[size_t(g)].size < 48) continue;
                 const float* x = iframe().floats(g);
                 seen.print[0] = x[3], seen.print[1] = x[7], seen.print[2] = x[11];
+                if (x[3] == 0.0f && x[7] == 0.0f && x[11] == 0.0f && iframe().regions[size_t(g)].size >= 64)  // a 4x4's columns
+                    seen.print[0] = x[12], seen.print[1] = x[13], seen.print[2] = x[14];
                 break;
             }
             iframe().draws.push_back(seen);
@@ -2665,15 +2667,22 @@ struct Renderer::Impl {
     static constexpr size_t kOuts = 24;
 
     // An image pair to copy the pictures into: one neither queued nor shown.
+    // (Free: neither taken and not yet published, nor queued, nor the one on
+    // the screen. Not by picture number: the queue goes by when pictures are
+    // due, and a frame, made after the pictures leading to it, is due before
+    // those that carry on past it.)
+    static constexpr uint64_t kTaken = ~0ull >> 1;
     Out* take_out(uint32_t index) {
-        uint64_t oldest_kept;
+        std::vector<VkImage> busy;
         {
             const std::lock_guard g(published_mutex);
-            oldest_kept = queue.empty() ? picture_shown : std::min(queue.front().pics.picture, picture_shown);
+            for (const Queued& q : queue) busy.push_back(q.pics.tv.image);
+            busy.push_back(shown.tv.image);
+            busy.push_back(published.tv.image);
         }
         Out* o = nullptr;
         for (Out& x : outs)
-            if (x.picture < oldest_kept || !x.picture) {
+            if (x.picture != kTaken && std::find(busy.begin(), busy.end(), x.tv.image) == busy.end()) {
                 o = &x;
                 break;
             }
@@ -2681,7 +2690,7 @@ struct Renderer::Impl {
             if (outs.size() >= kOuts) return nullptr;
             o = &outs.emplace_back();
         }
-        o->picture = ~0ull >> 1;  // taken (until published)
+        o->picture = kTaken;  // (until published)
         const Picture& t = tv[index];
         make_picture(o->tv, t.width, t.height, t.format);
         if (last_drc < kSlots && drc[last_drc].image) {
@@ -2706,6 +2715,7 @@ struct Renderer::Impl {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(vkBeginCommandBuffer(c, &bi), "vkBeginCommandBuffer");
         const VkCommandBuffer frame_cmd = std::exchange(cmd, c);  // layout() records into cmd
+        o.drc.layout = VK_IMAGE_LAYOUT_UNDEFINED;  // (no GamePad picture in it unless copied now)
         auto copy = [&](const Picture& from, Picture& to) {
             layout(to.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             VkImageCopy2 r{VK_STRUCTURE_TYPE_IMAGE_COPY_2};
