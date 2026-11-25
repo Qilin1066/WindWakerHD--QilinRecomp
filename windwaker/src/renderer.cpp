@@ -266,9 +266,25 @@ struct Renderer::Impl {
     // used, by their surface's description; dropped when the game
     // invalidates their memory (GX2Invalidate), and destroyed once the GPU
     // is done with the frames that used them.
+    // The textures' memory: pieces of blocks of 64 MB (or one texture's, if
+    // larger), as a driver's allocation can take half a millisecond (NVIDIA's)
+    // and a scene brings dozens of textures in one frame.
+    struct Piece {
+        uint32_t block = ~0u;
+        VkDeviceSize offset = 0, size = 0;
+    };
+    struct PoolBlock {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint32_t type = 0;
+        VkDeviceSize size = 0;
+        std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> size, merged with its neighbours
+    };
+    std::vector<PoolBlock> pool;
+    static constexpr VkDeviceSize kPoolBlock = VkDeviceSize(64) << 20;
+
     struct Texture {
         VkImage image = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
+        Piece memory;
         VkFormat format = VK_FORMAT_UNDEFINED;
         uint32_t levels = 1, layers = 1, start = 0, end = 0;  // the guest memory it came from
         std::vector<std::pair<uint32_t, uint32_t>> spans;   // each level's memory: address, bytes
@@ -511,6 +527,58 @@ struct Renderer::Impl {
         check(vkBindImageMemory(gpu.device, image, memory, 0), "vkBindImageMemory");
         return memory;
     }
+    Piece texture_memory(VkImage image) {
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(gpu.device, image, &req);
+        const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        const VkDeviceSize align = std::max<VkDeviceSize>(req.alignment, 1);
+        auto take = [&](uint32_t b) -> std::optional<Piece> {
+            PoolBlock& k = pool[b];
+            for (auto it = k.free.begin(); it != k.free.end(); ++it) {
+                const VkDeviceSize start = (it->first + align - 1) / align * align, end = it->first + it->second;
+                if (start + req.size > end) continue;
+                const VkDeviceSize from = it->first;
+                k.free.erase(it);
+                if (start > from) k.free.emplace(from, start - from);
+                if (start + req.size < end) k.free.emplace(start + req.size, end - start - req.size);
+                return Piece{b, start, req.size};
+            }
+            return std::nullopt;
+        };
+        std::optional<Piece> got;
+        for (uint32_t b = 0; b < pool.size() && !got; ++b)
+            if (pool[b].memory && pool[b].type == type) got = take(b);
+        if (!got) {
+            PoolBlock k;
+            k.type = type;
+            k.size = std::max(kPoolBlock, req.size);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.allocationSize = k.size;
+            mai.memoryTypeIndex = type;
+            check(vkAllocateMemory(gpu.device, &mai, nullptr, &k.memory), "vkAllocateMemory (textures)");
+            k.free.emplace(0, k.size);
+            pool.push_back(std::move(k));
+            got = take(static_cast<uint32_t>(pool.size() - 1));
+        }
+        check(vkBindImageMemory(gpu.device, image, pool[got->block].memory, got->offset), "vkBindImageMemory");
+        return *got;
+    }
+    void release(const Piece& p) {
+        if (p.block >= pool.size()) return;
+        auto& free = pool[p.block].free;
+        auto it = free.emplace(p.offset, p.size).first;
+        if (auto next = std::next(it); next != free.end() && it->first + it->second == next->first) {
+            it->second += next->second;
+            free.erase(next);
+        }
+        if (it != free.begin()) {
+            if (auto prev = std::prev(it); prev->first + prev->second == it->first) {
+                prev->second += it->second;
+                free.erase(it);
+            }
+        }
+    }
+
     Block make_block(VkDeviceSize bytes = kBlockBytes) {
         Block b;
         b.size = bytes;
@@ -1576,7 +1644,7 @@ struct Renderer::Impl {
             ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
             if (vkCreateImage(gpu.device, &ici, nullptr, &x.image) != VK_SUCCESS)
                 rt::fatal(nullptr, "renderer: can't make a %ux%u texture of GX2 format %03X", s.width, s.height, s.format);
-            x.memory = bind_memory(x.image);
+            x.memory = texture_memory(x.image);
             end_pass();
             layout(x.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             x.start = s.image, x.end = s.image;
@@ -1690,7 +1758,7 @@ struct Renderer::Impl {
     void destroy(Texture& x) {
         for (auto& [k, v] : x.views) vkDestroyImageView(gpu.device, v, nullptr);
         vkDestroyImage(gpu.device, x.image, nullptr);
-        vkFreeMemory(gpu.device, x.memory, nullptr);
+        release(x.memory);
     }
 
     // A GX2Sampler (SQ_TEX_SAMPLER_WORD0-2, gx2.cpp has the fields) as Vulkan's,
@@ -2814,6 +2882,7 @@ Renderer::~Renderer() {
     for (auto& [k, x] : d.textures_) d.destroy(x);
     for (auto& r : d.retired)
         for (auto& [k, x] : r.keyed) d.destroy(x);
+    for (const Impl::PoolBlock& b : d.pool) vkFreeMemory(dev, b.memory, nullptr);
     for (auto& [k, v] : d.samplers_) vkDestroySampler(dev, v, nullptr);
     for (auto& [k, p] : d.pipelines) vkDestroyPipeline(dev, p, nullptr);
     for (VkImageView v : {d.dummy_view, d.dummy_depth_view})
