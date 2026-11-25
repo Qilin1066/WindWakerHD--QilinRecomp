@@ -68,6 +68,13 @@ int main() {
         check(parse_settings("[display]\ninternal_scale = 2\n", t, error) && t.scale == 200, "a multiple, as the other recomps write it");
         check(parse_settings("[display]\ninternal_scale = 75%\n", t, error) && t.scale == 75, "a percentage");
         check(parse_settings("[display]\ntexture_lod_bias = -0.5\n", t, error) && t.lod_bias == -2, "a LOD bias in quarters");
+        check(parse_settings("[display]\nwidescreen = 21:9\n", t, error) && t.widescreen == "21:9" &&
+                  settings_text(t).find("widescreen = 21:9") != std::string::npos && widescreen_aspect(t, 1920, 1080) == 21.0f / 9.0f,
+              "a widescreen shape");
+        check(parse_settings("[display]\nwidescreen = auto\n", t, error) && widescreen_aspect(t, 3440, 1440) == 3440.0f / 1440.0f &&
+                  widescreen_aspect(t, 1600, 1200) == 16.0f / 9.0f,
+              "widescreen the screen's shape, and never narrower than 16:9");
+        check(widescreen_aspect(Settings{}, 3440, 1440) == 16.0f / 9.0f, "widescreen off by default");
         check(parse_settings("[display]\nmsaa = 4\n", t, error) && settings_text(t).find("msaa") == std::string::npos,
               "a file from before MSAA was taken off reads, and loses the line");
         check(parse_settings("[display]\nambient_occlusion = 40\n", t, error) &&
@@ -77,6 +84,8 @@ int main() {
     check(refused("[display]\ninternal_scale = 450%\n", "line 2:"), "a scale over 400%");
     check(refused("[display]\ntexture_lod_bias = 0.3\n", "line 2:"), "a LOD bias that isn't in quarters");
     check(refused("[display]\nbloom = 200\n", "line 2:"), "bloom over 150");
+    check(refused("[display]\nwidescreen = 4:1\n", "line 2:"), "a widescreen shape narrower than 16:9 or wider than 32:9");
+    check(refused("[display]\nwidescreen = wide\n", "line 2:"), "a widescreen that isn't a shape");
     check(refused("[controls]\ncontroller = remote\n", "line 2:"), "a controller that isn't one");
     check(refused("[display]\ninternal_scale = 9\n", "line 2:"), "a scale of 9");
     check(refused("[display]\ngamepad_screen = beside\n", "line 2:"), "an unknown GamePad screen");

@@ -80,6 +80,7 @@ int64_t g_flip_refresh = -1;                // the refresh the last swap was sho
 struct Dims {
     uint32_t w, h;
 };
+float g_tv_aspect = 0;  // set_tv_aspect: 0 for the render mode's own
 // GX2TVRenderMode: 1 480p 4:3, 2 480p 16:9, 3 720p, 5 1080p (4 is unused).
 std::optional<Dims> tv_dims(uint32_t mode) {
     switch (mode) {
@@ -1224,7 +1225,10 @@ void end_frame() {
             g_frame.commands.reserve(f.commands.size());
             g_frame.words.reserve(f.words.size());
             f.number = g_frames + 1;
-            if (const auto d = tv_dims(g_tv.mode)) f.tv_width = d->w, f.tv_height = d->h;
+            if (const auto d = tv_dims(g_tv.mode)) {
+                f.tv_width = d->w, f.tv_height = d->h;
+                if (g_tv_aspect > 0) f.tv_width = 2 * static_cast<uint32_t>(std::lround(d->h * g_tv_aspect / 2));
+            }
             f.tv_enabled = g_tv.enabled, f.drc_enabled = g_drc.enabled;
         }
         // The core is free while the frame before is finished.
@@ -1332,6 +1336,8 @@ void set_present_sink(void (*sink)(uint32_t tv, uint32_t drc, uint64_t frame)) {
 namespace gx2 {
 
 const uint8_t* FrameMemory::find(uint32_t address, uint32_t size) const { return FrameMemory_find(*this, address, size); }
+
+void set_tv_aspect(float aspect) { g_tv_aspect = aspect; }
 
 void set_renderer(void (*render)(const Frame&), bool (*capture)(const Frame&)) {
     g_capture = capture; g_renderer = render; }

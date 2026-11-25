@@ -17,7 +17,7 @@ constexpr uint32_t kMem2End = 0x50000000u;
 
 }  // namespace
 
-Loaded load_program(const Rpx& rpx) {
+Loaded load_program(const Rpx& rpx, uint32_t mem1_size) {
     Loaded l;
     l.entry = rpx.entry;
     l.sda = rpx.info.sda_base;
@@ -47,6 +47,7 @@ Loaded load_program(const Rpx& rpx) {
     // the data's own block header (memory.cpp) fit before it.
     l.layout.mem2 = (lo & ~0xFFFFu) - 0x10000u;
     l.layout.mem2_size = kMem2End - l.layout.mem2;
+    if (mem1_size) l.layout.mem1_size = mem1_size;
     init_memory(l.layout);
     return l;
 }

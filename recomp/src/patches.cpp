@@ -24,6 +24,13 @@ constexpr Patch kBczpV0[] = {
     // per-frame check (fn_0272AA80) always takes the full 1920x1080, never
     // the 1280x720 it falls to when it measures a frame's GPU time as slow.
     {0x02729E64u, 0x38000001u, 0x38000000u, "dynamic resolution off: li r0,1 -> li r0,0 (the layer's flag at +0x1670)"},
+    // MEM1 of 64 MB, not the console's 32 (the runtime's MEM1 is that size:
+    // windwaker/src/memory.hpp). The game takes MEM1 whole for its render
+    // targets' pool, by a size it builds in (`lis r6,0x200; addi r6,r6,-128`),
+    // and at widths above 1920 (widescreen.cpp) the third full-size target
+    // found no room. (The `lis r7,0x200` after it is a second 32 MB, from the
+    // game's main heap in MEM2: made larger, the particles' heap no longer fits.)
+    {0x0203EC08u, 0x3CC00200u, 0x3CC00400u, "MEM1's size for the game's render targets: lis r6,0x200 -> lis r6,0x400"},
 };
 
 constexpr BuildPatches kBuilds[] = {

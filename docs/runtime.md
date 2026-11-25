@@ -97,7 +97,7 @@ The aux buses with their callbacks and the voices' filters (low-pass, biquad) ar
 | `0x02000000`– | the program's code, as linked; its function imports after it |
 | MEM2, from 64 KB below the program's data to `0x50000000` | the program's data, as linked, and the default heap (`OSGetMemBound(OS_MEM2)`) |
 | `0xE0000000`, 40 MB | the foreground bucket |
-| `0xF4000000`, 32 MB | MEM1 |
+| `0xF4000000`, 32 MB (64 MB for the game's build: widescreen, `graphics.md`) | MEM1 |
 
 The console's loader allocates a program's data from the default heap. Here the data stays at its linked address (no relocation is applied) and is taken out of whichever heap covers it, so the heap never hands it out. A program that exports `__preinit_user` makes its own heaps there (it is called with the three base heap handles to fill in); otherwise the runtime makes Cafe OS's defaults: an expanded heap over MEM2 and frame heaps over MEM1 and the foreground bucket.
 

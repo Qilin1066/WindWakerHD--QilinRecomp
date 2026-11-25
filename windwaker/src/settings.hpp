@@ -80,6 +80,7 @@ struct Settings {
     qilin::host::Look look = qilin::host::Look::plain;
     unsigned scanlines = 60;          // CRT: the gaps between raster lines, 0-100 (percent dark)
     unsigned mask = 30;               // CRT: the phosphor stripes, 0-100
+    std::string widescreen = "off";   // off (16:9, the game's), auto (the screen's shape), or a shape "w:h" (21:9); from the next start
     unsigned scale = 100;             // internal_scale: the game's own resolution in percent, 50-400; 0: auto (the screen's height)
     bool fxaa = false;                // FXAA on the picture
     bool fsr = false;                 // AMD FSR 1 to upscale the picture to the window (plain look)
@@ -110,6 +111,9 @@ struct Settings {
 Settings default_settings();
 // Sets a preset's enhancements (and its name); false for an unknown one.
 bool apply_preset(Settings& s, const std::string& name);
+// The widescreen setting's aspect ratio (width over height) for a screen of
+// w x h pixels; 16:9 when off.
+float widescreen_aspect(const Settings& s, uint32_t w, uint32_t h);
 // The picture as the display takes it.
 qilin::host::Picture picture_of(const Settings& s);
 

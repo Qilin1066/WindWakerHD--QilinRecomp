@@ -14,6 +14,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - FXAA did little with the picture's smoothing off (`smooth = false`): it read the picture through the window's nearest-pixel sampler, so its blends along an edge snapped to whole pixels. It now blends between pixels itself (`host/shaders/fxaa.frag`).
 
 ### Added
+- **Widescreen** (`widescreen` on the Graphics page: off, the screen's shape, 21:9 or 32:9; from the next start): Hor+, the game rendering more to each side at the wider size itself (2580x1080 on a 3440x1440 screen), the menus and HUD unstretched towards the middle. The game's render targets' pool takes 64 MB of MEM1 in place of the console's 32 (an instruction patch) so the wider targets fit (`docs/graphics.md`).
 - **Faster**: the game's code uses the host's own floating point (`-DQILIN_EXACT_FP=ON` keeps Broadway's exact, for comparisons), and the renderer sets each draw's dynamic state only where it changes and no longer allocates per command. In play at 144 on the owner's PC: 67 frames a second before, 80 to 82 after.
 - Overridable lifted functions (`rt::override_function`, `rt::call_original`); `QILIN_WATCH` (which lifted functions write some addresses), `QILIN_PROFILE_THREAD`; the profiler samples the renderer's thread and names modules outside the executable; automated runs off the screens with scripted input (`QILIN_TEST_WINDOW`, `QILIN_INPUT_SCRIPT`), and frames dumped at given seconds of a run (`QILIN_DUMP_SECONDS`).
 

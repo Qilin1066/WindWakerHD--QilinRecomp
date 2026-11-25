@@ -10,7 +10,7 @@ namespace windwaker {
 // foreground bucket 40 MB the system lends the program in the foreground.
 struct Layout {
     uint32_t mem2 = 0, mem2_size = 0;
-    uint32_t mem1 = 0xF4000000u, mem1_size = 32u << 20;
+    uint32_t mem1 = 0xF4000000u, mem1_size = 32u << 20;  // the game's build: 64 (widescreen.hpp's mem1_size)
     uint32_t foreground = 0xE0000000u, foreground_size = 40u << 20;
     uint32_t system_heap_size = 4u << 20;  // OSAllocFromSystem's, in the runtime's own memory
 };
