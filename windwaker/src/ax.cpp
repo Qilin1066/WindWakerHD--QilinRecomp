@@ -5,7 +5,10 @@
 // sample data (16-bit and 8-bit PCM and DSP ADPCM, with loops), pitch
 // (linear sample-rate conversion), volume and its ramp, and the mix of each
 // voice into the television's channels (the main bus; front left and right,
-// with the surround and centre channels folded in), at 48 kHz. The game's
+// with the surround and centre channels folded in), at 32 kHz: AX's input
+// rate, at which the console mixes its voices and runs the game's callbacks
+// whichever renderer it outputs through (its 48 kHz one converts up after).
+// The 32 kHz mix goes to the host, which converts it to the device's. The game's
 // frame callbacks run on the runtime's AX thread before each mix, as the
 // console runs them; then each device's final-mix callback gets the mix to
 // read or change (the television's comes back to be played; the GamePad's
@@ -36,6 +39,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -55,7 +59,13 @@ using namespace qilin;
 namespace {
 
 constexpr uint32_t kVoices = 96, kVoiceSize = 0x58;
-constexpr uint32_t kRate = 48000, kFrame = 144;  // 3 ms at 48 kHz
+// AX's input rate and frame: what a voice's SRC ratio is against (the game
+// plays its 32,000 Hz music streams at a ratio of exactly 1.0), and the
+// samples a frame its callbacks are handed. At 48 kHz (144 samples a frame)
+// the game's own mixing, which runs in its final-mix callback and fills
+// each sample it's given from its sources at a 32 kHz step, played half as
+// fast again and as much higher (Link's voice, every effect).
+constexpr uint32_t kRate = 32000, kFrame = 96;  // 3 ms at 32 kHz
 constexpr int32_t kOk = 0, kInvalidDevice = -1;
 
 // AXVoice, as the program sees it: index 0x00, state 0x04, volume 0x08,
@@ -95,10 +105,11 @@ struct Voice {
     uint32_t loops = 0;
 };
 
+bool ax_log();  // QILIN_AX_LOG (AXSetVoiceState's note)
+
 std::mutex g_mutex;
 bool g_initialised = false;
-uint32_t g_input_rate = kRate;        // the renderer's rate, as AXGetInputSamplesPerSec reports it
-constexpr uint32_t kRatioRate = 32000;  // what a voice's SRC ratio is against (start's note)
+uint32_t g_renderer_rate = 48000;  // the renderer the game asked for (its output; the mix is at kRate either way)
 uint32_t g_voice_base = 0;  // the AXVoice structures, in system memory
 std::array<Voice, kVoices> g_voices;
 std::vector<uint32_t> g_frame_callbacks;
@@ -223,7 +234,7 @@ void mix_frame(Bus& out, std::array<Bus, kAuxBuses>& aux) {
     for (uint32_t i = 0; i < kVoices; ++i) {
         Voice& v = g_voices[i];
         if (!v.acquired || !v.playing || !v.data) continue;
-        const double step = static_cast<double>(v.ratio) / 65536.0 * kRatioRate / kRate;
+        const double step = static_cast<double>(v.ratio) / 65536.0;  // input samples an output sample (both at kRate)
         const uint32_t step16 = static_cast<uint32_t>(std::lround(step * 65536.0));
         bool ended = false;
         for (uint32_t k = 0; k < kFrame; ++k) {
@@ -321,10 +332,27 @@ void ax_main(rt::Cpu& c, void*) {
             c.lr = 0;
             c.r[3] = g_final_data;
             rt::call(c, final_mix[device]);
-            if (device == 0)
+            if (device == 0) {
+                // QILIN_AX_LOG: how loud the mix was before the game's final-mix callback and
+                // how much it changed it, over five seconds (whether the game mixes its own sound there).
+                static double before = 0, change = 0;
+                static uint64_t frames = 0;
                 for (uint32_t ch = 0; ch < kFinalChannels; ++ch)
-                    for (uint32_t k = 0; k < kFrame; ++k)
-                        mixed[2 * k + ch] = static_cast<int32_t>(rt::peek32(samples + (ch * kFrame + k) * 4));
+                    for (uint32_t k = 0; k < kFrame; ++k) {
+                        const int32_t now = static_cast<int32_t>(rt::peek32(samples + (ch * kFrame + k) * 4));
+                        if (ax_log()) {
+                            before += double(mixed[2 * k + ch]) * mixed[2 * k + ch];
+                            change += double(now - mixed[2 * k + ch]) * (now - mixed[2 * k + ch]);
+                        }
+                        mixed[2 * k + ch] = now;
+                    }
+                if (ax_log() && ++frames % (5000 / 3) == 0) {
+                    const double n = double(frames) * kFrame * kFinalChannels;
+                    rt::log("AX: the final mix, five seconds: %.0f RMS from the voices, %.0f RMS added or changed by the game's callback",
+                            std::sqrt(before / n), std::sqrt(change / n));
+                    before = change = 0, frames = 0;
+                }
+            }
         }
         for (size_t k = 0; k < mixed.size(); ++k) pcm[k] = static_cast<int16_t>(std::clamp(mixed[k], -32768, 32767));
         if (g_sink) g_sink(pcm.data(), kFrame, kRate);
@@ -336,14 +364,9 @@ void ax_main(rt::Cpu& c, void*) {
 void start(rt::Cpu& c, uint32_t renderer) {
     const std::lock_guard g(g_mutex);
     if (g_initialised) return;
-    // A voice's rate (its SRC ratio) is against 32 kHz whichever renderer
-    // mixes: the game plays its 32,000 Hz music streams (the .bfstm files'
-    // headers) at a ratio of exactly 1.0 with the 48 kHz renderer. Against
-    // 48 kHz everything played half as fast again. (The renderer is the
-    // mix's own rate, 48 kHz here either way.)
-    // (AXGetInputSamplesPerSec still says the renderer's rate, which this
-    // game doesn't ask; not confirmed on a console.)
-    g_input_rate = renderer == 0 ? 32000 : 48000;
+    // The renderer (0: 32 kHz, 1: 48 kHz) is the output's rate; the voices
+    // and the game's callbacks run at kRate either way (kRate's note).
+    g_renderer_rate = renderer == 0 ? 32000 : 48000;
     g_voice_base = kernel::system_alloc(kVoiceSize * kVoices, 8);
     g_final_data = kernel::system_alloc(0x20 + kFinalChannels * kFrame * 4, 32);
     g_aux_data = kernel::system_alloc(0x20 + kFinalChannels * kFrame * 4, 32);
@@ -354,7 +377,7 @@ void start(rt::Cpu& c, uint32_t renderer) {
     }
     g_initialised = true;
     kernel::create_system_thread("AX", 0, kernel::kAffinityAny, ax_main, nullptr, 64 * 1024);
-    rt::log("AX: started (renderer %u Hz; voices' rates against %u Hz, mixed at 48 kHz in 3 ms frames)", g_input_rate, kRatioRate);
+    rt::log("AX: started (the game's renderer %u Hz; voices and callbacks at %u Hz in 3 ms frames of %u samples)", g_renderer_rate, kRate, kFrame);
     (void)c;
 }
 
@@ -365,8 +388,8 @@ void AXQuit(rt::Cpu&) {}
 void AXIsInit(rt::Cpu& c) { c.r[3] = g_initialised ? 1 : 0; }
 void AXInitProfile(rt::Cpu&) {}
 void AXGetSwapProfile(rt::Cpu& c) { c.r[3] = 0; }
-void AXGetInputSamplesPerFrame(rt::Cpu& c) { c.r[3] = g_input_rate * 3 / 1000; }
-void AXGetInputSamplesPerSec(rt::Cpu& c) { c.r[3] = g_input_rate; }
+void AXGetInputSamplesPerFrame(rt::Cpu& c) { c.r[3] = kFrame; }
+void AXGetInputSamplesPerSec(rt::Cpu& c) { c.r[3] = kRate; }
 void AXGetMaxVoices(rt::Cpu& c) { c.r[3] = kVoices; }
 void ok(rt::Cpu& c) { c.r[3] = kOk; }
 
@@ -447,10 +470,27 @@ void AXSetVoicePriority(rt::Cpu& c) {
     rt::poke32(c.r[3] + field::priority, c.r[4]);
 }
 
+// QILIN_AX_LOG=1: each voice started logged (its format, whether it is a
+// stream, its rate ratio, and the game's function that started it), the
+// first 600: what plays at which rate.
+bool ax_log() {
+    static const bool on = [] {
+        const char* e = std::getenv("QILIN_AX_LOG");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+
 // void AXSetVoiceState(AXVoice*, AXVoiceState): 0 stopped, 1 playing.
 void AXSetVoiceState(rt::Cpu& c) {
     const std::lock_guard g(g_mutex);
     Voice& v = voice_of(c, c.r[3], "AXSetVoiceState");
+    if (ax_log() && c.r[4] != 0 && !v.playing) {
+        static int logged = 0;
+        if (logged++ < 600)
+            rt::log("AX: voice %u starts: format %u%s, ratio %.4f, from %08X", (c.r[3] - g_voice_base) / kVoiceSize, v.format,
+                    v.stream ? " (stream)" : "", v.ratio / 65536.0, c.lr);
+    }
     v.playing = c.r[4] != 0;
     publish((c.r[3] - g_voice_base) / kVoiceSize);
 }
