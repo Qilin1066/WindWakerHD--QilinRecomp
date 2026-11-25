@@ -929,7 +929,7 @@ struct Renderer::Impl {
 
     // GX2CopyColorBufferToScanBuffer(buffer, target): scaled to the
     // picture's size (the console's copy scales too). target: TV 1, DRC 4.
-    void copy_to_scan(const gx2::Command& k, const gx2::Frame& f, uint32_t index, bool& tv_new, bool& drc_new) {
+    void copy_to_scan(const gx2::Command& k, const gx2::Frame& f, uint32_t index) {  // (tv_new, drc_new set)
         if (!k.has(0)) rt::fatal(nullptr, "renderer: GX2CopyColorBufferToScanBuffer with no colour buffer");
         const Surface s = buffer_of(&k.data[k.structs[0]]);
         Target& t = target(s, false);
@@ -1621,6 +1621,10 @@ struct Renderer::Impl {
         const std::vector<uint32_t> key(t.begin(), t.begin() + 0x74 / 4);  // the surface as described
         auto it = textures_.find(key);
         if (it != textures_.end() && it->second.stale) {
+            if (rewatch) {
+                rewatch = false;
+                note_writes();
+            }
             // Invalidated: read again only if its memory changed. With the
             // host tracking writes, a texture nothing was written under is
             // the same without hashing it (the game invalidates whole ranges
@@ -2664,6 +2668,7 @@ struct Renderer::Impl {
     uint32_t last_drc = ~0u;  // the GamePad picture's latest scan buffer
     bool made_tv = false;
     uint32_t made_index = 0;
+    uint64_t made_draws = 0;  // the last frame finished: its draws
     static constexpr size_t kOuts = 24;
 
     // An image pair to copy the pictures into: one neither queued nor shown.
@@ -2750,7 +2755,7 @@ struct Renderer::Impl {
         p.tv = {o.tv.image, o.tv.view, o.tv.width, o.tv.height, float(f.tv_width) / float(f.tv_height), f.tv_height};
         if (o.drc.image && o.drc.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) p.drc = {o.drc.image, o.drc.view, o.drc.width, o.drc.height, 854.0f / 480.0f, 480};
         p.frame = f.number;
-        p.draws = draws;
+        p.draws = made_draws;
         p.picture = o.picture = ++pictures_made;
         p.between = between;
         published = p;
@@ -2892,22 +2897,51 @@ struct Renderer::Impl {
         VkCommandBuffer copy = VK_NULL_HANDLE;
     } real;
     bool slot_busy = false;  // something submitted on the slot's fence since render_frame reset it
-    void wait_slot() {
-        if (!slot_busy) return;
-        check(vkWaitForFences(gpu.device, 1, &slot->done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    // The GPU done with what was submitted on the slot (the pictures
+    // between). Meanwhile (`serving`: in in_between) the next frame's parts
+    // are carried out as they come, into its own slot; the time they took
+    // is returned (ms).
+    bool serving = false;
+    double wait_slot() {
+        if (!slot_busy) return 0;
+        double served = 0;
+        if (serving) {
+            Slot* const s = slot;
+            const uint64_t n = frame;
+            // (Slices of about half a millisecond, so the next picture
+            // isn't held up long once the GPU is done.)
+            constexpr size_t kSlice = 1024;
+            for (;;) {
+                const VkResult r = vkWaitForFences(gpu.device, 1, &s->done, VK_TRUE, parts_left() ? 0 : 250'000);  // (a quarter of a millisecond)
+                if (r == VK_SUCCESS) break;
+                if (r != VK_TIMEOUT) check(r, "vkWaitForFences");
+                const auto t0 = Clock::now();
+                gx2::Frame p;
+                const bool more = gx2::next_part(p);
+                if (!more && !parts_left()) continue;
+                if (more) add_part(p);
+                run_parts(kSlice);
+                slot = s, cmd = s->cmd, frame = n;
+                served += ms_of(Clock::now() - t0);
+            }
+        } else {
+            check(vkWaitForFences(gpu.device, 1, &slot->done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        }
         check(vkResetFences(gpu.device, 1, &slot->done), "vkResetFences");
         slot_busy = false;
+        return served;
     }
     void note_ready() {
         ready.push_back(ms_of(Clock::now() - last_arrival));
         if (ready.size() > 30) ready.erase(ready.begin());
     }
     Clock::time_point real_at{};  // the refresh the frame itself fills (in_between), if one does
-    void submit_real(const gx2::Frame& f, bool blended) {
+    // (blended: the values blended over frame `cur`'s, to be put back.)
+    void submit_real(const gx2::Frame& f, bool blended, uint32_t cur = 0) {
         if (!real.waiting) return;
         real.waiting = false;
         wait_slot();
-        if (blended) plan.restore(iframes[inewest]);
+        if (blended) plan.restore(iframes[cur]);
         submit(slot->cmd, real.copy);
         slot_busy = true;
         if (real.out) {
@@ -2970,8 +3004,9 @@ struct Renderer::Impl {
         };
         // What the GPU can afford: a picture between costs its drawing and the
         // blend, and all of them must fit in the frame's interval beside the
-        // frame's own (its recording and drawing). Each shown for two
-        // refreshes (or more) if one each doesn't fit.
+        // frame's own (its recording and drawing; the next frame's parts are
+        // carried out while the GPU draws them: wait_slot). Each shown for
+        // two refreshes (or more) if one each doesn't fit.
         std::vector<Wanted> wanted_pictures;
         if (!istats.cut && !plan.empty()) {
             // (The frame's own drawing, after them, costs about as much as one.)
@@ -2987,6 +3022,7 @@ struct Renderer::Impl {
         real_at = istats.cut || plan.empty() ? Clock::time_point{} : frame_at;
         if (dumping && !istats.cut && !plan.empty()) wanted_pictures = {{ends_at, 0.25f}, {ends_at, 0.5f}, {ends_at, 0.75f}, {ends_at, 1.25f}};
         bool made_any = false;
+        serving = true;
         for (const Wanted& w : wanted_pictures) {
             if (gx2::frame_waiting() && !dumping) {  // the next frame first
                 ++dropped_between;
@@ -3004,8 +3040,8 @@ struct Renderer::Impl {
             // The GPU done with the last picture (its uploads are written over next).
             if (slot_busy) {
                 const auto waited = Clock::now();
-                wait_slot();
-                between_ms += 0.1 * (ms_of(Clock::now() - waited) - between_ms);
+                const double served = wait_slot();
+                between_ms += 0.1 * (ms_of(Clock::now() - waited) - served - between_ms);
                 if (first) note_ready();
                 first = false;
             }
@@ -3026,18 +3062,19 @@ struct Renderer::Impl {
         // done (if it's still the only one), for the lead.
         if (made_any && first) {
             const auto waited = Clock::now();
-            wait_slot();
-            between_ms += 0.1 * (ms_of(Clock::now() - waited) - between_ms);
+            const double served = wait_slot();
+            between_ms += 0.1 * (ms_of(Clock::now() - waited) - served - between_ms);
             note_ready();
         }
-        submit_real(f, made_any);
+        submit_real(f, made_any, cur);
+        serving = false;
         if (f.number % 300 == 0) {
             rt::log("renderer: interpolation: %llu pictures between frames in the last 300 (%llu not made in time), %llu cuts; each shown for %u "
-                    "refresh%s of %.2f ms; the game's frames %.1f ms apart; recording %.1f ms, the GPU %.1f ms a picture, the first on the screen "
+                    "refresh%s of %.2f ms; the game's frames %.1f ms apart; recording %.1f ms after the frame came (and %.1f before, as it was recorded), the GPU %.1f ms a picture, the first on the screen "
                     "%.1f ms after its frame came (delay %.0f%% of a frame), "
                     "the plan %.2f ms and each blend %.2f; the last frame: %zu of %zu draws matched, %zu vectors and %zu turns blended, %zu values held",
                     static_cast<unsigned long long>(made_between), static_cast<unsigned long long>(dropped_between),
-                    static_cast<unsigned long long>(cuts), every, every == 1 ? "" : "es", period, interval_ms, record_ms, between_ms, last_lead, delay * 100.0,
+                    static_cast<unsigned long long>(cuts), every, every == 1 ? "" : "es", period, interval_ms, record_ms, parts_ms, between_ms, last_lead, delay * 100.0,
                     planned, apply_ms, istats.matched, istats.draws, istats.vectors, istats.turned, istats.held);
             {
                 const std::lock_guard g(published_mutex);
@@ -3058,11 +3095,12 @@ struct Renderer::Impl {
             sum_frame += ms, max_frame = std::max(max_frame, ms), ++timed;
         }
         last_swap = start;
-        account = {};
         if (options.interpolate || wanted_interpolate()) arrive(start);
         render_frame(f);
         record_ms += 0.1 * (ms_of(Clock::now() - start) - record_ms);
+        parts_ms += 0.1 * (part_ms - parts_ms);
         if (interpolating && made_tv) in_between(f);  // (which submits the frame itself, after the pictures before it)
+        run_parts(SIZE_MAX);  // (the next frame's, any left by in_between)
         kept.in_use = false;
         frame_memory = nullptr;
         const double took = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -3081,8 +3119,98 @@ struct Renderer::Impl {
         }
     }
 
+    // A frame carried out as the game records it (part(), from gx2's parts
+    // before its swap): begun with its first part, finished by render()
+    // with the rest once it's handed over.
+    uint64_t live = 0;             // its number (0: none)
+    size_t live_done = 0;          // its commands carried out so far
+    std::deque<gx2::Frame> parts;  // kept until it's finished (their commands point into their words)
+    double part_ms = 0;            // this frame's parts' time (ms)
+    double parts_ms = 0;           // and its average
+    // The frame being carried out as the current one (slot, cmd, frame),
+    // after in_between carried out a part of the next one meanwhile.
+    void enter_live() {
+        slot = &slots[live % kSlots];
+        cmd = slot->cmd;
+        frame = live;
+    }
+    // The game's writes to textures' memory to be looked at again before a
+    // stale texture is used (note_writes): once for each part, as the game
+    // goes on writing while its frame is recorded. Every write before an
+    // invalidation in a part came before the part was taken.
+    bool rewatch = false;
+    bool tv_new = false, drc_new = false;  // the frame copied a picture to the television's, the GamePad's scan buffer
+
+    // A part, carried out now (but while in_between waits for the GPU, a
+    // slice at a time: wait_slot).
+    void part(gx2::Frame& p) {
+        add_part(p);
+        run_parts(SIZE_MAX);
+    }
+    void add_part(gx2::Frame& p) {
+        if (live != p.number) {
+            if (live)
+                rt::fatal(nullptr, "renderer: frame %llu's commands came before frame %llu's end", static_cast<unsigned long long>(p.number),
+                          static_cast<unsigned long long>(live));
+            begin_frame(p);
+            live = p.number, live_done = 0;
+            part_next = part_at = 0;
+        }
+        parts.push_back(std::move(p));
+    }
+    // The parts' commands not yet carried out (parts[part_next] from
+    // part_at on): up to `most` of them. Whether any are left.
+    size_t part_next = 0, part_at = 0;
+    bool parts_left() const { return live && part_next < parts.size(); }
+    bool run_parts(size_t most) {
+        if (!parts_left()) return false;
+        const Clock::time_point t0 = Clock::now();
+        enter_live();
+        // The game's memory as it is (not the frame before's kept copies, there while its pictures are made).
+        const gx2::FrameMemory* const was_memory = std::exchange(frame_memory, nullptr);
+        const bool was_kept = std::exchange(kept.in_use, false);
+        while (most && part_next < parts.size()) {
+            const gx2::Frame& q = parts[part_next];
+            if (part_at == 0 && part_next > 0) rewatch = true;  // (a part taken since the writes were looked at)
+            const size_t to = std::min(q.commands.size(), part_at + std::min(most, q.commands.size()));
+            run_commands(q, part_at, to);
+            live_done += to - part_at, most -= to - part_at;
+            part_at = to;
+            if (part_at == q.commands.size()) ++part_next, part_at = 0;
+        }
+        frame_memory = was_memory, kept.in_use = was_kept;
+        part_ms += ms_of(Clock::now() - t0);
+        return parts_left();
+    }
+
     void render_frame(const gx2::Frame& f) {
+        size_t from = 0;
+        if (live == f.number) {
+            run_parts(SIZE_MAX);
+            enter_live();
+            if (f.streamed != live_done)
+                rt::fatal(nullptr, "renderer: frame %llu: %zu of its commands carried out before its swap, %zu given", static_cast<unsigned long long>(f.number),
+                          live_done, f.streamed);
+            from = f.streamed;
+            rewatch = true;
+        } else {
+            if (live)
+                rt::fatal(nullptr, "renderer: frame %llu handed over while frame %llu was being carried out", static_cast<unsigned long long>(f.number),
+                          static_cast<unsigned long long>(live));
+            begin_frame(f);
+        }
+        run_commands(f, from, f.commands.size());
+        live = 0;
+        finish_frame(f);
+        parts.clear();
+        part_next = part_at = 0;
+    }
+
+    void begin_frame(const gx2::Frame& f) {
         const uint32_t index = static_cast<uint32_t>(f.number % kSlots);
+        account = {};
+        part_ms = 0;
+        rewatch = false;
         slot = &slots[index];
         frame = f.number;
         const Clock::time_point wait_start = Clock::now();
@@ -3157,9 +3285,15 @@ struct Renderer::Impl {
             }
         }
         draw_log.clear();
-        bool tv_new = false, drc_new = false;
+        tv_new = drc_new = false;
+    }
+
+    // Commands [from, to), into the frame begun.
+    void run_commands(const gx2::Frame& f, size_t from, size_t to) {
+        const uint32_t index = static_cast<uint32_t>(f.number % kSlots);
         const auto loop_start = std::chrono::steady_clock::now();
-        for (const gx2::Command& k : f.commands) {
+        for (size_t at = from; at < to; ++at) {
+            const gx2::Command& k = f.commands[at];
             const std::string_view name = k.name;
             const bool is_draw = name == "GX2DrawEx" || name == "GX2DrawIndexedEx";
             const auto command_start = timing && !is_draw ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -3181,7 +3315,7 @@ struct Renderer::Impl {
                     const Surface c = buffer_of(&k.data[k.structs[0]]);
                     draw_log += "scan copy " + std::to_string(k.r[1]) + " from " + std::to_string(c.image) + " " + std::to_string(c.width) + "x" + std::to_string(c.height) + "\n";
                 }
-                copy_to_scan(k, f, index, tv_new, drc_new);
+                copy_to_scan(k, f, index);
             } else if (name == "GX2CopySurface") {
                 copy_surface(k);
             } else if (name == "GX2DrawEx") {
@@ -3193,9 +3327,15 @@ struct Renderer::Impl {
             }
             if (timing && !is_draw) phase_ms[kOther] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - command_start).count();
         }
+        if (timing) phase_ms[kLoop] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - loop_start).count();
+    }
+
+    // The frame's end: its command buffer ended and submitted (or, with
+    // interpolation, kept for in_between).
+    void finish_frame(const gx2::Frame& f) {
+        const uint32_t index = static_cast<uint32_t>(f.number % kSlots);
         end_pass();
         const auto submit_start = std::chrono::steady_clock::now();
-        if (timing) phase_ms[kLoop] += std::chrono::duration<double, std::milli>(submit_start - loop_start).count();
         // The pictures made this frame, ready for the window; a picture not
         // copied to this frame stays as it was.
         for (auto* ring : {&tv, &drc}) {
@@ -3207,7 +3347,7 @@ struct Renderer::Impl {
         }
         check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
         if (drc_new) last_drc = index;
-        made_tv = tv_new, made_index = index;
+        made_tv = tv_new, made_index = index, made_draws = draws;
         slot_busy = false;
         if (interpolating && tv_new) {
             // Submitted after the pictures between it and the frame before
@@ -3394,6 +3534,8 @@ Renderer::~Renderer() {
 }
 
 void Renderer::render(const gx2::Frame& frame) { impl_->render(frame); }
+
+void Renderer::part(gx2::Frame& part) { impl_->part(part); }
 
 bool Renderer::capture(const gx2::Frame& frame) { return impl_->capture(frame); }
 

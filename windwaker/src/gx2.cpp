@@ -357,11 +357,31 @@ std::map<uint32_t, Recording> g_lists;  // display lists, by the buffer the game
 std::array<uint32_t, 3> g_open_list{};  // each core's buffer being recorded into (0: the frame)
 std::array<Recording*, 3> g_open_recording{};  // and its recording (map entries don't move)
 Recording g_frame;
+// The frame being recorded, given to the renderer in parts as it grows
+// (set_renderer's `part`): the commands and words given so far; whether
+// the renderer's thread has been told there's more (once a part's worth,
+// kPart commands, is waiting); and whether the frame is being handed over
+// (nothing given then: what's recorded meanwhile is the next frame's).
+// Under g_mutex.
+size_t g_streamed = 0, g_streamed_words = 0;
+bool g_stream_told = false, g_closing = false;
+constexpr size_t kPart = 2048;
+void (*g_part)(gx2::Frame&) = nullptr;
+void stream_tell();  // (below: the renderer's thread told a part is waiting, if one is)
 // Each command's data pointed into its frame's words (once they no longer move).
 void point_data(std::vector<Command>& commands, const std::vector<uint32_t>& words) {
     for (Command& k : commands) k.data = words.data() + k.data_at;
 }
 uint64_t g_frames = 0;
+// The frame being recorded's number, and its scan buffers' sizes and use (under g_mutex).
+void frame_header(gx2::Frame& f) {
+    f.number = g_frames + 1;
+    if (const auto d = tv_dims(g_tv.mode)) {
+        f.tv_width = d->w, f.tv_height = d->h;
+        if (g_tv_aspect > 0) f.tv_width = 2 * static_cast<uint32_t>(std::lround(d->h * g_tv_aspect / 2));
+    }
+    f.tv_enabled = g_tv.enabled, f.drc_enabled = g_drc.enabled;
+}
 kernel::Clock::time_point g_last_report{};
 
 // The core the calling guest thread runs on. Read without the kernel's
@@ -464,6 +484,7 @@ void record(rt::Cpu& c, const char* name, const RecordSpec& spec) {
     k.data_size = static_cast<uint32_t>(words.size());
     if (!words.empty()) t.words.insert(t.words.end(), words.begin(), words.end());  // (most calls copy nothing)
     t.commands.push_back(k);
+    if (&t == &g_frame) stream_tell();
 }
 
 constexpr uint32_t kColour = 0x9C, kDepth = 0xAC, kSurface = 0x74, kTexture = 0x9C, kSampler = 0x0C;
@@ -592,6 +613,7 @@ void GX2CallDisplayList(rt::Cpu& c) {
     } else {
         t.append(it->second);
     }
+    if (&t == &g_frame) stream_tell();
 }
 // void GX2GetCurrentDisplayList(void** list, uint32_t* bytes)
 void GX2GetCurrentDisplayList(rt::Cpu& c) {
@@ -935,17 +957,28 @@ struct GpuThread {
     std::condition_variable cv;
     std::optional<gx2::Frame> next;  // handed over, not started
     uint64_t handed = 0, released = 0, taken = 0;  // frames handed over, released (in order), and taken by run()
+    bool part_waiting = false;  // the frame being recorded has a part for the renderer (stream_tell)
     void run() {
         kernel::profile_host_thread("GPU");
         for (;;) {
             gx2::Frame f;
-            uint64_t number;
+            uint64_t number = 0;
+            bool part = false;
             {
                 std::unique_lock l(m);
-                cv.wait(l, [&] { return next.has_value(); });
-                f = std::move(*next);
-                next.reset();
-                number = ++taken;
+                cv.wait(l, [&] { return next.has_value() || part_waiting; });
+                if (next) {
+                    f = std::move(*next);
+                    next.reset();
+                    number = ++taken;
+                } else {
+                    part_waiting = false;
+                    part = true;
+                }
+            }
+            if (part) {  // nothing handed over: the frame being recorded, so far
+                if (take_part(f)) g_part(f);
+                continue;
             }
             // QILIN_SKIP_RENDER=1: frames not drawn, for timing the game's own code.
             static const bool skip = [] {
@@ -969,6 +1002,19 @@ struct GpuThread {
     void wait_idle() {
         std::unique_lock l(m);
         cv.wait(l, [&] { return !next && released >= handed; });
+    }
+    // The commands recorded since the last part, as a frame of their own.
+    static bool take_part(gx2::Frame& p) {
+        const std::lock_guard g(g_mutex);
+        g_stream_told = false;
+        if (!g_part || g_closing || g_frame.commands.size() == g_streamed) return false;
+        p.commands.assign(g_frame.commands.begin() + std::ptrdiff_t(g_streamed), g_frame.commands.end());
+        p.words.assign(g_frame.words.begin() + std::ptrdiff_t(g_streamed_words), g_frame.words.end());
+        for (Command& k : p.commands) k.data_at -= static_cast<uint32_t>(g_streamed_words);  // (a frame's words only grow)
+        point_data(p.commands, p.words);
+        frame_header(p);
+        g_streamed = g_frame.commands.size(), g_streamed_words = g_frame.words.size();
+        return true;
     }
     void hand_over(gx2::Frame&& f) {
         {
@@ -994,6 +1040,19 @@ GpuThread& gpu_thread() {
 
 void gpu_wait_idle() {
     if (g_renderer) gpu_thread().wait_idle();
+}
+
+// A part's worth recorded since the last: the renderer's thread told (once
+// until it takes it). Under g_mutex.
+void stream_tell() {
+    if (!g_part || g_stream_told || g_closing || g_frame.commands.size() - g_streamed < kPart) return;
+    g_stream_told = true;
+    GpuThread& t = gpu_thread();
+    {
+        const std::lock_guard l(t.m);
+        t.part_waiting = true;
+    }
+    t.cv.notify_all();
 }
 
 // QILIN_WATCH=address[,address...] (hex, guest): on Windows, the pages holding them are made read-only at each frame's end,
@@ -1224,12 +1283,10 @@ void end_frame() {
             g_frame = {};
             g_frame.commands.reserve(f.commands.size());
             g_frame.words.reserve(f.words.size());
-            f.number = g_frames + 1;
-            if (const auto d = tv_dims(g_tv.mode)) {
-                f.tv_width = d->w, f.tv_height = d->h;
-                if (g_tv_aspect > 0) f.tv_width = 2 * static_cast<uint32_t>(std::lround(d->h * g_tv_aspect / 2));
-            }
-            f.tv_enabled = g_tv.enabled, f.drc_enabled = g_drc.enabled;
+            frame_header(f);
+            f.streamed = std::exchange(g_streamed, 0);
+            g_streamed_words = 0;
+            g_closing = true;  // (until the frame is handed over)
         }
         // The core is free while the frame before is finished.
         const auto start = std::chrono::steady_clock::now();
@@ -1248,6 +1305,8 @@ void end_frame() {
     const std::lock_guard g(g_mutex);
     ++g_frames;
     g_frame.clear();
+    g_streamed = g_streamed_words = 0;
+    g_closing = g_stream_told = false;
 }
 
 #define GX2_RECORDED(X)                                                                                                  \
@@ -1339,8 +1398,26 @@ const uint8_t* FrameMemory::find(uint32_t address, uint32_t size) const { return
 
 void set_tv_aspect(float aspect) { g_tv_aspect = aspect; }
 
-void set_renderer(void (*render)(const Frame&), bool (*capture)(const Frame&)) {
-    g_capture = capture; g_renderer = render; }
+void set_renderer(void (*render)(const Frame&), bool (*capture)(const Frame&), void (*part)(Frame&)) {
+    static const bool streaming = [] {  // QILIN_NO_STREAM=1: each frame carried out only once handed over whole
+        const auto set = [](const char* name) {
+            const char* e = std::getenv(name);
+            return e && *e && *e != '0';
+        };
+        return !set("QILIN_NO_STREAM") && !set("QILIN_SKIP_RENDER");
+    }();
+    const std::lock_guard g(g_mutex);
+    g_capture = capture, g_renderer = render, g_part = streaming ? part : nullptr;
+}
+bool next_part(Frame& part) {
+    GpuThread& t = gpu_thread();
+    {
+        const std::lock_guard l(t.m);
+        if (!t.part_waiting) return false;
+        t.part_waiting = false;
+    }
+    return GpuThread::take_part(part);
+}
 bool frame_waiting() {
     GpuThread& t = gpu_thread();
     const std::lock_guard l(t.m);

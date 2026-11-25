@@ -61,6 +61,11 @@ struct Frame {
     uint32_t tv_width = 1280, tv_height = 720;
     bool tv_enabled = false, drc_enabled = false;
     FrameMemory memory;  // kept as it was recorded, when it could be
+    // How many of `commands` the renderer was given already, as parts
+    // (set_renderer's `part`), while the game recorded them: it carries out
+    // the rest. (A part is a Frame too: the commands recorded since the last
+    // part, their words, and the frame's number and sizes.)
+    size_t streamed = 0;
 };
 
 // Called with each frame at its swap (null: the clears' colours only, as
@@ -68,11 +73,23 @@ struct Frame {
 // `capture`, before it on the same thread: what the frame reads of the
 // game's memory kept, so GX2DrawDone needn't wait for the drawing (false:
 // it must, the frame writes the game's memory).
-void set_renderer(void (*render)(const Frame&), bool (*capture)(const Frame&));
+// `part` (or null), on the same thread, while the renderer has nothing
+// else to do: the frame being recorded so far, in parts, before its swap,
+// so most of a frame is carried out by the time it's handed over. The
+// game issues three quarters of a frame's commands some 11 ms before its
+// swap (calling its display lists). A part's memory is the game's own, as
+// it is then: on the console the GPU may read what a command uses as soon
+// as it's issued, so the game leaves that alone until GX2DrawDone.
+void set_renderer(void (*render)(const Frame&), bool (*capture)(const Frame&), void (*part)(Frame&) = nullptr);
 
 // Whether the program has handed the renderer's thread another frame it
 // hasn't started on (the renderer stops making pictures between frames for it).
 bool frame_waiting();
+
+// On the renderer's thread, while it waits for the GPU (making pictures
+// between frames): the frame being recorded's next part, if a part's worth
+// is waiting (false if not, or without parts), for it to carry out then.
+bool next_part(Frame& part);
 
 // The television picture's aspect ratio, when the game is told it is wider
 // than 16:9 (widescreen.cpp): each frame's tv_width is then its height times
