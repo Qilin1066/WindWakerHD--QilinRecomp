@@ -922,7 +922,7 @@ int cmd_shaders(const Args& a) {
     }
     if (modules.empty()) throw Failure{std::format("{}: no shaders found", a.input)};
 
-    // Chunks of up to 16 MB, in the order found; each compressed on its own thread.
+    // Chunks of up to 1 MB (shader_blob.hpp), in the order found; compressed on every thread.
     std::vector<shader_blob::Entry> entries;
     std::vector<std::vector<uint8_t>> raw(1);
     for (const auto& [key, words] : modules) {

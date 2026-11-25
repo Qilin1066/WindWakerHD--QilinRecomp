@@ -363,6 +363,14 @@ struct Renderer::Impl {
     }
     std::string draw_log;
     uint64_t draws = 0, skipped = 0, texture_loads = 0;
+    // A slow frame's account (logged in render): what it made, and how long that took.
+    struct Made {
+        unsigned pipelines = 0, shaders = 0, textures = 0;
+        double pipeline_ms = 0, shader_ms = 0, texture_ms = 0, cache_ms = 0;
+    } account;
+    static double ms_since(std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    }
     // QILIN_DUMP_PIXEL=x,y[;x,y...] (with the frame dump): which draws reach those pixels of
     // their targets (in the console's pixels). Each draw is drawn once more first for each
     // pixel, scissored to it, inside an occlusion query (so a blended draw blends twice there).
@@ -395,6 +403,12 @@ struct Renderer::Impl {
     size_t saved_pipelines = 0;
     std::chrono::steady_clock::time_point saved_at = std::chrono::steady_clock::now();
     void save_cache() {
+        const auto t0 = std::chrono::steady_clock::now();
+        struct Timed {
+            double& ms;
+            std::chrono::steady_clock::time_point t;
+            ~Timed() { ms += ms_since(t); }
+        } saving{account.cache_ms, t0};
         saved_pipelines = pipelines.size();
         saved_at = std::chrono::steady_clock::now();
         size_t size = 0;
@@ -1030,7 +1044,9 @@ struct Renderer::Impl {
         auto it = modules.find(key);
         if (it == modules.end()) {
             std::string error;
+            const auto t0 = std::chrono::steady_clock::now();
             auto words = shaders->find(key, error);
+            account.shader_ms += ms_since(t0), ++account.shaders;
             if (!words)
                 rt::fatal(nullptr, "renderer: the game uses a %s shader the build didn't translate (%016llx)%s%s", pixel ? "pixel" : "vertex",
                           static_cast<unsigned long long>(key), error.empty() ? "" : ": ", error.c_str());
@@ -1241,10 +1257,12 @@ struct Renderer::Impl {
         gp.pDynamicState = &dy;
         gp.layout = layout_;
         VkPipeline p = VK_NULL_HANDLE;
-        const VkResult made = vkCreateGraphicsPipelines(gpu.device, cache, 1, &gp, nullptr, &p);
+        const auto t0 = std::chrono::steady_clock::now();
+        const VkResult made_it = vkCreateGraphicsPipelines(gpu.device, cache, 1, &gp, nullptr, &p);
+        account.pipeline_ms += ms_since(t0), ++account.pipelines;
         vkDestroyShaderModule(gpu.device, vs, nullptr);
         vkDestroyShaderModule(gpu.device, ps, nullptr);
-        if (made != VK_SUCCESS) {
+        if (made_it != VK_SUCCESS) {
             // The driver couldn't compile this pair (NVIDIA's compiler has
             // refused one the validator and lavapipe accept): said loudly,
             // with the two modules written beside the pipeline cache for a
@@ -1263,7 +1281,7 @@ struct Renderer::Impl {
             write(ps_words, ".ps.spv");
             rt::log("renderer: the GPU's driver couldn't make the pipeline for vertex shader %016llx and pixel shader %016llx "
                     "(VkResult %d): its draws are skipped; the shaders are in %s (send them with a bug report)",
-                    static_cast<unsigned long long>(vsm.key), static_cast<unsigned long long>(psm.key), static_cast<int>(made),
+                    static_cast<unsigned long long>(vsm.key), static_cast<unsigned long long>(psm.key), static_cast<int>(made_it),
                     (dir / (stem + ".*.spv")).string().c_str());
         }
         pipelines.emplace(std::move(key), p);
@@ -1543,6 +1561,7 @@ struct Renderer::Impl {
             const auto f = texture::format_of(s.format, gpu.bc_textures && !force_decode);
             if (!f) rt::fatal(nullptr, "renderer: a texture of GX2 format %03X, which isn't handled yet", s.format);
             if (f->decode) note("BC textures decoded on the CPU (the GPU has no textureCompressionBC)");
+            const auto t0 = std::chrono::steady_clock::now();
             Texture x;
             x.format = f->vk;
             x.levels = s.levels;
@@ -1585,6 +1604,7 @@ struct Renderer::Impl {
             it = textures_.emplace(key, std::move(x)).first;
             ++textures_version;
             ++texture_loads;
+            account.texture_ms += ms_since(t0), ++account.textures;
         }
         Texture& x = it->second;
         if (format) *format = x.format;
@@ -2502,15 +2522,24 @@ struct Renderer::Impl {
 
     void render(const gx2::Frame& f) {
         const Clock::time_point start = Clock::now();
+        double since = 0;  // since the last frame came
         if (last_swap != Clock::time_point{}) {
-            const double ms = std::chrono::duration<double, std::milli>(start - last_swap).count();
+            const double ms = since = std::chrono::duration<double, std::milli>(start - last_swap).count();
             sum_frame += ms, max_frame = std::max(max_frame, ms), ++timed;
         }
         last_swap = start;
+        account = {};
         render_frame(f);
         kept.in_use = false;
         frame_memory = nullptr;
-        sum_render += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        const double took = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        sum_render += took;
+        // A frame that took the renderer long: what it made (the hitches in play).
+        if (took > 50.0 || since > 60.0)
+            rt::log("renderer: frame %llu came %.0f ms after the last, took %.0f ms: %u pipelines made in %.0f ms, %u shaders read in %.0f ms, %u textures in %.0f ms, "
+                    "the pipeline cache saved in %.0f ms",
+                    static_cast<unsigned long long>(f.number), since, took, account.pipelines, account.pipeline_ms, account.shaders, account.shader_ms, account.textures,
+                    account.texture_ms, account.cache_ms);
         if (f.number % 300 == 1 && timed) {
             rt::log("renderer: frames %.1f ms on average (%.0f fps; the slowest %.1f ms): the renderer %.1f ms of it on the CPU, "
                     "%.1f ms of that waiting for the GPU; the rest is the game's own code",
