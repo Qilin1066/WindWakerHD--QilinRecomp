@@ -61,7 +61,10 @@ CFLAGS = [
     "-ffreestanding", "-fno-builtin", "-fno-pic", "-fno-stack-protector",
     "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
     "-ffunction-sections", "-fdata-sections", "-Wall", "-Werror",
-    "-ffile-prefix-map=" + HERE + "=.",
+    # The sources' folder and its separator mapped to nothing: the programs
+    # carry their bare file names (__FILE__), the same built on Windows as
+    # on Linux (mapped to ".", Windows kept ".\\").
+    "-ffile-prefix-map=" + HERE + os.sep + "=",
 ]
 
 SHT_NULL, SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB, SHT_RELA, SHT_NOBITS = 0, 1, 2, 3, 4, 8

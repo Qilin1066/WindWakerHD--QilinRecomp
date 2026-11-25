@@ -39,7 +39,7 @@ void AXUserEnd(void);
 static volatile uint32_t frames;
 static void on_frame(void) { ++frames; }
 
-static int16_t pcm[4800]; /* 0.1 s at 48 kHz */
+static int16_t pcm[4800]; /* 0.15 s at 32 kHz, AX's input rate */
 static uint8_t adpcm[8 * 100]; /* 100 frames of 14 samples */
 
 static uint32_t state_of(AXVoice *v) { return ((volatile uint32_t *)v)[1]; }
@@ -49,7 +49,7 @@ void qilin_test(void) {
     for (int i = 0; i < 100; ++i) adpcm[8 * i] = 0x00; /* predictor 0, scale 0: silence */
 
     AXInit();
-    CHECK_EQ(AXGetInputSamplesPerSec(), 48000);
+    CHECK_EQ(AXGetInputSamplesPerSec(), 32000); /* AX's input rate, whichever renderer */
     CHECK_EQ(AXRegisterAppFrameCallback(on_frame), 0);
 
     AXVoice *a = AXAcquireVoiceEx(10, 0, 0), *b = AXAcquireVoiceEx(10, 0, 0);
@@ -88,7 +88,7 @@ void qilin_test(void) {
     AXGetVoiceOffsets(a, &now);
     CHECK(now.currentOffset >= 4799);
     CHECK_EQ(state_of(b), 1);           /* still going round */
-    CHECK(AXGetVoiceLoopCount(b) >= 1); /* 1,400 samples a lap at 48 kHz: about 6 in 200 ms */
+    CHECK(AXGetVoiceLoopCount(b) >= 1); /* 1,400 samples a lap at 32 kHz: about 4 in 200 ms */
     const uint32_t at = AXGetVoiceCurrentOffsetEx(b, adpcm);
     CHECK(at >= 18 && at < 1600 && at % 16 >= 2);
 
