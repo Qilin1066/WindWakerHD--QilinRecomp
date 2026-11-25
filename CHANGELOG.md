@@ -20,6 +20,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Overridable lifted functions (`rt::override_function`, `rt::call_original`); `QILIN_WATCH` (which lifted functions write some addresses), `QILIN_PROFILE_THREAD`; the profiler samples the renderer's thread and names modules outside the executable; automated runs off the screens with scripted input (`QILIN_TEST_WINDOW`, `QILIN_INPUT_SCRIPT`), and frames dumped at given seconds of a run (`QILIN_DUMP_SECONDS`).
 
 ### Changed
+- README rewritten to the layout shared by the QilinRecomp projects: what works and how to build and play it, without the development history.
 - **Ambient occlusion is off**: the game's own left a dark rim on the ground round Link's arms and legs. The sun's shadows are as they were (`docs/graphics.md`).
 - Matrix products and the inverse (the SDK's and two of the game's own, the most called of its larger maths functions) and the game's Yaz0 decoder run as native code giving the lifted code's results bit for bit (`QILIN_NATIVE_MATH=check` compares them; `=0` turns them off). Each Cafe OS call checks for a thread switch once, not twice; indirect calls skip a forwarding function.
 - **The Windows build uses Clang** (zig's, from Python's `ziglang` package, installed for you with pip), in `build-clang`: the game's own code runs about a third faster than with Visual Studio's compiler. `-Msvc`, or no Python, keeps Visual Studio's (in `build-game`).
