@@ -1380,6 +1380,14 @@ void Display::set_fullscreen(bool on) {
 }
 const std::string& Display::mode_note() const { return impl_->mode_note; }
 
+double Display::refresh_hz() const {
+    if (!impl_->window) return 0;
+    const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(impl_->window));
+    if (!m) return 0;
+    return m->refresh_rate_numerator && m->refresh_rate_denominator ? double(m->refresh_rate_numerator) / double(m->refresh_rate_denominator)
+                                                                    : double(m->refresh_rate);
+}
+
 std::vector<std::string> Display::monitors() const {
     std::vector<std::string> out;
     if (!impl_->window) return out;

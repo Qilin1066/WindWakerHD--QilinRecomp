@@ -7,6 +7,7 @@
 // the design and what's carried out so far.
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -37,6 +38,7 @@ public:
         float light = 1.0f;       // the light and ambient-occlusion buffers', times `scale`
         float lod_bias = 0.0f;    // added to the game's compressed textures' LOD bias
         float bloom = 1.0f;       // the bloom's strength, times the game's
+        bool interpolate = false;  // pictures between the game's frames, one a refresh (docs/graphics.md)
         bool operator==(const Options&) const = default;
     };
     void set_options(const Options& o);
@@ -64,8 +66,18 @@ public:
         qilin::host::Display::Drawn tv, drc;
         uint64_t frame = 0;
         uint64_t draws = 0;  // draws carried out in it
+        uint64_t picture = 0;  // which picture: one a frame, or with interpolation more (0 before the first)
+        float between = 1.0f;  // how far it is from the frame before to `frame` (1: the frame itself)
     };
     Pictures latest() const;
+    // The picture to show at the refresh at `when`: the latest of those due
+    // by then (with interpolation each picture is due at a refresh; without,
+    // as soon as it's made). Pictures older than it are let go.
+    Pictures due(std::chrono::steady_clock::time_point when);
+
+    // The display's refreshes, for interpolation's timing: when one happened
+    // (a present just returned) and how far apart they are.
+    void set_refresh(std::chrono::steady_clock::time_point at, double period_ms);
 
 private:
     struct Impl;

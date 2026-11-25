@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -215,6 +216,11 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     }
     const host::Display::Frame tv{1, 1, tv_pixel, tv_aspect, 1080}, pad{1, 1, pad_pixel, 854.0f / 480.0f, 480};
     uint64_t shown_swap = ~uint64_t{0};
+    uint64_t shown_picture = ~uint64_t{0};
+    // The display's refreshes, for frame interpolation's timing: a present
+    // returns just after one (it waits for the picture before to be shown).
+    auto presented_at = std::chrono::steady_clock::now();
+    std::deque<double> refresh_intervals;
     using windwaker::GamePadScreen;
     bool pad_in_front = false;  // swapped: the GamePad's picture fills the window
     bool tab_was_down = false;
@@ -337,6 +343,7 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             opts.light = float(settings.light_resolution) / 100.0f;
             opts.lod_bias = float(settings.lod_bias) / 4.0f;
             opts.bloom = float(settings.bloom) / 100.0f;
+            opts.interpolate = settings.interpolate && settings.vsync;  // its pictures are timed to the refreshes
             renderer.set_options(opts);
             menu.set_running_scale(unsigned(std::lround(opts.scale * 100.0f)));
             // FSR's sharpness: 100% is RCAS's most (0 stops off), 0% two stops off.
@@ -346,10 +353,26 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         if (rumble != rumbling) display.rumble(rumbling = rumble);
         display.set_inset(screen == GamePadScreen::inset ? float(settings.gamepad_size) / 100.0f : 0.0f);
         const int now = int(screen) * 2 + (pad_in_front ? 1 : 0);
-        const windwaker::Renderer::Pictures pics = renderer.latest();
-        if (pics.tv.image && (now != shown || pics.frame != shown_swap)) {
+        // The picture for the next refresh: with interpolation, the one due
+        // then (a present now is shown at the next refresh); without, the latest.
+        // A refresh's length: as the presents come (with vsync each loop is one
+        // refresh), the median of the last 31; the screen's mode's until then.
+        double period_ms;
+        {
+            const double refresh_hz = display.refresh_hz();
+            period_ms = refresh_hz > 20 ? 1000.0 / refresh_hz : 1000.0 / 60.0;
+            if (refresh_intervals.size() >= 15) {
+                std::vector<double> sorted(refresh_intervals.begin(), refresh_intervals.end());
+                std::nth_element(sorted.begin(), sorted.begin() + std::ptrdiff_t(sorted.size() / 2), sorted.end());
+                period_ms = sorted[sorted.size() / 2];
+            }
+        }
+        const windwaker::Renderer::Pictures pics =
+            renderer.due(presented_at + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double, std::milli>(1.5 * period_ms)));
+        if (pics.tv.image && (now != shown || pics.picture != shown_picture)) {
             // The pictures the renderer made (the GamePad's, once it has one).
             shown_swap = pics.frame;
+            shown_picture = pics.picture;
             if (pad_in_front && pics.drc.image) display.present_image(pics.drc.image, pics.drc.view, pics.drc.width, pics.drc.height, pics.drc.aspect, pics.drc.lines);
             else if (screen == GamePadScreen::inset && pics.drc.image) display.present_images(pics.tv, pics.drc);
             else display.present_image(pics.tv.image, pics.tv.view, pics.tv.width, pics.tv.height, pics.tv.aspect, pics.tv.lines);
@@ -367,6 +390,16 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             if (menu.is_open()) display.pause_frame_times();  // the game is paused under it
             display.present_again();
         }
+        {
+            const auto t = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t - presented_at).count();
+            if (settings.vsync && ms > 2 && ms < 60) {
+                refresh_intervals.push_back(ms);
+                if (refresh_intervals.size() > 31) refresh_intervals.pop_front();
+            }
+            presented_at = t;
+        }
+        renderer.set_refresh(presented_at, period_ms);
         if (!settings.vsync) std::this_thread::sleep_for(std::chrono::milliseconds(4));
         {  // every 5 seconds: the pictures shown a second, as F3 has them
             static auto last_log = std::chrono::steady_clock::now();

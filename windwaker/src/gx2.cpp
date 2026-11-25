@@ -1341,6 +1341,11 @@ void set_tv_aspect(float aspect) { g_tv_aspect = aspect; }
 
 void set_renderer(void (*render)(const Frame&), bool (*capture)(const Frame&)) {
     g_capture = capture; g_renderer = render; }
+bool frame_waiting() {
+    GpuThread& t = gpu_thread();
+    const std::lock_guard l(t.m);
+    return t.next.has_value();
+}
 std::vector<uint8_t> fetch_streams(uint32_t fetch_shader) {
     const std::lock_guard g(g_mutex);
     const auto it = g_fetch.find(fetch_shader);

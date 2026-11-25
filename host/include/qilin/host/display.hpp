@@ -141,6 +141,8 @@ public:
     // Fullscreen's mode, when it isn't the desktop's (or why it couldn't be
     // even): for the log. Empty otherwise.
     const std::string& mode_note() const;
+    // The refresh rate of the screen the window is on, in Hz (0 headless, or not known).
+    double refresh_hz() const;
     // Since the last call: frames presented and the time spent waiting to
     // present them (for the previous one to reach the screen, and for a
     // swapchain image): with vsync, mostly the wait for the display.

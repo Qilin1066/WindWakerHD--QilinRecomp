@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -20,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "interpolate.hpp"
 #include "qilin/rt/system.hpp"
 #include "shader_abi.hpp"
 #include "shader_blob.hpp"
@@ -124,6 +126,7 @@ struct Stage {
     std::array<uint32_t, 1024> consts{};  // the constant file: 256 vec4s, values
     uint64_t consts_frame = ~0ull;        // the frame they were last uploaded in, and where
     VkDeviceAddress consts_at = 0;
+    int32_t consts_region = -1;  // its upload's, with interpolation (interpolate.hpp)
     bool consts_dirty = true;
     std::array<std::pair<uint32_t, uint32_t>, 16> blocks{};  // uniform blocks: address, size
     std::array<Words, 18> textures;
@@ -208,6 +211,8 @@ struct Renderer::Impl {
     struct Slot {
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
+        std::vector<VkCommandBuffer> copies;  // with interpolation: each picture's copy out of the scan buffers
+        size_t copies_used = 0;
         VkFence done = VK_NULL_HANDLE;
         VkDescriptorPool descriptors = VK_NULL_HANDLE;
         std::vector<Block> blocks;
@@ -366,6 +371,7 @@ struct Renderer::Impl {
 
     mutable std::mutex published_mutex;
     Pictures published;
+    Pictures shown;  // the last Renderer::due gave
 
     std::set<std::string> noted;  // things not carried out yet, logged once each
     bool logging = false;         // the dumped frame: each draw described in draw_log
@@ -644,6 +650,7 @@ struct Renderer::Impl {
         const Upload u = upload(padded);
         std::memset(u.p, 0, padded);
         std::memcpy(u.p, from, size);
+        if (interpolating) word_regions[key] = iframe().add(from, size, u.p);
         return uploaded_words[key] = u.address;
     }
 
@@ -883,6 +890,15 @@ struct Renderer::Impl {
     // format; made or remade as needed, and ready to be copied into.
     Picture& picture(std::array<Picture, kSlots>& ring, uint32_t index, uint32_t w, uint32_t h, VkFormat f) {
         Picture& p = ring[index];
+        make_picture(p, w, h, f);
+        if (p.layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+            layout(p.image, VK_IMAGE_ASPECT_COLOR_BIT, p.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            p.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        }
+        return p;
+    }
+    // A picture's image of this size and format (made again if it was another).
+    void make_picture(Picture& p, uint32_t w, uint32_t h, VkFormat f) {
         if (p.image && (p.width != w || p.height != h || p.format != f)) {
             vkDestroyImageView(gpu.device, p.view, nullptr);
             vkDestroyImage(gpu.device, p.image, nullptr);
@@ -909,11 +925,6 @@ struct Renderer::Impl {
             check(vkCreateImageView(gpu.device, &vci, nullptr, &p.view), "vkCreateImageView");
             p.width = w, p.height = h, p.format = f;
         }
-        if (p.layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
-            layout(p.image, VK_IMAGE_ASPECT_COLOR_BIT, p.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            p.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        }
-        return p;
     }
 
     // GX2CopyColorBufferToScanBuffer(buffer, target): scaled to the
@@ -1364,12 +1375,15 @@ struct Renderer::Impl {
     struct Units {
         uint32_t cubes = 0, volumes = 0, targets = 0;
     };
-    VkDeviceAddress record(Stage& sg, bool pixel, const Units& units) {
+    // `roles` (with interpolation): the regions it read, the constant file's then each block's.
+    VkDeviceAddress record(Stage& sg, bool pixel, const Units& units, int32_t* roles) {
         if (sg.consts_frame != frame || sg.consts_dirty) {
             const Upload u = upload(sizeof sg.consts);
             std::memcpy(u.p, sg.consts.data(), sizeof sg.consts);
             sg.consts_at = u.address, sg.consts_frame = frame, sg.consts_dirty = false;
+            sg.consts_region = interpolating ? iframe().add(sg.consts.data(), sizeof sg.consts, u.p) : -1;
         }
+        roles[0] = sg.consts_region;
         uint32_t inputs = 0;
         abi::Interface f;
         if (!pixel) {
@@ -1389,6 +1403,8 @@ struct Renderer::Impl {
         for (uint32_t b = 0; b < 16; ++b) {
             const auto [address, size] = sg.blocks[b];
             const VkDeviceAddress at = address && size ? guest_words(address, size) : zeros;
+            if (interpolating && address && size)
+                if (const auto it = word_regions.find({address, size}); it != word_regions.end()) roles[1 + b] = it->second;
             w[abi::kBanks + 2 * b] = uint32_t(at), w[abi::kBanks + 2 * b + 1] = uint32_t(at >> 32);
             w[abi::kBankSizes + b] = address && size ? std::max<uint32_t>((size + 15) / 16, 1) : 1;
         }
@@ -1426,9 +1442,11 @@ struct Renderer::Impl {
             constexpr uint64_t kOcclusionPs = 0xc65414e63de7f95cull;
             if (draw_ps == kOcclusionPs) {
                 const Upload c = upload(sizeof sg.consts);
-                std::memcpy(c.p, sg.consts.data(), sizeof sg.consts);
-                std::memset(c.p + 5 * sizeof(uint32_t), 0, sizeof(uint32_t));  // C1.y: 0.0f
+                std::array<uint32_t, 1024> off = sg.consts;
+                off[5] = 0;  // C1.y: 0.0f
+                std::memcpy(c.p, off.data(), sizeof off);
                 w[abi::kConstFile] = uint32_t(c.address), w[abi::kConstFile + 1] = uint32_t(c.address >> 32);
+                roles[0] = interpolating ? iframe().add(off.data(), sizeof off, c.p) : -1;
             }
             w[abi::kFlags] = (r.sx_alpha_test_control & 7) | ((r.sx_alpha_test_control >> 3) & 1 ? abi::kFlagAlphaTest : 0);
             w[abi::kAlphaRef] = r.sx_alpha_ref;
@@ -2131,7 +2149,9 @@ struct Renderer::Impl {
         const VkDescriptorSet sets[2] = {textures(st->vs, vs_units), textures(st->ps, ps_units)};
         lap(kTextures);
         draw_ps = ps.key;
-        const VkDeviceAddress records[2] = {record(st->vs, false, vs_units), record(st->ps, true, ps_units)};
+        interp::Draw seen;  // what it read, with interpolation
+        const VkDeviceAddress records[2] = {record(st->vs, false, vs_units, &seen.region[interp::role_consts(false)]),
+                                            record(st->ps, true, ps_units, &seen.region[interp::role_consts(true)])};
         lap(kRecords);
         // Begin rendering, unless what's under way has these attachments.
         if (!pass.active || pass.colour != views || pass.depth != depth_view || pass.width != width || pass.height != height) {
@@ -2167,6 +2187,24 @@ struct Renderer::Impl {
         if (p != bound) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
             bound = p;
+        }
+        if (interpolating) {
+            // The same draw in the next frame: its shaders, what it draws, where to.
+            uint64_t h = 0xCBF29CE484222325ull;
+            for (const uint64_t v : {vs.key, ps.key, uint64_t(mode) << 32 | count, uint64_t(instances) << 1 | uint64_t(indexed),
+                                     uint64_t(width) << 32 | height, uint64_t(views.size()) << 1 | uint64_t(depth_view != VK_NULL_HANDLE)})
+                h = (h ^ v) * 0x100000001B3ull;
+            for (const VkImageView v : views) h = (h ^ uint64_t(reinterpret_cast<uintptr_t>(v))) * 0x100000001B3ull;
+            seen.key = h;
+            // Where it is, roughly: its first transform's translation (a 3x4's rows' w).
+            for (const int role : {interp::role_block(false, 0), interp::role_block(false, 1), interp::role_consts(false)}) {
+                const int32_t g = seen.region[size_t(role)];
+                if (g < 0 || iframe().regions[size_t(g)].size < 48) continue;
+                const float* x = iframe().floats(g);
+                seen.print[0] = x[3], seen.print[1] = x[7], seen.print[2] = x[11];
+                break;
+            }
+            iframe().draws.push_back(seen);
         }
         lap(kBegin);
         // Dynamic state. GX2's viewport has y down from the top with clip
@@ -2588,6 +2626,336 @@ struct Renderer::Impl {
         return safe;
     }
 
+    // ------------------------------------------------------------ frame interpolation
+
+    // What each draw read, for blending (interpolate.hpp): this frame's, the
+    // one before's and the one before that's, by turns; the frame numbers
+    // they hold (0: none, or made without interpolation).
+    bool interpolating = false;
+    std::array<interp::Frame, 3> iframes;
+    std::array<uint64_t, 3> inumber{};
+    uint32_t inewest = 0;
+    interp::Frame& iframe() { return iframes[inewest]; }
+    std::map<std::pair<uint32_t, uint32_t>, int32_t> word_regions;  // this frame's uniform blocks' regions
+    interp::Plan plan;
+    interp::Stats istats;
+    bool wanted_interpolate() {
+        const std::lock_guard g(options_mutex);
+        return wanted.interpolate;
+    }
+
+    // The pictures shown, with interpolation: each copied out of the scan
+    // buffers into images of its own (Out), queued with when it's due, and
+    // let go once a later one is (Renderer::due).
+    struct Out {
+        Picture tv, drc;
+        uint64_t picture = 0;  // the last picture made in it
+    };
+    std::deque<Out> outs;  // (a deque: Out& stay put as it grows)
+    struct Queued {
+        Pictures pics;
+        Clock::time_point due;
+    };
+    std::deque<Queued> queue;  // oldest first; the first the one shown (under published_mutex)
+    uint64_t pictures_made = 0, picture_shown = 0;
+    uint64_t refreshes = 0, repeats = 0, skipped_pictures = 0;  // Renderer::due's calls, those showing the picture again, pictures never shown
+    uint32_t last_drc = ~0u;  // the GamePad picture's latest scan buffer
+    bool made_tv = false;
+    uint32_t made_index = 0;
+    static constexpr size_t kOuts = 24;
+
+    // An image pair to copy the pictures into: one neither queued nor shown.
+    Out* take_out(uint32_t index) {
+        uint64_t oldest_kept;
+        {
+            const std::lock_guard g(published_mutex);
+            oldest_kept = queue.empty() ? picture_shown : std::min(queue.front().pics.picture, picture_shown);
+        }
+        Out* o = nullptr;
+        for (Out& x : outs)
+            if (x.picture < oldest_kept || !x.picture) {
+                o = &x;
+                break;
+            }
+        if (!o) {
+            if (outs.size() >= kOuts) return nullptr;
+            o = &outs.emplace_back();
+        }
+        o->picture = ~0ull >> 1;  // taken (until published)
+        const Picture& t = tv[index];
+        make_picture(o->tv, t.width, t.height, t.format);
+        if (last_drc < kSlots && drc[last_drc].image) {
+            const Picture& d = drc[last_drc];
+            make_picture(o->drc, d.width, d.height, d.format);
+        }
+        return o;
+    }
+    // The commands copying this frame's scan buffers into o's images.
+    VkCommandBuffer copy_out(Out& o, uint32_t index) {
+        if (slot->copies_used == slot->copies.size()) {
+            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            ai.commandPool = slot->pool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ai.commandBufferCount = 1;
+            VkCommandBuffer c;
+            check(vkAllocateCommandBuffers(gpu.device, &ai, &c), "vkAllocateCommandBuffers");
+            slot->copies.push_back(c);
+        }
+        const VkCommandBuffer c = slot->copies[slot->copies_used++];
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(c, &bi), "vkBeginCommandBuffer");
+        const VkCommandBuffer frame_cmd = std::exchange(cmd, c);  // layout() records into cmd
+        auto copy = [&](const Picture& from, Picture& to) {
+            layout(to.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkImageCopy2 r{VK_STRUCTURE_TYPE_IMAGE_COPY_2};
+            r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.extent = {to.width, to.height, 1};
+            VkCopyImageInfo2 ci{VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2};
+            ci.srcImage = from.image, ci.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ci.dstImage = to.image, ci.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            ci.regionCount = 1, ci.pRegions = &r;
+            vkCmdCopyImage2(cmd, &ci);
+            layout(to.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            to.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        };
+        copy(tv[index], o.tv);
+        if (o.drc.image && last_drc < kSlots && drc[last_drc].layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) copy(drc[last_drc], o.drc);
+        cmd = frame_cmd;
+        check(vkEndCommandBuffer(c), "vkEndCommandBuffer");
+        return c;
+    }
+    void submit(VkCommandBuffer frame_cmd, VkCommandBuffer copy) {
+        VkCommandBufferSubmitInfo cbi[2]{{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
+        cbi[0].commandBuffer = frame_cmd, cbi[1].commandBuffer = copy;
+        VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        si.commandBufferInfoCount = copy ? 2 : 1;
+        si.pCommandBufferInfos = cbi;
+        const std::lock_guard q(host::queue_mutex());
+        check(vkQueueSubmit2(gpu.queue, 1, &si, slot->done), "vkQueueSubmit2");
+    }
+    void publish(Out& o, const gx2::Frame& f, float between, Clock::time_point due) {
+        const std::lock_guard g(published_mutex);
+        Pictures p;
+        p.tv = {o.tv.image, o.tv.view, o.tv.width, o.tv.height, float(f.tv_width) / float(f.tv_height), f.tv_height};
+        if (o.drc.image && o.drc.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) p.drc = {o.drc.image, o.drc.view, o.drc.width, o.drc.height, 854.0f / 480.0f, 480};
+        p.frame = f.number;
+        p.draws = draws;
+        p.picture = o.picture = ++pictures_made;
+        p.between = between;
+        published = p;
+        // In the order they're due (the frame itself is queued first, due at
+        // the end of the pictures leading up to it, which come after it).
+        auto at = queue.end();
+        while (at != queue.begin() && std::prev(at)->due > due) --at;
+        queue.insert(at, {p, due});
+    }
+
+    // When the pictures are due. Each of the game's frames arrives (render)
+    // about a thirtieth of a second after the last; it's shown whole at
+    // shown_at, its arrival (smoothed) plus `lead` plus one interval, and the
+    // pictures between it and the frame before fill the refreshes from the
+    // frame before's shown_at to its own: an interval of the game's frames
+    // more latency than without, the price of interpolating.
+    Clock::time_point arrived{}, last_arrival{}, shown_at{}, prev_shown_at{};
+    std::vector<double> intervals;
+    double interval_ms = 1000.0 / 30.0;
+    double record_ms = 12, real_ms = 4, between_ms = 4, apply_ms = 0.3;  // averages (ms): recording a frame, the GPU's drawing it and one between, the blend
+    uint32_t every = 1;  // refreshes each picture between is shown for (2: every other refresh), as the GPU's time allows
+    Clock::time_point refresh_at{}, anchor{};  // a refresh (under options_mutex), and the one the picture grid counts from
+    double refresh_ms = 1000.0 / 60.0;
+    uint64_t made_between = 0, dropped_between = 0, cuts = 0;
+    static double ms_of(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
+    static Clock::duration of_ms(double ms) { return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(ms)); }
+    void arrive(Clock::time_point now) {
+        if (last_arrival != Clock::time_point{}) {
+            const double d = ms_of(now - last_arrival);
+            if (d > 4 && d < 250) {
+                intervals.push_back(d);
+                if (intervals.size() > 9) intervals.erase(intervals.begin());
+                std::vector<double> sorted = intervals;
+                std::sort(sorted.begin(), sorted.end());
+                interval_ms = sorted[sorted.size() / 2];
+            }
+        }
+        last_arrival = now;
+        const Clock::time_point predicted = arrived + of_ms(interval_ms);
+        if (arrived == Clock::time_point{} || std::fabs(ms_of(now - predicted)) > interval_ms / 2) arrived = now;  // a late frame, or the first
+        else arrived = predicted + (now - predicted) / 10;
+        double period;
+        {
+            const std::lock_guard g(options_mutex);
+            period = refresh_ms;
+        }
+        const double lead = std::clamp(record_ms + real_ms + between_ms + period + 3.0, 8.0, 80.0);
+        prev_shown_at = shown_at;
+        shown_at = arrived + of_ms(lead + interval_ms);
+        if (prev_shown_at != Clock::time_point{} && shown_at <= prev_shown_at) shown_at = prev_shown_at + of_ms(1);
+    }
+
+    // The pictures between the frame before and this one, at the refreshes
+    // they fill: the values blended (Plan::apply) over this frame's uploads
+    // and its commands submitted again, each copied out and queued.
+    const uint64_t dump_between = [] {
+        const char* e = std::getenv("QILIN_DUMP_BETWEEN");
+        return e && *e ? std::strtoull(e, nullptr, 10) : 0ull;
+    }();
+    // QILIN_DUMP_BETWEEN=n (with QILIN_DUMP_DIR): frames n-1, n and n+1, and
+    // the pictures between them, each read back as it's made (frame<f>.ppm,
+    // between<f>_<alpha>.ppm: alpha of the way from frame f-1 to f).
+    bool dumping_between(uint64_t f) const { return dump_between && f + 1 >= dump_between && f <= dump_between + 1; }
+    VkCommandPool dump_pool = VK_NULL_HANDLE;
+    void save_picture(const Picture& p, const std::string& name) {
+        if (!dump_pool) {
+            VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            pci.queueFamilyIndex = gpu.family;
+            check(vkCreateCommandPool(gpu.device, &pci, nullptr, &dump_pool), "vkCreateCommandPool");
+        }
+        {
+            const std::lock_guard q(host::queue_mutex());
+            vkQueueWaitIdle(gpu.queue);
+        }
+        check(vkResetCommandPool(gpu.device, dump_pool, 0), "vkResetCommandPool");
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = dump_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VkCommandBuffer c;
+        check(vkAllocateCommandBuffers(gpu.device, &ai, &c), "vkAllocateCommandBuffers");
+        {
+            Block out = make_block(VkDeviceSize(p.width) * p.height * 4);
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            check(vkBeginCommandBuffer(c, &bi), "vkBeginCommandBuffer");
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {p.width, p.height, 1};
+            vkCmdCopyImageToBuffer(c, p.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buffer, 1, &copy);
+            check(vkEndCommandBuffer(c), "vkEndCommandBuffer");
+            VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+            cbi.commandBuffer = c;
+            VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            si.commandBufferInfoCount = 1;
+            si.pCommandBufferInfos = &cbi;
+            {
+                const std::lock_guard q(host::queue_mutex());
+                check(vkQueueSubmit2(gpu.queue, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit2");
+                vkQueueWaitIdle(gpu.queue);
+            }
+            std::ofstream file(dump_folder() + "/" + name + ".ppm", std::ios::binary);
+            file << "P6\n" << p.width << " " << p.height << "\n255\n";
+            for (uint32_t i = 0; i < p.width * p.height; ++i) file.write(reinterpret_cast<const char*>(out.mapped + 4 * i), 3);
+            vkDestroyBuffer(gpu.device, out.buffer, nullptr);
+            vkFreeMemory(gpu.device, out.memory, nullptr);
+        }
+        rt::log("renderer: %s saved in %s", name.c_str(), dump_folder().c_str());
+    }
+    void in_between(const gx2::Frame& f) {
+        const uint32_t cur = inewest, prev = (inewest + 2) % 3, before = (inewest + 1) % 3;
+        if (inumber[prev] != f.number - 1 || prev_shown_at == Clock::time_point{}) return;
+        const auto t0 = Clock::now();
+        istats = plan.build(iframes[cur], iframes[prev], inumber[before] == f.number - 2 ? &iframes[before] : nullptr);
+        if (istats.cut) ++cuts;
+        // The refreshes to fill.
+        Clock::time_point at;
+        double period;
+        {
+            const std::lock_guard g(options_mutex);
+            at = refresh_at, period = refresh_ms;
+        }
+        const Clock::time_point now = Clock::now();
+        if (at == Clock::time_point{}) at = now;
+        if (anchor == Clock::time_point{}) anchor = at;
+        {
+            const double k = ms_of(at - anchor) / period;
+            if (std::fabs(k - std::round(k)) > 0.25) anchor = at;  // the display's phase moved: count from where it is now
+        }
+        const double window = ms_of(shown_at - prev_shown_at);
+        struct Wanted {
+            Clock::time_point due;
+            float alpha;
+        };
+        const auto pictures_at = [&](uint32_t m) {
+            std::vector<Wanted> w;
+            if (window <= period) return w;
+            for (int64_t k = int64_t(std::ceil(ms_of(prev_shown_at - anchor) / period + 0.05));; ++k) {
+                const Clock::time_point t = anchor + of_ms(double(k) * period);
+                if (t >= shown_at - of_ms(period / 4)) break;
+                if (((k % int64_t(m)) + int64_t(m)) % int64_t(m)) continue;
+                // (Nearly a frame itself: the frame shown, as the picture would be all but it.)
+                const float alpha = float(ms_of(t - prev_shown_at) / window);
+                if (alpha > 0.1f && alpha < 0.95f) w.push_back({t, alpha});
+            }
+            return w;
+        };
+        // What the GPU can afford: a picture between costs its drawing and the
+        // blend, and all of them must fit in the frame's interval beside the
+        // frame's own (its recording and drawing). Each shown for two
+        // refreshes (or more) if one each doesn't fit.
+        std::vector<Wanted> wanted_pictures;
+        if (!istats.cut && !plan.empty()) {
+            const double cost = between_ms + apply_ms + 0.3, room = interval_ms - record_ms - real_ms - 1.0;
+            for (every = 1;; ++every) {
+                wanted_pictures = pictures_at(every);
+                if (double(wanted_pictures.size()) * cost <= room || every == 4) break;
+            }
+        }
+        const double planned = ms_of(Clock::now() - t0);
+        bool first = true;
+        const bool dumping = dumping_between(f.number);  // (the read-backs make it late: made regardless, at quarters)
+        if (dumping && !istats.cut && !plan.empty()) wanted_pictures = {{shown_at, 0.25f}, {shown_at, 0.5f}, {shown_at, 0.75f}};
+        for (const Wanted& w : wanted_pictures) {
+            if (gx2::frame_waiting() && !dumping) {  // the next frame first
+                ++dropped_between;
+                break;
+            }
+            if (Clock::now() > w.due - of_ms(period * 0.5) && !dumping) {  // too late for its refresh
+                ++dropped_between;
+                continue;
+            }
+            Out* o = take_out(made_index);
+            if (!o) {
+                ++dropped_between;
+                continue;
+            }
+            // The GPU done with the last submission (its uploads are written over next).
+            const auto waited = Clock::now();
+            check(vkWaitForFences(gpu.device, 1, &slot->done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            const double gpu_ms = ms_of(Clock::now() - waited);
+            if (first) real_ms += 0.1 * (gpu_ms - real_ms);
+            else between_ms += 0.1 * (gpu_ms - between_ms);
+            first = false;
+            check(vkResetFences(gpu.device, 1, &slot->done), "vkResetFences");
+            const auto blend = Clock::now();
+            plan.apply(iframes[cur], iframes[prev], w.alpha);
+            apply_ms += 0.1 * (ms_of(Clock::now() - blend) - apply_ms);
+            submit(slot->cmd, copy_out(*o, made_index));
+            publish(*o, f, w.alpha, w.due);
+            if (dumping) {
+                char name[64];
+                std::snprintf(name, sizeof name, "between%llu_%.2f", static_cast<unsigned long long>(f.number), double(w.alpha));
+                save_picture(o->tv, name);
+            }
+            ++made_between;
+        }
+        if (f.number % 300 == 0) {
+            rt::log("renderer: interpolation: %llu pictures between frames in the last 300 (%llu not made in time), %llu cuts; each shown for %u "
+                    "refresh%s of %.2f ms; the game's frames %.1f ms apart; recording %.1f ms, the GPU %.1f ms a frame and %.1f a picture between, "
+                    "the plan %.2f ms and each blend %.2f; the last frame: %zu of %zu draws matched, %zu vectors and %zu turns blended, %zu values held",
+                    static_cast<unsigned long long>(made_between), static_cast<unsigned long long>(dropped_between),
+                    static_cast<unsigned long long>(cuts), every, every == 1 ? "" : "es", period, interval_ms, record_ms, real_ms, between_ms,
+                    planned, apply_ms, istats.matched, istats.draws, istats.vectors, istats.turned, istats.held);
+            {
+                const std::lock_guard g(published_mutex);
+                rt::log("renderer: interpolation: of %llu refreshes, %llu showed the picture before again; %llu pictures made were never shown",
+                        static_cast<unsigned long long>(refreshes), static_cast<unsigned long long>(repeats),
+                        static_cast<unsigned long long>(skipped_pictures));
+                refreshes = repeats = skipped_pictures = 0;
+            }
+            made_between = dropped_between = cuts = 0;
+        }
+    }
+
     void render(const gx2::Frame& f) {
         const Clock::time_point start = Clock::now();
         double since = 0;  // since the last frame came
@@ -2597,7 +2965,10 @@ struct Renderer::Impl {
         }
         last_swap = start;
         account = {};
+        if (options.interpolate || wanted_interpolate()) arrive(start);
         render_frame(f);
+        record_ms += 0.1 * (ms_of(Clock::now() - start) - record_ms);
+        if (interpolating && made_tv) in_between(f);
         kept.in_use = false;
         frame_memory = nullptr;
         const double took = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -2637,9 +3008,26 @@ struct Renderer::Impl {
         uploaded.clear();
         uploaded_words.clear();
         sets_this_frame.clear();
+        slot->copies_used = 0;
         cmd = slot->cmd;
+        // With interpolation the frame's commands are submitted again for each
+        // picture between (in_between), each time with values blended. Not
+        // for a frame dump (as the game drew it).
+        interpolating = options.interpolate && !std::getenv("QILIN_DUMP_FRAME");
+        {
+            const std::lock_guard g(options_mutex);
+            if (!dump_wanted.empty()) interpolating = false;
+        }
+        if (interpolating) {
+            inewest = (inewest + 1) % 3;
+            iframe().clear();
+            inumber[inewest] = f.number;
+            word_regions.clear();
+        } else {
+            inumber.fill(0);
+        }
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        bi.flags = interpolating ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
         have_dynamic = false;
         if (!dummies_ready) make_dummies();
@@ -2724,26 +3112,36 @@ struct Renderer::Impl {
             }
         }
         check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
-        VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-        cbi.commandBuffer = cmd;
-        VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-        si.commandBufferInfoCount = 1;
-        si.pCommandBufferInfos = &cbi;
-        {
-            const std::lock_guard q(host::queue_mutex());
-            check(vkQueueSubmit2(gpu.queue, 1, &si, slot->done), "vkQueueSubmit2");
+        if (drc_new) last_drc = index;
+        made_tv = tv_new, made_index = index;
+        if (interpolating && tv_new) {
+            // The picture copied out, to be shown when the pictures between it
+            // and the frame before have been (shown_at: in_between).
+            if (Out* o = take_out(index)) {
+                submit(cmd, copy_out(*o, index));
+                publish(*o, f, 1.0f, shown_at);
+                if (dumping_between(f.number)) save_picture(o->tv, "frame" + std::to_string(f.number));
+            } else {
+                submit(cmd, VK_NULL_HANDLE);
+            }
+        } else {
+            submit(cmd, VK_NULL_HANDLE);
+            const std::lock_guard g(published_mutex);
+            if (tv_new) {
+                const Picture& p = tv[index];
+                published.tv = {p.image, p.view, p.width, p.height, float(f.tv_width) / float(f.tv_height), f.tv_height};  // lines: the game's own
+            }
+            if (drc_new) {
+                const Picture& p = drc[index];
+                published.drc = {p.image, p.view, p.width, p.height, 854.0f / 480.0f, 480};
+            }
+            published.frame = f.number;
+            published.draws = draws;
+            published.picture = ++pictures_made;
+            published.between = 1.0f;
+            queue.clear();
+            queue.push_back({published, Clock::time_point{}});
         }
-        const std::lock_guard g(published_mutex);
-        if (tv_new) {
-            const Picture& p = tv[index];
-            published.tv = {p.image, p.view, p.width, p.height, float(f.tv_width) / float(f.tv_height), f.tv_height};  // lines: the game's own
-        }
-        if (drc_new) {
-            const Picture& p = drc[index];
-            published.drc = {p.image, p.view, p.width, p.height, 854.0f / 480.0f, 480};
-        }
-        published.frame = f.number;
-        published.draws = draws;
         if (timing) {
             phase_ms[kSubmit] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submit_start).count();
             if (++phase_frames == 300) {
@@ -2863,9 +3261,12 @@ Renderer::~Renderer() {
     for (auto& [key, t] : d.targets) d.destroy_target(t);
     for (auto& r : d.retired)
         for (Impl::Target& t : r.targets) d.destroy_target(t);
+    std::vector<Impl::Picture*> pictures;
     for (auto* ring : {&d.tv, &d.drc})
-        for (Impl::Picture& p : *ring)
-            if (p.image) {
+        for (Impl::Picture& p : *ring) pictures.push_back(&p);
+    for (Impl::Out& o : d.outs) pictures.push_back(&o.tv), pictures.push_back(&o.drc);
+    for (Impl::Picture* pp : pictures)
+        if (Impl::Picture& p = *pp; p.image) {
                 vkDestroyImageView(dev, p.view, nullptr);
                 vkDestroyImage(dev, p.image, nullptr);
                 vkFreeMemory(dev, p.memory, nullptr);
@@ -2895,6 +3296,7 @@ Renderer::~Renderer() {
     vkDestroySampler(dev, d.compare_sampler, nullptr);
     d.save_cache();
     if (d.probe_pool) vkDestroyQueryPool(dev, d.probe_pool, nullptr);
+    if (d.dump_pool) vkDestroyCommandPool(dev, d.dump_pool, nullptr);
     vkDestroyPipelineCache(dev, d.cache, nullptr);
     vkDestroyPipelineLayout(dev, d.layout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, d.set_layout, nullptr);
@@ -2917,6 +3319,28 @@ void Renderer::dump_next(const std::filesystem::path& folder) {
 Renderer::Pictures Renderer::latest() const {
     const std::lock_guard g(impl_->published_mutex);
     return impl_->published;
+}
+
+Renderer::Pictures Renderer::due(std::chrono::steady_clock::time_point when) {
+    Impl& d = *impl_;
+    const std::lock_guard g(d.published_mutex);
+    while (d.queue.size() > 1 && d.queue[1].due <= when) {
+        if (d.queue.front().pics.picture != d.picture_shown) ++d.skipped_pictures;
+        d.queue.pop_front();
+    }
+    ++d.refreshes;
+    if (d.queue.empty()) return d.published;
+    // Nothing due yet: the one shown so far, if there is one.
+    if (d.queue.front().due > when && d.picture_shown) return ++d.repeats, d.shown;
+    if (d.queue.front().pics.picture == d.picture_shown) ++d.repeats;
+    d.picture_shown = d.queue.front().pics.picture;
+    return d.shown = d.queue.front().pics;
+}
+
+void Renderer::set_refresh(std::chrono::steady_clock::time_point at, double period_ms) {
+    const std::lock_guard g(impl_->options_mutex);
+    impl_->refresh_at = at;
+    if (period_ms > 2 && period_ms < 100) impl_->refresh_ms = period_ms;
 }
 
 }  // namespace windwaker
