@@ -2778,7 +2778,7 @@ struct Renderer::Impl {
     // shown that much sooner and the pictures after it carried on as the
     // motion was (extrapolated), until the next frame's take over.
     Clock::time_point arrived{}, last_arrival{}, ends_at{}, prev_ends_at{};
-    double delay = 0.5;
+    double delay = 0.25;
     std::vector<double> ready;  // the last frames' arrival to their first picture between done on the GPU (ms)
     // When this frame is due itself: `delay` of the way through its span.
     Clock::time_point real_due() const {
