@@ -446,6 +446,12 @@ add_test(NAME qilin_cprog_hang COMMAND qilin_cprog_hang ${CMAKE_CURRENT_SOURCE_D
 set_tests_properties(qilin_cprog_hang PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "every guest thread is waiting(.|\n)*for OSLockMutex(.|\n)*for OSWaitEvent")
 
+# Frame interpolation's matching and blending (no GPU: the values alone).
+add_executable(windwaker_interpolate_test windwaker/tests/interpolate_test.cpp windwaker/src/interpolate.cpp)
+target_include_directories(windwaker_interpolate_test PRIVATE windwaker/src)
+target_link_libraries(windwaker_interpolate_test PRIVATE qilin_warnings)
+add_test(NAME windwaker_interpolate_test COMMAND windwaker_interpolate_test)
+
 # The settings file: the defaults written, read back the same, and bad lines refused by number.
 add_executable(windwaker_settings_test windwaker/tests/settings_test.cpp windwaker/src/settings.cpp windwaker/src/input.cpp)
 target_include_directories(windwaker_settings_test PRIVATE windwaker/src host/include)
@@ -458,7 +464,8 @@ add_test(NAME windwaker_settings_test COMMAND windwaker_settings_test)
 if(QILIN_HOST)
     # The window's part of the runtime: the settings file and menu (with the
     # host layer, SDL3, Dear ImGui).
-    add_library(windwaker_window STATIC windwaker/src/settings.cpp windwaker/src/menu.cpp windwaker/src/renderer.cpp windwaker/src/texture.cpp)
+    add_library(windwaker_window STATIC windwaker/src/settings.cpp windwaker/src/menu.cpp windwaker/src/renderer.cpp windwaker/src/texture.cpp
+        windwaker/src/interpolate.cpp)
     target_link_libraries(windwaker_window PUBLIC windwaker_cafe qilin_host qilin_imgui SDL3::SDL3-static)
     target_compile_options(windwaker_window PRIVATE ${windwaker_warnings})
     # Vulkan structures written {sType} with the rest zeroed, as in the host layer.

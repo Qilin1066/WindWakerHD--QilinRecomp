@@ -57,8 +57,10 @@ int main() {
     changed.scale = 150, changed.fxaa = true, changed.fsr = true, changed.fsr_sharpness = 35;
     changed.shadow_resolution = 300, changed.light_resolution = 175, changed.lod_bias = -3, changed.bloom = 85;
     changed.controller = Controller::gamepad;
+    changed.interpolate = false;
     check(parse_settings(settings_text(changed), back, error) && settings_text(back) == settings_text(changed),
           "the enhancements read back the same");
+    check(d.interpolate && !back.interpolate, "frame interpolation: on by default, and off reads back");
     check(back.scale == 150 && back.fxaa && back.fsr && back.fsr_sharpness == 35, "resolution, AA and FSR");
     check(back.shadow_resolution == 300 && back.light_resolution == 175 && back.lod_bias == -3 && back.bloom == 85,
           "shadows, lights, LOD bias and bloom");

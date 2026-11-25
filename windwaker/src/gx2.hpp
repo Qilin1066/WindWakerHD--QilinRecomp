@@ -70,6 +70,10 @@ struct Frame {
 // it must, the frame writes the game's memory).
 void set_renderer(void (*render)(const Frame&), bool (*capture)(const Frame&));
 
+// Whether the program has handed the renderer's thread another frame it
+// hasn't started on (the renderer stops making pictures between frames for it).
+bool frame_waiting();
+
 // The television picture's aspect ratio, when the game is told it is wider
 // than 16:9 (widescreen.cpp): each frame's tv_width is then its height times
 // it, the size the game's wider render targets are shown at.

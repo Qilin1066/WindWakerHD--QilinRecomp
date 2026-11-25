@@ -6,7 +6,7 @@ A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, 
 
 ## Status
 
-Plays from the title through the prologue to Outset Island, with sound and saves, at the game's own 30 frames a second. Not yet tested further.
+Plays from the title through the prologue to Outset Island, with sound and saves, at the game's own 30 frames a second (shown at the display's refresh rate with frame interpolation). Not yet tested further.
 
 | Part | State |
 |---|---|
@@ -17,7 +17,7 @@ Plays from the title through the prologue to Outset Island, with sound and saves
 | Sound (AX) | ✅ voices, filters, aux buses, the game's own mix |
 | Input | ✅ Wii U Pro Controller (default) or GamePad, from controllers and the keyboard |
 | Enhancements | ✅ internal resolution, widescreen up to 32:9, FXAA, FSR 1, anisotropic filtering, bloom |
-| Frame rates above 30 | ❌ dropped: the game's logic steps once a frame (`docs/roadmap-and-design-targets.md`) |
+| Frame rates above 30 | ✅ by frame interpolation (a picture each refresh, made from the game's own values between its 30 a second; about 33 ms more latency; `docs/graphics.md`); the game's logic itself stays at 30 |
 | CI | ✅ six configurations on Linux, macOS and Windows, warnings as errors |
 
 ## Playing
