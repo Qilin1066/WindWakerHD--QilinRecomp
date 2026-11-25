@@ -39,6 +39,7 @@ public:
         float lod_bias = 0.0f;    // added to the game's compressed textures' LOD bias
         float bloom = 1.0f;       // the bloom's strength, times the game's
         bool interpolate = false;  // pictures between the game's frames, one a refresh (docs/graphics.md)
+        float interpolate_delay = 0.5f;  // how far behind its newest frame they are, in frames (1: all between; less: sooner, carried on past it)
         bool operator==(const Options&) const = default;
     };
     void set_options(const Options& o);

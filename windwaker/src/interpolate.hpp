@@ -86,9 +86,13 @@ public:
     // how each value goes between. `before`: the frame before `prev` (its
     // regions are what prev.match points to), for the motion values had.
     Stats build(Frame& cur, const Frame& prev, const Frame* before);
-    // The values `alpha` of the way from `prev` to `cur` (0 < alpha < 1),
-    // written over cur's uploads. Values not blended keep cur's.
+    // The values `alpha` of the way from `prev` to `cur`, written over cur's
+    // uploads; values not blended keep cur's. Past 1 the motion goes on as
+    // it was (extrapolated, to show a frame sooner): a value in 0-1 in both
+    // frames (a colour, a fade) stays in 0-1, one not negative in both stays so.
     void apply(const Frame& cur, const Frame& prev, float alpha) const;
+    // cur's own values back where apply wrote.
+    void restore(const Frame& cur) const;
     bool empty() const { return lerps_.empty() && turns_.empty(); }
 
 private:
@@ -98,7 +102,7 @@ private:
         uint8_t mask;                      // the components blended (the rest are cur's)
     };
     struct Turn {
-        uint32_t region, dst_at;
+        uint32_t region, dst_at, cur_at;
         bool columns;  // a 4x4's columns (x, y, z, translation), else a 3x4's rows (each with its translation)
         bool left;     // stretch then rotation (rows orthogonal: M = P U), else rotation then stretch (M = U P)
         double q0[4], q1[4], p0[9], p1[9], t0[3], t1[3];

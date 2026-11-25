@@ -285,7 +285,7 @@ Stats Plan::build(Frame& cur, const Frame& prev, const Frame* before) {
                     ++s.held;
                 } else {
                     Turn t{};
-                    t.region = uint32_t(a), t.dst_at = v * 16, t.columns = columns;
+                    t.region = uint32_t(a), t.dst_at = v * 16, t.cur_at = ra.at + v * 16, t.columns = columns;
                     t.left = rows && !cols;
                     quaternion(u0, t.q0), quaternion(u1, t.q1);
                     M3 ut;
@@ -326,12 +326,28 @@ Stats Plan::build(Frame& cur, const Frame& prev, const Frame* before) {
     return s;
 }
 
+void Plan::restore(const Frame& cur) const {
+    for (const Lerp& l : lerps_) std::memcpy(cur.regions[l.region].dst + l.dst_at, cur.bytes.data() + l.cur_at, 16);
+    for (const Turn& t : turns_) std::memcpy(cur.regions[t.region].dst + t.dst_at, cur.bytes.data() + t.cur_at, t.columns ? 64 : 48);
+}
+
 void Plan::apply(const Frame& cur, const Frame& prev, float alpha) const {
     for (const Lerp& l : lerps_) {
         float n[4], p[4], out[4];
         std::memcpy(n, cur.bytes.data() + l.cur_at, 16);
         std::memcpy(p, prev.bytes.data() + l.prev_at, 16);
-        for (int c = 0; c < 4; ++c) out[c] = (l.mask >> c) & 1 ? p[c] + (n[c] - p[c]) * alpha : n[c];
+        for (int c = 0; c < 4; ++c) {
+            if (!((l.mask >> c) & 1)) {
+                out[c] = n[c];
+                continue;
+            }
+            float v = p[c] + (n[c] - p[c]) * alpha;
+            if (alpha > 1.0f) {
+                if (p[c] >= 0.0f && n[c] >= 0.0f) v = std::max(v, 0.0f);
+                if (p[c] >= 0.0f && n[c] >= 0.0f && p[c] <= 1.0f && n[c] <= 1.0f) v = std::min(v, 1.0f);
+            }
+            out[c] = v;
+        }
         std::memcpy(cur.regions[l.region].dst + l.dst_at, out, 16);
     }
     for (const Turn& t : turns_) {

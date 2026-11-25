@@ -353,6 +353,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!boolean(s.vsync)) return false;
             } else if (name == "frame_interpolation") {
                 if (!boolean(s.interpolate)) return false;
+            } else if (name == "interpolation_delay") {
+                if (!number(s.interpolation_delay, 0, 100)) return false;
             } else if (name == "gpu") {
                 s.gpu = value;
             } else if (name == "performance_overlay") {
@@ -372,7 +374,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             } else {
                 return fail("[display] has no '" + name +
                             "' (preset fullscreen monitor scaling smooth look scanlines mask widescreen internal_scale fxaa fsr "
-                            "fsr_sharpness shadow_resolution light_resolution texture_lod_bias bloom anisotropy vsync frame_interpolation gpu "
+                            "fsr_sharpness shadow_resolution light_resolution texture_lod_bias bloom anisotropy vsync frame_interpolation interpolation_delay gpu "
                             "performance_overlay match_refresh variable_refresh gamepad_screen gamepad_size)");
             }
             continue;
@@ -488,10 +490,13 @@ std::string settings_text(const Settings& s) {
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
         "# vsync: true, no tearing; false, the lowest latency.\n"
         "vsync = " + b(s.vsync) + "\n"
-        "# Frame interpolation (with vsync): the game makes 30 pictures a second, and pictures between\n"
-        "# them are made from its own, blended, one for each of the display's refreshes. About 33 ms\n"
-        "# more latency, a thirtieth of a second.\n"
+        "# Frame interpolation (with vsync): the game makes 30 pictures a second, and pictures for the\n"
+        "# display's other refreshes are made from its own values, blended. interpolation_delay: how far\n"
+        "# behind the game's newest picture they are, 0 to 100 (percent of a thirtieth of a second): 100\n"
+        "# all between two of the game's (the smoothest, about 40 ms more latency); less, sooner, carried\n"
+        "# on past the newest as things were moving (a little overshoot where they stop or turn).\n"
         "frame_interpolation = " + b(s.interpolate) + "\n"
+        "interpolation_delay = " + std::to_string(s.interpolation_delay) + "\n"
         "# The graphics device, by name (empty: the best one).\n"
         "gpu = " + s.gpu + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"

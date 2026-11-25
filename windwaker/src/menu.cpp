@@ -625,7 +625,14 @@ void Menu::display_page() {
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
     ImGui::SeparatorText("Refresh rate");
     ImGui::Checkbox("Frame interpolation (a picture each refresh, between the game's 30)", &s_.interpolate);
-    if (s_.interpolate) ImGui::TextDisabled(s_.vsync ? "About 33 ms more latency." : "With vsync only.");
+    if (s_.interpolate && !s_.vsync) ImGui::TextDisabled("With vsync only.");
+    if (s_.interpolate && s_.vsync) {
+        int delay = int(s_.interpolation_delay);
+        if (ImGui::SliderInt("Interpolation delay", &delay, 0, 100, "%d%% of a frame", ImGuiSliderFlags_AlwaysClamp))
+            s_.interpolation_delay = unsigned(delay);
+        ImGui::TextDisabled("100%%: all between the game's pictures, the smoothest. Less: sooner, carried on past its newest\n"
+                            "(a little overshoot where things stop or turn).");
+    }
     const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;
     ImGui::Checkbox("Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
