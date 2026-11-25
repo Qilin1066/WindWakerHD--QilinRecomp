@@ -308,8 +308,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 }
             } else if (name == "msaa" || name == "ambient_occlusion") {
                 // Taken off (2026-11-24): MSAA did nothing in this game's deferred passes, and
-                // internal_scale supersamples; the ambient occlusion is the game's own, as on the
-                // console, not a setting (the owner's call). A file that still has either reads as before.
+                // internal_scale supersamples; the ambient occlusion is off, not a setting
+                // (the owner's call; renderer.cpp). A file that still has either reads as before.
             } else if (name == "fxaa") {
                 if (!boolean(s.fxaa)) return false;
             } else if (name == "fsr") {
