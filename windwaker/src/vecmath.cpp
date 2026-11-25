@@ -13,6 +13,9 @@
 #include "vecmath.hpp"
 
 #include <atomic>
+#include <cstdio>
+#include <iterator>
+#include <string>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -115,60 +118,127 @@ bool mtx_inverse(rt::Cpu& c) {
     return true;
 }
 
-bool mtx_concat(rt::Cpu& c) {
-    if (c.gqr[0] != 0) return false;  // (the library expects GQR0 to load floats as they are: else the lifted code)
-    uint32_t out[12];
-    concat(c.r[3], c.r[4], out);
-    const uint32_t ab = c.r[5];
-    for (uint32_t k = 0; k < 12; ++k) rt::poke32(ab + 4 * k, out[k]);
-    return true;
+// void MTX44Concat(const Mtx44 a, const Mtx44 b, Mtx44 ab): 4x4 matrices,
+// each element a product and three multiply-adds in k's order. Every input
+// is read before it could be overwritten, so ab may be a or b.
+constexpr uint32_t kMtx44Concat = 0x028E9274u;
+void concat44(uint32_t a, uint32_t b, uint32_t out[16]) {
+    double A[16], B[16];
+    for (uint32_t k = 0; k < 16; ++k) {
+        A[k] = load(a + 4 * k);
+        B[k] = load(b + 4 * k);
+    }
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) {
+            const double* r = A + 4 * i;
+            double x = mul(B[j], r[0]);
+            x = madd(B[4 + j], r[1], x);
+            x = madd(B[8 + j], r[2], x);
+            x = madd(B[12 + j], r[3], x);
+            out[4 * i + j] = rt::fp::store_single_ftz(x);
+        }
 }
 
-// QILIN_NATIVE_MATH=check: the native result worked out, the lifted code run
-// (its result kept), and the two compared word by word.
-std::atomic<uint64_t> g_checked{0}, g_differed{0}, g_inverses{0};  // (all checked calls; of them, inverses)
-bool mtx_concat_check(rt::Cpu& c) {
-    if (c.gqr[0] != 0) return false;
-    const uint32_t a = c.r[3], b = c.r[4], ab = c.r[5];
-    uint32_t out[12];
-    concat(a, b, out);
-    rt::call_original(c, kMtxConcat);
-    int differ = -1;
-    for (uint32_t k = 0; k < 12 && differ < 0; ++k)
-        if (rt::peek32(ab + 4 * k) != out[k]) differ = static_cast<int>(k);
+// Two of the game's own (not the SDK's) matrix products, compiled to scalar
+// single-precision code that saves and restores eighteen FP registers, both
+// halves, around a few dozen multiply-adds. Each element is worked out in the
+// compiler's order: the k = 1 product first, then k = 0, 2 (and 3).
+//
+// 0272DF3C (r3 = 4x4 out, r4 = 4x4 a, r5 = 3x4 b): out = a b, b's fourth row
+// (0, 0, 0, 1) implied, so column 3 adds a's own. All read before any store.
+constexpr uint32_t kMtx44TimesMtx = 0x0272DF3Cu;
+void mtx44_times_mtx(rt::Cpu& c, uint32_t out[16]) {
+    const uint32_t a = c.r[4], b = c.r[5];
+    double A[16], B[12];
+    for (uint32_t k = 0; k < 16; ++k) A[k] = load(a + 4 * k);
+    for (uint32_t k = 0; k < 12; ++k) B[k] = load(b + 4 * k);
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) {
+            const double* r = A + 4 * i;
+            double x = mul(r[1], B[4 + j]);
+            x = madd(r[0], B[j], x);
+            x = madd(r[2], B[8 + j], x);
+            if (j == 3) x = single(x + r[3]);
+            out[4 * i + j] = rt::fp::store_single(x);
+        }
+}
+// 02525C98 (r3 = 4x4 out, r4 = 3x4 a, r5 = 4x4 b): out = a b, a's fourth row
+// (0, 0, 0, 1) implied, so out's is b's, copied (stfs of lfs: the same word).
+constexpr uint32_t kMtxTimesMtx44 = 0x02525C98u;
+void mtx_times_mtx44(rt::Cpu& c, uint32_t out[16]) {
+    const uint32_t a = c.r[4], b = c.r[5];
+    double A[12], B[16];
+    for (uint32_t k = 0; k < 12; ++k) A[k] = load(a + 4 * k);
+    for (uint32_t k = 0; k < 16; ++k) B[k] = load(b + 4 * k);
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 4; ++j) {
+            const double* r = A + 4 * i;
+            double x = mul(r[1], B[4 + j]);
+            x = madd(r[0], B[j], x);
+            x = madd(r[2], B[8 + j], x);
+            x = madd(r[3], B[12 + j], x);
+            out[4 * i + j] = rt::fp::store_single(x);
+        }
+    for (int j = 0; j < 4; ++j) out[12 + j] = rt::fp::store_single(B[12 + j]);
+}
+
+// A product written to the matrix at register Dst: worked out natively, or
+// (QILIN_NATIVE_MATH=check) beside the lifted code and compared with it.
+// Checked calls by function (kChecked's order), and how many differed.
+constexpr uint32_t kChecked[] = {kMtxConcat, kMtx44Concat, kMtx44TimesMtx, kMtxTimesMtx44, kMtxInverse};
+std::atomic<uint64_t> g_checked{0}, g_differed{0}, g_by_function[std::size(kChecked)];
+void count_check(uint32_t function, int differ, const char* what, uint32_t got, uint32_t want, uint32_t dst) {
+    for (size_t i = 0; i < std::size(kChecked); ++i)
+        if (kChecked[i] == function) ++g_by_function[i];
     const uint64_t n = ++g_checked;
     if (differ >= 0) {
         const uint64_t d = ++g_differed;
-        if (d <= 10)
-            rt::log("native math: the matrix product differs at word %d: lifted %08X, native %08X (a %08X, b %08X, ab %08X)", differ,
-                    rt::peek32(ab + 4 * static_cast<uint32_t>(differ)), out[differ], a, b, ab);
+        if (d <= 10) rt::log("native math: %s differs at word %d: lifted %08X, native %08X (out %08X)", what, differ, got, want, dst);
     }
-    if (n % 100000 == 0)
-        rt::log("native math: %llu calls checked (%llu inverses), %llu differed", static_cast<unsigned long long>(n),
-                static_cast<unsigned long long>(g_inverses.load()), static_cast<unsigned long long>(g_differed.load()));
+    if (n % 100000 == 0) {
+        std::string by;
+        for (size_t i = 0; i < std::size(kChecked); ++i) {
+            char one[48];
+            std::snprintf(one, sizeof one, " %08X %llu", kChecked[i], static_cast<unsigned long long>(g_by_function[i].load()));
+            by += one;
+        }
+        rt::log("native math: %llu calls checked (by function:%s), %llu differed", static_cast<unsigned long long>(n), by.c_str(),
+                static_cast<unsigned long long>(g_differed.load()));
+    }
+}
+template <uint32_t Address, uint32_t Words, int Dst, void (*Native)(rt::Cpu&, uint32_t*), bool Check>
+bool product(rt::Cpu& c) {
+    if (c.gqr[0] != 0) return false;  // (the code expects GQR0 to load floats as they are: else the lifted code)
+    uint32_t out[16];
+    Native(c, out);
+    const uint32_t dst = c.r[Dst];
+    if (!Check) {
+        for (uint32_t k = 0; k < Words; ++k) rt::poke32(dst + 4 * k, out[k]);
+        return true;
+    }
+    rt::call_original(c, Address);
+    int differ = -1;
+    for (uint32_t k = 0; k < Words && differ < 0; ++k)
+        if (rt::peek32(dst + 4 * k) != out[k]) differ = static_cast<int>(k);
+    count_check(Address, differ, "a matrix product", differ >= 0 ? rt::peek32(dst + 4 * static_cast<uint32_t>(differ)) : 0,
+                differ >= 0 ? out[differ] : 0, dst);
     return true;
 }
+void concat_native(rt::Cpu& c, uint32_t* out) { concat(c.r[3], c.r[4], out); }
+void concat44_native(rt::Cpu& c, uint32_t* out) { concat44(c.r[3], c.r[4], out); }
+
+
 bool mtx_inverse_check(rt::Cpu& c) {
     if (c.gqr[0] != 0) return false;
     const uint32_t src = c.r[3], dst = c.r[4];
     uint32_t out[12];
     const bool ok = inverse(src, out);
     rt::call_original(c, kMtxInverse);
-    ++g_inverses;
     int differ = (c.r[3] != 0) != ok ? 12 : -1;  // 12: the answer itself
     for (uint32_t k = 0; ok && k < 12 && differ < 0; ++k)
         if (rt::peek32(dst + 4 * k) != out[k]) differ = static_cast<int>(k);
-    const uint64_t n = ++g_checked;
-    if (differ >= 0) {
-        const uint64_t d = ++g_differed;
-        if (d <= 10)
-            rt::log("native math: the matrix inverse differs at word %d: lifted %08X, native %08X (m %08X, inv %08X)", differ,
-                    differ == 12 ? c.r[3] : rt::peek32(dst + 4 * static_cast<uint32_t>(differ)), differ == 12 ? uint32_t{ok} : out[differ],
-                    src, dst);
-    }
-    if (n % 100000 == 0)
-        rt::log("native math: %llu calls checked (%llu inverses), %llu differed", static_cast<unsigned long long>(n),
-                static_cast<unsigned long long>(g_inverses.load()), static_cast<unsigned long long>(g_differed.load()));
+    count_check(kMtxInverse, differ, "the matrix inverse", differ == 12 ? c.r[3] : differ >= 0 ? rt::peek32(dst + 4 * static_cast<uint32_t>(differ)) : 0,
+                differ == 12 ? uint32_t{ok} : differ >= 0 ? out[differ] : 0, dst);
     return true;
 }
 
@@ -179,9 +249,15 @@ void install_native_math(const char* program_sha256, bool fast_fp) {
     const char* e = std::getenv("QILIN_NATIVE_MATH");
     if (e && std::strcmp(e, "0") == 0) return;
     const bool check = e && std::strcmp(e, "check") == 0;
-    rt::override_function(kMtxConcat, check ? &mtx_concat_check : &mtx_concat);
+    rt::override_function(kMtxConcat, check ? &product<kMtxConcat, 12, 5, concat_native, true> : &product<kMtxConcat, 12, 5, concat_native, false>);
+    rt::override_function(kMtx44Concat,
+                          check ? &product<kMtx44Concat, 16, 5, concat44_native, true> : &product<kMtx44Concat, 16, 5, concat44_native, false>);
+    rt::override_function(kMtx44TimesMtx, check ? &product<kMtx44TimesMtx, 16, 3, mtx44_times_mtx, true>
+                                                : &product<kMtx44TimesMtx, 16, 3, mtx44_times_mtx, false>);
+    rt::override_function(kMtxTimesMtx44, check ? &product<kMtxTimesMtx44, 16, 3, mtx_times_mtx44, true>
+                                                : &product<kMtxTimesMtx44, 16, 3, mtx_times_mtx44, false>);
     rt::override_function(kMtxInverse, check ? &mtx_inverse_check : &mtx_inverse);
-    rt::log("native math: the matrix product and inverse (PSMTXConcat, PSMTXInverse)%s", check ? ", checked against the lifted code" : "");
+    rt::log("native math: the matrix products and inverse%s", check ? ", checked against the lifted code" : "");
 }
 
 }  // namespace windwaker
