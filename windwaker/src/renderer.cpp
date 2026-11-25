@@ -225,6 +225,7 @@ struct Renderer::Impl {
     float scale = 1.0f;
     uint32_t scaled(uint32_t v) const { return std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(double(v) * scale))); }
     float draw_scale = 1.0f;  // the scale of the targets the current draw goes to
+    uint64_t draw_ps = 0;     // the current draw's pixel shader (its key)
     uint32_t scaled_floor(uint32_t v) const { return static_cast<uint32_t>(std::min(double(v) * draw_scale, 65535.0)); }  // a scissor's edges
 
     // Pipelines and what they're made of.
@@ -1330,6 +1331,19 @@ struct Renderer::Impl {
             const uint32_t b0 = r.cb_blend_control[0];
             const bool screen = ((r.cb_color_control >> 8) & 1) && (b0 & 31) == 9 && ((b0 >> 5) & 7) == 0 && ((b0 >> 8) & 31) == 1;
             w[abi::kColourScale] = std::bit_cast<uint32_t>(screen ? options.bloom : 1.0f);
+            // The ambient occlusion is off (the owner's call, 2026-11-24): it
+            // left a dark rim on the ground round Link. The game's SSAO pass
+            // (this pixel shader) ends with 1 - clamp((sum - 0.5) * C1.y), so
+            // with C1.y 0, in its own copy of the constants, it writes 1 (nothing
+            // occluded) into the red of F4308800; the sun's shadow, in the green,
+            // is the next draw's.
+            constexpr uint64_t kOcclusionPs = 0xc65414e63de7f95cull;
+            if (draw_ps == kOcclusionPs) {
+                const Upload c = upload(sizeof sg.consts);
+                std::memcpy(c.p, sg.consts.data(), sizeof sg.consts);
+                std::memset(c.p + 5 * sizeof(uint32_t), 0, sizeof(uint32_t));  // C1.y: 0.0f
+                w[abi::kConstFile] = uint32_t(c.address), w[abi::kConstFile + 1] = uint32_t(c.address >> 32);
+            }
             w[abi::kFlags] = (r.sx_alpha_test_control & 7) | ((r.sx_alpha_test_control >> 3) & 1 ? abi::kFlagAlphaTest : 0);
             w[abi::kAlphaRef] = r.sx_alpha_ref;
             return u.address;
@@ -2028,6 +2042,7 @@ struct Renderer::Impl {
         Units vs_units, ps_units;
         const VkDescriptorSet sets[2] = {textures(st->vs, vs_units), textures(st->ps, ps_units)};
         lap(kTextures);
+        draw_ps = ps.key;
         const VkDeviceAddress records[2] = {record(st->vs, false, vs_units), record(st->ps, true, ps_units)};
         lap(kRecords);
         // Begin rendering, unless what's under way has these attachments.
