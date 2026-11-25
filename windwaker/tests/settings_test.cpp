@@ -58,11 +58,11 @@ int main() {
     changed.shadow_resolution = 300, changed.light_resolution = 175, changed.lod_bias = -3, changed.bloom = 85;
     changed.controller = Controller::gamepad;
     changed.interpolate = false;
-    changed.interpolation_delay = 25;
+    changed.interpolation_delay = 60;
     check(parse_settings(settings_text(changed), back, error) && settings_text(back) == settings_text(changed),
           "the enhancements read back the same");
     check(d.interpolate && !back.interpolate, "frame interpolation: on by default, and off reads back");
-    check(d.interpolation_delay == 50 && back.interpolation_delay == 25, "the interpolation's delay");
+    check(d.interpolation_delay == 25 && back.interpolation_delay == 60, "the interpolation's delay");
     check(refused("[display]\ninterpolation_delay = 120\n", "line 2:"), "a delay over 100%");
     check(back.scale == 150 && back.fxaa && back.fsr && back.fsr_sharpness == 35, "resolution, AA and FSR");
     check(back.shadow_resolution == 300 && back.light_resolution == 175 && back.lod_bias == -3 && back.bloom == 85,
