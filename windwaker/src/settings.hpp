@@ -92,6 +92,7 @@ struct Settings {
     unsigned anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     bool interpolate = true;          // pictures between the game's 30 a second, one a refresh (with vsync; docs/graphics.md)
+    unsigned interpolation_delay = 50;  // percent of a game frame they're behind its newest: 100 all between, less sooner (carried on past it)
     std::string gpu;                  // the graphics device's name (empty: the best one)
     bool performance_overlay = false; // frame rate, 1% and 0.1% lows and frame times in a corner (F3 switches it)
     bool match_refresh = true;        // fullscreen: a refresh that's a multiple of 60 Hz when the desktop's isn't

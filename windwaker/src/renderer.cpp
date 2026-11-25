@@ -2752,15 +2752,27 @@ struct Renderer::Impl {
     }
 
     // When the pictures are due. Each of the game's frames arrives (render)
-    // about a thirtieth of a second after the last; it's shown whole at
-    // shown_at, its arrival (smoothed) plus `lead` plus one interval, and the
-    // pictures between it and the frame before fill the refreshes from the
-    // frame before's shown_at to its own: an interval of the game's frames
-    // more latency than without, the price of interpolating.
-    Clock::time_point arrived{}, last_arrival{}, shown_at{}, prev_shown_at{};
+    // about a thirtieth of a second after the last. The pictures made from
+    // it and the frame before fill the refreshes from the frame before's
+    // ends_at to its own: its arrival (smoothed) plus `lead` (until the first
+    // of them can be on the screen) plus one interval. In that span they go
+    // from 1 - delay of the way from the frame before to this one, to 2 -
+    // delay: with `delay` 1 (Options::interpolate_delay) from the frame
+    // before to this one, all between, this frame on the screen an interval
+    // after it could be (what interpolating costs); with less, this frame
+    // shown that much sooner and the pictures after it carried on as the
+    // motion was (extrapolated), until the next frame's take over.
+    Clock::time_point arrived{}, last_arrival{}, ends_at{}, prev_ends_at{};
+    double delay = 0.5;
+    std::vector<double> ready;  // the last frames' arrival to their first picture between done on the GPU (ms)
+    // When this frame is due itself: `delay` of the way through its span.
+    Clock::time_point real_due() const {
+        if (prev_ends_at == Clock::time_point{}) return ends_at - of_ms(interval_ms * (1.0 - delay));
+        return prev_ends_at + of_ms(ms_of(ends_at - prev_ends_at) * delay);
+    }
     std::vector<double> intervals;
     double interval_ms = 1000.0 / 30.0;
-    double record_ms = 12, real_ms = 4, between_ms = 4, apply_ms = 0.3;  // averages (ms): recording a frame, the GPU's drawing it and one between, the blend
+    double record_ms = 12, between_ms = 5, apply_ms = 0.3, last_lead = 0;  // averages (ms): recording a frame, the GPU's drawing a picture between, the blend
     uint32_t every = 1;  // refreshes each picture between is shown for (2: every other refresh), as the GPU's time allows
     Clock::time_point refresh_at{}, anchor{};  // a refresh (under options_mutex), and the one the picture grid counts from
     double refresh_ms = 1000.0 / 60.0;
@@ -2786,11 +2798,23 @@ struct Renderer::Impl {
         {
             const std::lock_guard g(options_mutex);
             period = refresh_ms;
+            delay = std::clamp(double(wanted.interpolate_delay), 0.0, 1.0);
         }
-        const double lead = std::clamp(record_ms + real_ms + between_ms + period + 3.0, 8.0, 80.0);
-        prev_shown_at = shown_at;
-        shown_at = arrived + of_ms(lead + interval_ms);
-        if (prev_shown_at != Clock::time_point{} && shown_at <= prev_shown_at) shown_at = prev_shown_at + of_ms(1);
+        // Until the first picture can be on the screen: how long the last
+        // frames took to have their first picture drawn (all but the slowest
+        // fifth: one of those is shown a refresh late), then one refresh (the window presents a refresh ahead) and
+        // a millisecond. Before there are enough of them, the averages added up.
+        double lead = record_ms + between_ms + period + 3.0;
+        if (ready.size() >= 5) {
+            std::vector<double> sorted = ready;
+            std::sort(sorted.begin(), sorted.end());
+            lead = sorted[std::min(sorted.size() - 1, sorted.size() * 8 / 10)] + period + 1.0;
+        }
+        lead = std::clamp(lead, 6.0, 80.0);
+        last_lead = lead;
+        prev_ends_at = ends_at;
+        ends_at = arrived + of_ms(lead + interval_ms);
+        if (prev_ends_at != Clock::time_point{} && ends_at <= prev_ends_at) ends_at = prev_ends_at + of_ms(1);
     }
 
     // The pictures between the frame before and this one, at the refreshes
@@ -2850,9 +2874,41 @@ struct Renderer::Impl {
         }
         rt::log("renderer: %s saved in %s", name.c_str(), dump_folder().c_str());
     }
+    // The frame itself, recorded but not yet submitted (render_frame): drawn
+    // after the pictures between, which are shown before it.
+    struct {
+        bool waiting = false;
+        Out* out = nullptr;
+        VkCommandBuffer copy = VK_NULL_HANDLE;
+    } real;
+    bool slot_busy = false;  // something submitted on the slot's fence since render_frame reset it
+    void wait_slot() {
+        if (!slot_busy) return;
+        check(vkWaitForFences(gpu.device, 1, &slot->done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        check(vkResetFences(gpu.device, 1, &slot->done), "vkResetFences");
+        slot_busy = false;
+    }
+    void note_ready() {
+        ready.push_back(ms_of(Clock::now() - last_arrival));
+        if (ready.size() > 30) ready.erase(ready.begin());
+    }
+    Clock::time_point real_at{};  // the refresh the frame itself fills (in_between), if one does
+    void submit_real(const gx2::Frame& f, bool blended) {
+        if (!real.waiting) return;
+        real.waiting = false;
+        wait_slot();
+        if (blended) plan.restore(iframes[inewest]);
+        submit(slot->cmd, real.copy);
+        slot_busy = true;
+        if (real.out) {
+            publish(*real.out, f, 1.0f, real_at != Clock::time_point{} ? real_at : real_due());
+            if (dumping_between(f.number)) save_picture(real.out->tv, "frame" + std::to_string(f.number));
+        }
+    }
     void in_between(const gx2::Frame& f) {
         const uint32_t cur = inewest, prev = (inewest + 2) % 3, before = (inewest + 1) % 3;
-        if (inumber[prev] != f.number - 1 || prev_shown_at == Clock::time_point{}) return;
+        real_at = {};
+        if (inumber[prev] != f.number - 1 || prev_ends_at == Clock::time_point{}) return submit_real(f, false);
         const auto t0 = Clock::now();
         istats = plan.build(iframes[cur], iframes[prev], inumber[before] == f.number - 2 ? &iframes[before] : nullptr);
         if (istats.cut) ++cuts;
@@ -2870,21 +2926,35 @@ struct Renderer::Impl {
             const double k = ms_of(at - anchor) / period;
             if (std::fabs(k - std::round(k)) > 0.25) anchor = at;  // the display's phase moved: count from where it is now
         }
-        const double window = ms_of(shown_at - prev_shown_at);
+        const double window = ms_of(ends_at - prev_ends_at);
         struct Wanted {
             Clock::time_point due;
             float alpha;
         };
+        // The refreshes in this frame's span, every m-th: one picture each,
+        // but the one nearest the frame's own moment (within half a step) is
+        // the frame itself (`real_at`), and none at all nearly at the frame
+        // before (shown there).
+        Clock::time_point frame_at{};
         const auto pictures_at = [&](uint32_t m) {
             std::vector<Wanted> w;
+            frame_at = {};
             if (window <= period) return w;
-            for (int64_t k = int64_t(std::ceil(ms_of(prev_shown_at - anchor) / period + 0.05));; ++k) {
+            const double step = double(m) * period / window;  // in alpha
+            float nearest = 1e9f;
+            for (int64_t k = int64_t(std::ceil(ms_of(prev_ends_at - anchor) / period + 0.05));; ++k) {
                 const Clock::time_point t = anchor + of_ms(double(k) * period);
-                if (t >= shown_at - of_ms(period / 4)) break;
+                if (t >= ends_at - of_ms(period / 4)) break;
                 if (((k % int64_t(m)) + int64_t(m)) % int64_t(m)) continue;
-                // (Nearly a frame itself: the frame shown, as the picture would be all but it.)
-                const float alpha = float(ms_of(t - prev_shown_at) / window);
-                if (alpha > 0.1f && alpha < 0.95f) w.push_back({t, alpha});
+                const float alpha = float(1.0 - delay + ms_of(t - prev_ends_at) / window);
+                if (alpha < 0.1f) continue;
+                w.push_back({t, alpha});
+                if (std::fabs(alpha - 1.0f) < nearest) nearest = std::fabs(alpha - 1.0f), frame_at = t;
+            }
+            if (nearest <= step / 2) {
+                std::erase_if(w, [&](const Wanted& x) { return x.due == frame_at; });
+            } else {
+                frame_at = {};
             }
             return w;
         };
@@ -2894,7 +2964,8 @@ struct Renderer::Impl {
         // refreshes (or more) if one each doesn't fit.
         std::vector<Wanted> wanted_pictures;
         if (!istats.cut && !plan.empty()) {
-            const double cost = between_ms + apply_ms + 0.3, room = interval_ms - record_ms - real_ms - 1.0;
+            // (The frame's own drawing, after them, costs about as much as one.)
+            const double cost = between_ms + apply_ms + 0.3, room = interval_ms - record_ms - between_ms - 1.0;
             for (every = 1;; ++every) {
                 wanted_pictures = pictures_at(every);
                 if (double(wanted_pictures.size()) * cost <= room || every == 4) break;
@@ -2903,7 +2974,9 @@ struct Renderer::Impl {
         const double planned = ms_of(Clock::now() - t0);
         bool first = true;
         const bool dumping = dumping_between(f.number);  // (the read-backs make it late: made regardless, at quarters)
-        if (dumping && !istats.cut && !plan.empty()) wanted_pictures = {{shown_at, 0.25f}, {shown_at, 0.5f}, {shown_at, 0.75f}};
+        real_at = istats.cut || plan.empty() ? Clock::time_point{} : frame_at;
+        if (dumping && !istats.cut && !plan.empty()) wanted_pictures = {{ends_at, 0.25f}, {ends_at, 0.5f}, {ends_at, 0.75f}, {ends_at, 1.25f}};
+        bool made_any = false;
         for (const Wanted& w : wanted_pictures) {
             if (gx2::frame_waiting() && !dumping) {  // the next frame first
                 ++dropped_between;
@@ -2918,18 +2991,19 @@ struct Renderer::Impl {
                 ++dropped_between;
                 continue;
             }
-            // The GPU done with the last submission (its uploads are written over next).
-            const auto waited = Clock::now();
-            check(vkWaitForFences(gpu.device, 1, &slot->done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-            const double gpu_ms = ms_of(Clock::now() - waited);
-            if (first) real_ms += 0.1 * (gpu_ms - real_ms);
-            else between_ms += 0.1 * (gpu_ms - between_ms);
-            first = false;
-            check(vkResetFences(gpu.device, 1, &slot->done), "vkResetFences");
+            // The GPU done with the last picture (its uploads are written over next).
+            if (slot_busy) {
+                const auto waited = Clock::now();
+                wait_slot();
+                between_ms += 0.1 * (ms_of(Clock::now() - waited) - between_ms);
+                if (first) note_ready();
+                first = false;
+            }
             const auto blend = Clock::now();
             plan.apply(iframes[cur], iframes[prev], w.alpha);
             apply_ms += 0.1 * (ms_of(Clock::now() - blend) - apply_ms);
             submit(slot->cmd, copy_out(*o, made_index));
+            slot_busy = made_any = true;
             publish(*o, f, w.alpha, w.due);
             if (dumping) {
                 char name[64];
@@ -2938,12 +3012,22 @@ struct Renderer::Impl {
             }
             ++made_between;
         }
+        // The frame itself, its own values back; when the first picture was
+        // done (if it's still the only one), for the lead.
+        if (made_any && first) {
+            const auto waited = Clock::now();
+            wait_slot();
+            between_ms += 0.1 * (ms_of(Clock::now() - waited) - between_ms);
+            note_ready();
+        }
+        submit_real(f, made_any);
         if (f.number % 300 == 0) {
             rt::log("renderer: interpolation: %llu pictures between frames in the last 300 (%llu not made in time), %llu cuts; each shown for %u "
-                    "refresh%s of %.2f ms; the game's frames %.1f ms apart; recording %.1f ms, the GPU %.1f ms a frame and %.1f a picture between, "
+                    "refresh%s of %.2f ms; the game's frames %.1f ms apart; recording %.1f ms, the GPU %.1f ms a picture, the first on the screen "
+                    "%.1f ms after its frame came (delay %.0f%% of a frame), "
                     "the plan %.2f ms and each blend %.2f; the last frame: %zu of %zu draws matched, %zu vectors and %zu turns blended, %zu values held",
                     static_cast<unsigned long long>(made_between), static_cast<unsigned long long>(dropped_between),
-                    static_cast<unsigned long long>(cuts), every, every == 1 ? "" : "es", period, interval_ms, record_ms, real_ms, between_ms,
+                    static_cast<unsigned long long>(cuts), every, every == 1 ? "" : "es", period, interval_ms, record_ms, between_ms, last_lead, delay * 100.0,
                     planned, apply_ms, istats.matched, istats.draws, istats.vectors, istats.turned, istats.held);
             {
                 const std::lock_guard g(published_mutex);
@@ -2968,7 +3052,7 @@ struct Renderer::Impl {
         if (options.interpolate || wanted_interpolate()) arrive(start);
         render_frame(f);
         record_ms += 0.1 * (ms_of(Clock::now() - start) - record_ms);
-        if (interpolating && made_tv) in_between(f);
+        if (interpolating && made_tv) in_between(f);  // (which submits the frame itself, after the pictures before it)
         kept.in_use = false;
         frame_memory = nullptr;
         const double took = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -3114,16 +3198,13 @@ struct Renderer::Impl {
         check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
         if (drc_new) last_drc = index;
         made_tv = tv_new, made_index = index;
+        slot_busy = false;
         if (interpolating && tv_new) {
-            // The picture copied out, to be shown when the pictures between it
-            // and the frame before have been (shown_at: in_between).
-            if (Out* o = take_out(index)) {
-                submit(cmd, copy_out(*o, index));
-                publish(*o, f, 1.0f, shown_at);
-                if (dumping_between(f.number)) save_picture(o->tv, "frame" + std::to_string(f.number));
-            } else {
-                submit(cmd, VK_NULL_HANDLE);
-            }
+            // Submitted after the pictures between it and the frame before
+            // (in_between, submit_real), copied out to be shown after them.
+            real.waiting = true;
+            real.out = take_out(index);
+            real.copy = real.out ? copy_out(*real.out, index) : VK_NULL_HANDLE;
         } else {
             submit(cmd, VK_NULL_HANDLE);
             const std::lock_guard g(published_mutex);

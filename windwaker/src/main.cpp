@@ -344,6 +344,7 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             opts.lod_bias = float(settings.lod_bias) / 4.0f;
             opts.bloom = float(settings.bloom) / 100.0f;
             opts.interpolate = settings.interpolate && settings.vsync;  // its pictures are timed to the refreshes
+            opts.interpolate_delay = float(settings.interpolation_delay) / 100.0f;
             renderer.set_options(opts);
             menu.set_running_scale(unsigned(std::lround(opts.scale * 100.0f)));
             // FSR's sharpness: 100% is RCAS's most (0 stops off), 0% two stops off.

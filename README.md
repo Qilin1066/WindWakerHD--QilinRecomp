@@ -17,7 +17,7 @@ Plays from the title through the prologue to Outset Island, with sound and saves
 | Sound (AX) | ✅ voices, filters, aux buses, the game's own mix |
 | Input | ✅ Wii U Pro Controller (default) or GamePad, from controllers and the keyboard |
 | Enhancements | ✅ internal resolution, widescreen up to 32:9, FXAA, FSR 1, anisotropic filtering, bloom |
-| Frame rates above 30 | ✅ by frame interpolation (a picture each refresh, made from the game's own values between its 30 a second; about 33 ms more latency; `docs/graphics.md`); the game's logic itself stays at 30 |
+| Frame rates above 30 | ✅ by frame interpolation (a picture each refresh, made from the game's own values between its 30 a second; about 12 ms more latency plus `interpolation_delay`'s share of a frame, 50% by default; `docs/graphics.md`); the game's logic itself stays at 30 |
 | CI | ✅ six configurations on Linux, macOS and Windows, warnings as errors |
 
 ## Playing

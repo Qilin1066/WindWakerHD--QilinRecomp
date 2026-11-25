@@ -110,6 +110,23 @@ int main() {
         check(v[0] == 0.05f, "a wrap isn't blended");
         check(near(v[1], 0.25f), "steady motion is");
     }
+    // Past the newer frame (extrapolated): motion goes on as it was; a fade
+    // stays within 0-1 and a size doesn't go below 0. restore() puts the
+    // frame's own values back.
+    {
+        Made a, b;
+        a.reserve(), b.reserve();
+        a.draw(1, {10.5f, 0.6f, 0.3f, -2.5f});
+        b.draw(1, {12.5f, 0.9f, 0.1f, -1.5f});
+        Plan plan;
+        plan.build(b.f, a.f, nullptr);
+        plan.apply(b.f, a.f, 1.5f);
+        const std::vector<float>& v = b.uploads[0];
+        check(near(v[0], 13.5f) && near(v[3], -1.0f), "extrapolated half a frame on");
+        check(v[1] == 1.0f && v[2] == 0.0f, "a fade kept within 0-1");
+        plan.restore(b.f);
+        check(v[0] == 12.5f && v[1] == 0.9f && v[2] == 0.1f && v[3] == -1.5f, "restored");
+    }
     // A draw that comes: the two that were there pair with the nearest, the
     // new one (between them) has no match and keeps its values.
     {
