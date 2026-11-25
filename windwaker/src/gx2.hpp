@@ -70,11 +70,6 @@ struct Frame {
 // it must, the frame writes the game's memory).
 void set_renderer(void (*render)(const Frame&), bool (*capture)(const Frame&));
 
-// The drawing calls recorded since the program started (for finding which
-// of the game's functions draw: frame_rate.cpp).
-uint64_t commands_recorded();
-// QILIN_WATCH's watch on another address, from the next frame (Windows).
-void watch_address(uint32_t address);
 
 // A fetch shader's attribute streams (GX2AttribStream, 0x20 bytes each, as
 // the game gave them, big-endian), by the fetch shader's address; empty if

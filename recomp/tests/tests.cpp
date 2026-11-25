@@ -13,7 +13,6 @@
 
 #include "assets.hpp"
 #include "bytes.hpp"
-#include "accumulate.hpp"
 #include "cfg.hpp"
 #include "decoder.hpp"
 #include "idle.hpp"
@@ -1305,83 +1304,6 @@ void test_latte() {
     CHECK(!latte::decode(bad));
 }
 
-// Updates in place (accumulate.hpp): what a function moves on a step at a time.
-void test_updates() {
-    const uint32_t base = 0x80003100;
-    const std::vector<uint32_t> code = {
-        0xC0030008,  // lfs f0,8(r3)      a float field, added to
-        0xEC00082A,  // fadds f0,f0,f1
-        0xD0030008,  // stfs f0,8(r3)
-        0xA883000C,  // lha r4,12(r3)     a timer: one less while it isn't zero
-        0x2C040000,  // cmpi cr0,0,r4,0
-        0x4182000C,  // bc 12,eq,+12
-        0x3884FFFF,  // addi r4,r4,-1
-        0xB083000C,  // sth r4,12(r3)
-        0xC0430010,  // lfs f2,16(r3)     a copy to another field: not one
-        0xD0430014,  // stfs f2,20(r3)
-        0x80A30018,  // lwz r5,24(r3)     two fields summed: the one stored to
-        0x80C3001C,  // lwz r6,28(r3)
-        0x7CA53214,  // add r5,r5,r6
-        0x90A30018,  // stw r5,24(r3)
-        0xC0630020,  // lfs f3,32(r3)     set from another register after a call: not one
-        0x48000011,  // bl +16
-        0xD0630020,  // stfs f3,32(r3)
-        0x4E800020,  // blr
-        0x00000000,
-        0x4E800020,  // the function called: blr
-    };
-    std::vector<uint8_t> bytes;
-    for (const uint32_t w : code)
-        for (int shift = 24; shift >= 0; shift -= 8) bytes.push_back(static_cast<uint8_t>(w >> shift));
-    Image image;
-    image.entry = base;
-    CHECK(image.add({"text", true, base, static_cast<uint32_t>(bytes.size()), bytes}));
-    Cfg cfg(image);
-    cfg.run();
-    const auto it = cfg.functions().find(base);
-    CHECK(it != cfg.functions().end());
-    if (it == cfg.functions().end()) return;
-    const std::vector<Update> found = find_updates(cfg, it->second);
-    CHECK(found.size() == 3);
-    if (found.size() != 3) return;
-    CHECK(found[0].load_at == base && found[0].store_at == base + 8 && found[0].width == UpdateWidth::f32 &&
-          found[0].place == UpdatePlace::field && found[0].base == 3 && found[0].offset == 8 && found[0].added && !found[0].constant);
-    CHECK(found[1].store_at == base + 0x1C && found[1].width == UpdateWidth::s16 && found[1].offset == 12 && found[1].constant && found[1].by == -1);
-    CHECK(found[2].store_at == base + 0x34 && found[2].width == UpdateWidth::w32 && found[2].offset == 24 && found[2].added && !found[2].eased);
-    CHECK(describe(found[1]).contains("r3+C") && describe(found[1]).contains("-1"));
-
-    // Paired singles: two floats loaded, added to and stored back; one alone (W) the same.
-    const std::vector<uint32_t> paired = {
-        0xE0230000,  // psq_l f1,0(r3),0,0
-        0x1021102A,  // ps_add f1,f1,f2
-        0xF0230000,  // psq_st f1,0(r3),0,0
-        0xE0238008,  // psq_l f1,8(r3),1,0
-        0x1021102A,  // ps_add f1,f1,f2
-        0xF0238008,  // psq_st f1,8(r3),1,0
-        0xE0230010,  // psq_l f1,16(r3),0,0   stored elsewhere: not one
-        0xF0230018,  // psq_st f1,24(r3),0,0
-        0x4E800020,  // blr
-    };
-    std::vector<uint8_t> paired_bytes;
-    for (const uint32_t w : paired)
-        for (int shift = 24; shift >= 0; shift -= 8) paired_bytes.push_back(static_cast<uint8_t>(w >> shift));
-    Image image2;
-    image2.entry = base;
-    CHECK(image2.add({"text", true, base, static_cast<uint32_t>(paired_bytes.size()), paired_bytes}));
-    Cfg cfg2(image2);
-    cfg2.run();
-    const auto it2 = cfg2.functions().find(base);
-    CHECK(it2 != cfg2.functions().end());
-    if (it2 == cfg2.functions().end()) return;
-    const std::vector<Update> found2 = find_updates(cfg2, it2->second);
-    CHECK(found2.size() == 2);
-    if (found2.size() != 2) return;
-    CHECK(found2[0].width == UpdateWidth::pair && found2[0].offset == 0 && found2[0].store_at == base + 8 && found2[0].added);
-    CHECK(found2[1].width == UpdateWidth::f32 && found2[1].offset == 8 && found2[1].store_at == base + 0x14);
-    // A program without the engine's process profiles has nothing to pass through the runtime.
-    CHECK(stepped_stores(cfg2).empty() && stepped_calls(cfg2).empty());
-}
-
 int main() {
     test_sha256();
     test_decoder();
@@ -1394,7 +1316,6 @@ int main() {
     test_lift();
     test_fp();
     test_poll_loops();
-    test_updates();
     test_assets();
     test_latte();
     if (failures) {

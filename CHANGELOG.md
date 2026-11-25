@@ -5,6 +5,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ## [Unreleased]
 
 ### Removed
+- Frame rates above 30 (`QILIN_FRAME_RATE`, `QILIN_STEPPED`, `qilin updates`), tried over two days and stopped by the owner: the game runs at its own 30 frames a second, as before (`docs/roadmap-and-design-targets.md`, step 8).
 - **MSAA** (the `msaa` setting and its line on the Graphics page): in play it did nothing, as the game draws its scene in deferred passes and the multisampled targets all fell back to one sample; the internal resolution (above 100%) smooths edges and everything else. A settings file that still has `msaa` reads as before (`docs/graphics.md`).
 
 ### Fixed
@@ -12,13 +13,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - FXAA did little with the picture's smoothing off (`smooth = false`): it read the picture through the window's nearest-pixel sampler, so its blends along an edge snapped to whole pixels. It now blends between pixels itself (`host/shaders/fxaa.frag`).
 
 ### Added
-- **Above 30 frames a second, the general case** (`QILIN_STEPPED=1` beside `QILIN_FRAME_RATE`; being tried): the recompiler passes every store of state the game's actors move on a step at a time (4,561 of them, found in the code) through the runtime, which gives a continuous update the frame's share and leaves an event as the game made it. No actor needs finding and converting by hand; the moored boat, converted by hand the same day, comes out the same without its entry (`docs/frame-loop.md`).
-- `qilin updates <game>`: everything the game moves on a step at a time, found in its code without running it (a value loaded, added to or scaled, and stored back to the same place), filed by the kind of process whose code it is: the list of what a frame rate above 30 has to scale (`docs/frame-loop.md`).
-- **Frame rates above 30 with the game's logic on every frame** (`QILIN_FRAME_RATE=n`, 30 to 480, for now an environment variable): each system that moves something on by a fixed amount a step is changed to move it on by the frame's share of a step. Done: animation (the frame controller) and particles; the rest runs too fast until it is changed (`docs/frame-loop.md`).
-- Earlier the same day, replaced: **Frame rates above 30, the game at its own speed** (`QILIN_FRAME_RATE=n`, 30 to 480, for now an environment variable): the game's logic steps by the clock, a whole 30 Hz step when game time crosses one, and the frames between are rendered for real. The title holds 144 frames a second on the owner's PC (Ryzen 7 5800X, GTX 1080 Ti, 200% internal resolution), about 160 uncapped. Between whole steps nothing moves yet: the per-frame scaling of the game's movement and animation is the next part (`docs/frame-loop.md`).
 - **Faster**: the game's code uses the host's own floating point (`-DQILIN_EXACT_FP=ON` keeps Broadway's exact, for comparisons), and the renderer sets each draw's dynamic state only where it changes and no longer allocates per command. In play at 144 on the owner's PC: 67 frames a second before, 80 to 82 after.
-- Link, the swim meter and the camera at the game's speed above 30 frames a second, each measured against 30 (`QILIN_MEASURE`, `QILIN_LINK_FIELDS`); automated runs off the screens with scripted input (`QILIN_TEST_WINDOW`, `QILIN_INPUT_SCRIPT`).
-- Overridable lifted functions (`rt::override_function`, `rt::call_original`), and tools for finding the game's per-frame state: `QILIN_FIND_STEPS`, `QILIN_WATCH`, `QILIN_FRAME_PROFILE`, `QILIN_PROFILE_THREAD`; the profiler samples the renderer's thread and names modules outside the executable.
+- Overridable lifted functions (`rt::override_function`, `rt::call_original`); `QILIN_WATCH` (which lifted functions write some addresses), `QILIN_PROFILE_THREAD`; the profiler samples the renderer's thread and names modules outside the executable; automated runs off the screens with scripted input (`QILIN_TEST_WINDOW`, `QILIN_INPUT_SCRIPT`), and frames dumped at given seconds of a run (`QILIN_DUMP_SECONDS`).
 
 ### Changed
 - **Ambient occlusion is off**: the game's own left a dark rim on the ground round Link's arms and legs. The sun's shadows are as they were (`docs/graphics.md`).

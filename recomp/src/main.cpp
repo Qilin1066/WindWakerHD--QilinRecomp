@@ -45,7 +45,6 @@
 
 #include <zstd.h>
 
-#include "accumulate.hpp"
 #include "assets.hpp"
 #include "bytes.hpp"
 #include "cfg.hpp"
@@ -89,7 +88,6 @@ int usage() {
                "  qilin cfg     <game> [--json out.json]\n"
                "  qilin coverage <game> [--list]\n"
                "  qilin suspects <game>\n"
-               "  qilin updates <game> [-o out.txt]   (state moved on a step at a time, by process kind)\n"
                "  qilin lift    <game> -o <dir> [--files n]\n"
                "  qilin wua     <file.wua>\n"
                "  qilin extract <file.wua> -o <folder> [--only prefix]\n"
@@ -335,18 +333,6 @@ int cmd_suspects(const Args& a) {
     return 0;
 }
 
-// What the program moves on a step at a time (accumulate.hpp), by process kind.
-int cmd_updates(const Args& a) {
-    const Image image = load_image(a);
-    Cfg cfg(image);
-    cfg.run();
-    const std::string report = updates_report(cfg);
-    Output out(a.out);
-    std::fputs(report.c_str(), out.get());
-    if (a.out) std::println("{}", report.substr(0, report.find(char(10))));
-    return 0;
-}
-
 // A C++ string literal holding s.
 std::string cpp_string(std::string_view s) {
     std::string q = "\"";
@@ -372,11 +358,6 @@ int cmd_lift(const Args& a) {
                                   image.branch_mismatches[0].second)};
     Cfg cfg(image);
     cfg.run();
-    // The state the program moves on a step at a time: those stores go
-    // through the runtime (none in a program without the game engine's
-    // process profiles).
-    const std::map<uint32_t, uint32_t> stepped = stepped_stores(cfg);
-    const std::map<uint32_t, SteppedCall> stepped_helper_calls = stepped_calls(cfg);
     const fs::path dir = *a.out;
     fs::create_directories(dir);
     // A file whose text is unchanged is left alone, so a build after an update
@@ -491,7 +472,7 @@ int cmd_lift(const Args& a) {
         if (!f.calls.empty() || !f.tails.empty() || !f.icalls.empty() || !f.itails.empty() || !f.jtabs.empty() || f.falls_into ||
             f.insns.size() > 32 || breaks_abi.contains(start))
             continue;
-        LiftInput input = lift_input(cfg, f, &stepped, &stepped_helper_calls);
+        LiftInput input = lift_input(cfg, f);
         const Lifted l = lift(input);
         if (!l.ok) continue;
         const std::string open = std::format("void {}(Cpu& c) {{\n", fn_name(start));
@@ -543,7 +524,7 @@ int cmd_lift(const Args& a) {
     for (const auto& [start, f] : functions) {
         header += std::format("void {}(::qilin::rt::Cpu& c);\n", fn_name(start));
         table[start] = fn_name(start);
-        LiftInput input = lift_input(cfg, f, &stepped, &stepped_helper_calls);
+        LiftInput input = lift_input(cfg, f);
         input.keeps_abi = [&](uint32_t t) {
             if (functions.contains(t)) return !breaks_abi.contains(t);
             const ImageImport* m = image.import_at(t);
@@ -603,8 +584,6 @@ int cmd_lift(const Args& a) {
 
     size_t insns = 0;
     for (const auto& [start, f] : functions) insns += f.insns.size();
-    if (!stepped.empty())
-        std::println("{} stepped stores passed through the runtime, {} calls of vector helpers wrapped", stepped.size(), stepped_helper_calls.size());
     std::println("{} functions: {} lifted ({}), {} stubs; {} of {} instructions lifted ({}); {} imported functions; {} files",
                  n, lifted, percent(lifted, n, 1), stubs, lifted_insns, insns, percent(lifted_insns, insns, 1),
                  import_functions, files + 3);
@@ -1025,7 +1004,6 @@ int main(int argc, char** argv) {
         if (a.command == "cfg") return cmd_cfg(a);
         if (a.command == "coverage") return cmd_coverage(a);
         if (a.command == "suspects") return cmd_suspects(a);
-        if (a.command == "updates") return cmd_updates(a);
         if (a.command == "lift") return cmd_lift(a);
         if (a.command == "wua") return cmd_wua(a);
         if (a.command == "extract") return cmd_extract(a);
