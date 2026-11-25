@@ -303,7 +303,8 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/system_font.cpp
 add_library(windwaker_cafe STATIC ${CMAKE_CURRENT_BINARY_DIR}/system_font.cpp windwaker/src/boot.cpp windwaker/src/coreinit.cpp
     windwaker/src/guest_format.cpp windwaker/src/kernel.cpp windwaker/src/keyboard.cpp windwaker/src/sync.cpp windwaker/src/alarm.cpp
     windwaker/src/memory.cpp windwaker/src/input.cpp windwaker/src/vpad.cpp windwaker/src/fs.cpp windwaker/src/dynload.cpp windwaker/src/procui.cpp
-    windwaker/src/crt.cpp windwaker/src/offline.cpp windwaker/src/gx2.cpp windwaker/src/ax.cpp windwaker/src/frame_rate.cpp)
+    windwaker/src/crt.cpp windwaker/src/offline.cpp windwaker/src/gx2.cpp windwaker/src/ax.cpp windwaker/src/frame_rate.cpp
+    windwaker/src/vecmath.cpp)
 target_include_directories(windwaker_cafe PUBLIC windwaker/src host/include)
 target_link_libraries(windwaker_cafe PUBLIC qilin_rt qilin_game)
 target_compile_options(windwaker_cafe PRIVATE ${windwaker_warnings})
