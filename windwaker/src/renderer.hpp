@@ -60,6 +60,10 @@ public:
     // Carry out a frame (on the GPU thread).
     void render(const gx2::Frame& frame);
 
+    // Carry out part of the frame being recorded, before its swap (on the
+    // GPU thread; gx2::set_renderer): render() then does the rest.
+    void part(gx2::Frame& part);
+
     // The television's and the GamePad's pictures as of the last frame
     // drawn (for Display::present_image/present_images), and its number;
     // 0 before the first.
