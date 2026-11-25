@@ -11,8 +11,10 @@ namespace qilin::shader_blob {
 namespace {
 uint32_t u32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 uint64_t u64(const uint8_t* p) { return uint64_t(u32(p)) | uint64_t(u32(p + 4)) << 32; }
-constexpr size_t kKept = 3;  // chunks kept unpacked
+constexpr size_t kKept = 48;  // chunks kept unpacked (48 MB)
 }  // namespace
+
+void Reader::Free::operator()(ZSTD_DCtx_s* c) const { ZSTD_freeDCtx(c); }
 
 std::optional<Reader> Reader::open(const std::string& path, std::string& error) {
     std::ifstream in(path, std::ios::binary);
@@ -62,7 +64,8 @@ std::optional<std::vector<uint32_t>> Reader::find(uint64_t key, std::string& err
     if (kept == unpacked_.end()) {
         const Chunk& c = chunks_[it->chunk];
         std::vector<uint8_t> out(c.unpacked);
-        const size_t got = ZSTD_decompress(out.data(), out.size(), file_.data() + c.at, c.packed);
+        if (!context_) context_.reset(ZSTD_createDCtx());
+        const size_t got = ZSTD_decompressDCtx(context_.get(), out.data(), out.size(), file_.data() + c.at, c.packed);
         if (ZSTD_isError(got) || got != c.unpacked) {
             error = std::string("a shader chunk doesn't unpack: ") + (ZSTD_isError(got) ? ZSTD_getErrorName(got) : "wrong size");
             return std::nullopt;

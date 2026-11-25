@@ -8,22 +8,27 @@
 // chunk unpacked; then each chunk's: where it starts in the file, its size
 // packed and unpacked; then the chunks, each a Zstandard frame. Modules
 // are in the order the game's files hold them, so a scene's shaders share
-// few chunks.
+// few chunks. Chunks of 1 MB at most (version 2; 16 MB in version 1): a
+// shader the renderer hasn't read yet costs unpacking its chunk, 0.65 ms at
+// 1 MB against about 8 at 16, in the middle of a frame.
 //
 // Runtime code: no std::format.
 #pragma once
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+struct ZSTD_DCtx_s;
+
 namespace qilin::shader_blob {
 
 constexpr uint32_t kMagic = 0x56505351;  // "QSPV"
-constexpr uint32_t kVersion = 1;
-constexpr uint32_t kChunkBytes = 16u << 20;  // a chunk's size unpacked, at most
+constexpr uint32_t kVersion = 2;
+constexpr uint32_t kChunkBytes = 1u << 20;  // a chunk's size unpacked, at most (the largest module is 649 KB)
 
 struct Entry {
     uint64_t key;
@@ -49,6 +54,10 @@ private:
     std::vector<Chunk> chunks_;
     std::map<uint32_t, std::vector<uint8_t>> unpacked_;  // the chunks kept
     std::vector<uint32_t> recent_;                       // in the order used, oldest first
+    struct Free {
+        void operator()(ZSTD_DCtx_s* c) const;
+    };
+    std::unique_ptr<ZSTD_DCtx_s, Free> context_;  // Zstandard's, made once
 };
 
 }  // namespace qilin::shader_blob
