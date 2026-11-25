@@ -513,7 +513,7 @@ void record(rt::Cpu& c, const char* name, const RecordSpec& spec) {
     if (k.reads && &t == &g_frame) copier_want(k.reads);
     k.data_at = static_cast<uint32_t>(t.words.size());
     k.data_size = static_cast<uint32_t>(words.size());
-    t.words.insert(t.words.end(), words.begin(), words.end());
+    if (!words.empty()) t.words.insert(t.words.end(), words.begin(), words.end());  // (most calls copy nothing)
     t.commands.push_back(k);
 }
 
