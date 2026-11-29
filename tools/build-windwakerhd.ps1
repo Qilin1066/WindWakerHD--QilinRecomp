@@ -26,7 +26,10 @@ param(
     [switch]$Pull,
     [switch]$ChooseGame,
     [switch]$Play,     # start the game if it's built (Play Wind Waker HD.bat); else build it, then start it
-    [switch]$Msvc      # Visual Studio's compiler, not Clang
+    [switch]$Msvc,     # Visual Studio's compiler, not Clang
+    [switch]$Launcher, # build and open the controller-compatible menu
+    [string]$LauncherBuild = "", # the running launcher build, used on update
+    [switch]$Clean     # clean and rebuild the game when the launcher requests it
 )
 $ErrorActionPreference = "Stop"
 trap {   # any failure: say what in one red line, and end with an error code
@@ -119,6 +122,22 @@ if ($onWindows) {
     throw "CMake isn't installed."
 }
 
+if ($Launcher) {
+    if (-not $onWindows) { throw "The source launcher is built on Windows." }
+    if (-not $LauncherBuild) {
+        $LauncherBuild = if (Test-Path (Join-Path $build "CMakeCache.txt")) { $build } else { Join-Path $root "build-game" }
+    }
+    $launcherConfigure = @("-S", $root, "-B", $LauncherBuild, "-DSDL_RENDER=ON", "-DQILIN_HOST=ON")
+    if (-not (Test-Path (Join-Path $LauncherBuild "CMakeCache.txt"))) {
+        $launcherConfigure += @("-G", "Visual Studio 17 2022", "-A", "x64")
+    }
+    Invoke-Step "Configuring the launcher" "cmake" $launcherConfigure
+    Invoke-Step "Building the launcher" "cmake" @("--build", $LauncherBuild, "--config", "Release", "--target", "qilin_launcher", "--parallel")
+    $launcherExe = Join-Path $LauncherBuild "launcher/Play The Wind Waker HD.exe"
+    Start-Process -FilePath $launcherExe -WorkingDirectory (Split-Path -Parent $launcherExe) -WindowStyle Hidden
+    exit 0
+}
+
 if ($Pull) {
     Write-Host "== Getting the latest code" -ForegroundColor Cyan
     & git -C $root pull --ff-only
@@ -173,7 +192,16 @@ if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 Invoke-Step "Configuring" "cmake" $configure
 Set-Content -Path $gameFile -Value $Game -Encoding UTF8
 $buildArgs = @("--build", $build, "--config", "Release", "--target", "windwakerhd", "--parallel")
-if ($zig) { $buildArgs += "$jobs" } elseif ($onWindows) { $buildArgs += @("--", "/p:CL_MPCount=$jobs") }
+# Clean only the game's build graph. The launcher may be running from this build tree.
+if ($zig) {
+    if ($Clean) { Invoke-Step "Cleaning the game" $ninja @("-C", $build, "-t", "clean", "windwakerhd") }
+    $buildArgs += "$jobs"
+} elseif ($onWindows) {
+    $buildArgs += @("--", "/p:CL_MPCount=$jobs")
+    if ($Clean) { $buildArgs += "/t:Rebuild" }
+} elseif ($Clean) {
+    $buildArgs += "--clean-first"
+}
 Invoke-Step "Building The Wind Waker HD (the first time lifts and compiles the whole game: a long while)" "cmake" $buildArgs
 $exe = if ($onWindows) { ".exe" } else { "" }
 $built = @((Join-Path $build "Release/windwakerhd$exe"), (Join-Path $build "windwakerhd$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1

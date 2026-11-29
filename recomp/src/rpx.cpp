@@ -93,9 +93,15 @@ const KnownBuild* known_build(std::string_view sha256_hex) {
 
 std::expected<Rpx, std::string> Rpx::load(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) return bad("cannot open " + path.string());
+    if (!in) {
+        const auto name = path.u8string();
+        return bad("cannot open " + std::string(name.begin(), name.end()));
+    }
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (in.bad()) return bad("cannot read " + path.string());
+    if (in.bad()) {
+        const auto name = path.u8string();
+        return bad("cannot read " + std::string(name.begin(), name.end()));
+    }
     return parse(bytes);
 }
 

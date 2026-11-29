@@ -41,7 +41,10 @@ bool same_name(std::string_view a, std::string_view b) {
 std::expected<Wua, std::string> Wua::open(const std::filesystem::path& path) {
     Wua w;
     w.in_.open(path, std::ios::binary);
-    if (!w.in_) return bad("cannot open " + path.string());
+    if (!w.in_) {
+        const auto name = path.u8string();
+        return bad("cannot open " + std::string(name.begin(), name.end()));
+    }
     w.in_.seekg(0, std::ios::end);
     w.file_size_ = static_cast<uint64_t>(w.in_.tellg());
     if (w.file_size_ < kFooterSize) return bad("too small to be a ZArchive");

@@ -24,7 +24,7 @@ Plays from the title through the prologue to Outset Island, with sound and saves
 
 ### From the source on Windows
 
-With Visual Studio 2022 17.10 or newer ("Desktop development with C++") installed, double-click **`Play Wind Waker HD.bat`**. The first time, it asks for your copy with a file picker and builds the game, which takes a while; then it starts it. **`Update Wind Waker HD.bat`** gets the latest code, rebuilds and starts the game; **`Test Wind Waker HD.bat`** does the same and keeps the logs in a `logs` folder beside the project's folder. With Python installed they build with zig's Clang (installed with pip), whose build of the game runs about a third faster than Visual Studio's; `-Msvc` on `tools/build-windwakerhd.ps1` picks Visual Studio's.
+With Visual Studio 2022 17.10 or newer ("Desktop development with C++") installed, double-click **`Play Wind Waker HD.bat`** to open the controller-compatible launcher. Choose your copy if needed, then use the D-pad or left stick and confirm to select Play. The menu can also rebuild the game and check for source updates. To start it from Steam, add the `Play The Wind Waker HD.exe` found in the build folder's `launcher` directory after the first launch. **`Update Wind Waker HD.bat`** gets the latest code, rebuilds and starts the game; **`Test Wind Waker HD.bat`** does the same and keeps the logs in a `logs` folder beside the project's folder. With Python installed they build with zig's Clang (installed with pip), whose build of the game runs about a third faster than Visual Studio's; `-Msvc` on `tools/build-windwakerhd.ps1` picks Visual Studio's.
 
 ### Linux and macOS
 

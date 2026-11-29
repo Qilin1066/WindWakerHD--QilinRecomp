@@ -3,6 +3,7 @@
 // <game> is the game's executable however you have it: the .rpx itself, a
 // folder that holds code/ (a dump's layout), or a .wua archive.
 //
+//   qilin identify <game> --json           whether the launcher can use this copy
 //   qilin info    <game> [--json out.json]   SHA-256, supported build, entry point, sections, imports
 //   qilin imports <game>                     every library imported and each name taken from it
 //   qilin symbols <game> [-o out.txt]        the symbol table
@@ -41,6 +42,13 @@
 #include <string>
 #include <string_view>
 #include <thread>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+#endif
 #include <vector>
 
 #include <zstd.h>
@@ -79,6 +87,7 @@ int usage() {
     std::print(stderr,
                "qilin " QILIN_VERSION "\n"
                "usage (<game>: the .rpx, a folder holding code/, or a .wua):\n"
+               "  qilin identify <game> --json\n"
                "  qilin info    <game> [--json out.json]\n"
                "  qilin imports <game>\n"
                "  qilin symbols <game> [-o out.txt]\n"
@@ -189,6 +198,31 @@ void list_words(std::FILE* out, std::span<const uint8_t> bytes, uint32_t base) {
         const ppc::Insn in = ppc::decode(read_be32(bytes.data() + i));
         std::println(out, "{:08x} {:08x} {}", pc, in.word, ppc::disasm(in, pc));
     }
+}
+
+int cmd_identify(const char* input) {
+    std::filesystem::path path = input;
+#ifdef _WIN32
+    int argc = 0;
+    if (auto argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        if (argc >= 3) path = argv[2];
+        LocalFree(argv);
+    }
+#endif
+    const auto rpx = load_game_rpx(path);
+    if (!rpx) {
+        std::println(stderr, "{}", rpx.error());
+        std::println(R"({{"ok": false, "title": "", "id": "", "version": "", "message": "The recompiler could not read that copy."}})");
+        return 2;
+    }
+    const KnownBuild* build = known_build(rpx->sha256);
+    if (!build) {
+        std::println(R"({{"ok": false, "title": "", "id": "", "version": "", "message": "This build supports Wind Waker HD for Europe and Australia."}})");
+        return 3;
+    }
+    std::println(R"({{"ok": true, "title": "{}", "id": "{}", "version": "{}", "message": "Found {}."}})",
+                 build->title, build->title_id, build->version, build->title);
+    return 0;
 }
 
 int cmd_info(const Args& a) {
@@ -994,6 +1028,10 @@ int main(int argc, char** argv) {
     }
     if (argc < 3) return usage();
     try {
+        if (std::string_view(argv[1]) == "identify") {
+            if (argc != 4 || std::string_view(argv[3]) != "--json") return usage();
+            return cmd_identify(argv[2]);
+        }
         const Args a = parse_args(std::span(argv, static_cast<size_t>(argc)));
         if (a.command == "info") return cmd_info(a);
         if (a.command == "imports") return cmd_imports(a);
