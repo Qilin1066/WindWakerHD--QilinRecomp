@@ -19,6 +19,11 @@ bool ends_with_nocase(std::string_view s, std::string_view suffix) {
                       [](char x, char y) { return x == lower(y); });
 }
 
+bool has_extension(const fs::path& path, std::string_view extension) {
+    const auto ext = path.extension().u8string();
+    return ends_with_nocase(std::string_view(reinterpret_cast<const char*>(ext.data()), ext.size()), extension);
+}
+
 // The executable in a .wua: <title>/code/<name>.rpx, exactly one.
 std::expected<const Wua::Entry*, std::string> find_rpx(const Wua& wua, const std::string& title) {
     std::vector<const Wua::Entry*> found;
@@ -59,7 +64,7 @@ std::expected<GameFiles, std::string> open_game_files(const fs::path& game, cons
         files.folder = fs::is_directory(game / "code", ec) ? game : game.parent_path();
         return files;
     }
-    if (ends_with_nocase(game.string(), ".wua")) {
+    if (has_extension(game, ".wua")) {
         auto wua = Wua::open(game);
         if (!wua) return std::unexpected(wua.error());
         auto rpx = find_rpx(*wua, title);
@@ -81,13 +86,16 @@ std::expected<Rpx, std::string> load_game_rpx(const fs::path& game, const std::s
         if (!fs::is_directory(code, ec)) code = game;
         std::vector<fs::path> found;
         for (fs::directory_iterator it(code, ec), end; !ec && it != end; it.increment(ec))
-            if (it->is_regular_file(ec) && ends_with_nocase(it->path().filename().string(), ".rpx"))
+            if (it->is_regular_file(ec) && has_extension(it->path(), ".rpx"))
                 found.push_back(it->path());
-        if (found.size() != 1)
-            return std::unexpected("expected one .rpx in " + code.string() + ", found " + std::to_string(found.size()));
+        if (found.size() != 1) {
+            const auto name = code.u8string();
+            return std::unexpected("expected one .rpx in " + std::string(name.begin(), name.end()) +
+                                   ", found " + std::to_string(found.size()));
+        }
         return Rpx::load(found[0]);
     }
-    if (ends_with_nocase(game.string(), ".wua")) return from_wua(game, title);
+    if (has_extension(game, ".wua")) return from_wua(game, title);
     return Rpx::load(game);
 }
 

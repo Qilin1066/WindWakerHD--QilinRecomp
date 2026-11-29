@@ -201,6 +201,9 @@ qilin_tool(qilin_core)
 
 add_executable(qilin recomp/src/main.cpp)
 target_link_libraries(qilin PRIVATE qilin_core qilin_zstd_compress qilin_warnings)
+if(WIN32)
+    target_link_libraries(qilin PRIVATE shell32)
+endif()
 qilin_tool(qilin)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 
@@ -210,6 +213,28 @@ target_include_directories(qilin_rt PUBLIC runtime/include)
 target_link_libraries(qilin_rt PRIVATE qilin_warnings)
 
 enable_testing()
+if(WIN32 AND QILIN_HOST)
+    # The same launcher UI as the other projects, using this checkout's
+    # source build and fast-forward update because there is no player kit.
+    # The Zig source build does not supply a Windows resource compiler.
+    if(CMAKE_CXX_COMPILER_ARG1 STREQUAL "c++")
+        set(QILIN_WINDOWS_RESOURCES OFF)
+    endif()
+    include(tools/player-kit/launcher/launcher.cmake)
+    qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR}
+        LIBRARIES qilin_imgui qilin_volk SDL3::SDL3-static)
+    target_sources(qilin_launcher PRIVATE tools/player-kit/source-launcher.cpp)
+    target_compile_definitions(qilin_launcher PRIVATE
+        WINDWAKER_LAUNCHER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        WINDWAKER_LAUNCHER_QILIN="$<TARGET_FILE:qilin>")
+    add_dependencies(qilin_launcher qilin)
+    set_target_properties(qilin_launcher PROPERTIES
+        OUTPUT_NAME "Play The Wind Waker HD"
+        RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_CURRENT_BINARY_DIR}/launcher>")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/launcher/kit")
+    configure_file(tools/player-kit/game.txt "${CMAKE_CURRENT_BINARY_DIR}/launcher/kit/game.txt" COPYONLY)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/launcher/kit/VERSION" CONTENT "${PROJECT_VERSION}\n")
+endif()
 add_executable(qilin_tests recomp/tests/tests.cpp)
 target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)
 qilin_tool(qilin_tests)

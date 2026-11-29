@@ -1,0 +1,11 @@
+game=windwakerhd
+title=The Wind Waker HD
+exe=windwakerhd.exe
+boot=cking.rpx
+build=The Wind Waker HD (Europe/Australia)
+package=WindWakerHD--QilinRecomp
+input=file
+input_extensions=wua;rpx
+identify={qilin} identify {input} --json
+input_noun=game
+input_hint=Choose a .wua or the .rpx inside an extracted copy's code folder, or drag that copy's folder onto the window.
