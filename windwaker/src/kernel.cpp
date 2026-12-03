@@ -234,6 +234,7 @@ void start_host_thread(void (*fn)(void*), void* arg) {
         nullptr, kHostStack,
         [](LPVOID p) -> DWORD {
             std::unique_ptr<Start> s(static_cast<Start*>(p));
+            rt::prepare_crash_stack();  // lifted calls nest deep: an overflow is reported too
             s->fn(s->arg);
             return 0;
         },
@@ -250,6 +251,7 @@ void start_host_thread(void (*fn)(void*), void* arg) {
         &id, &attr,
         [](void* p) -> void* {
             std::unique_ptr<Start> s(static_cast<Start*>(p));
+            rt::prepare_crash_stack();  // lifted calls nest deep: an overflow is reported too
             s->fn(s->arg);
             return nullptr;
         },
