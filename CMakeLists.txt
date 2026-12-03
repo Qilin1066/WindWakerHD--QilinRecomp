@@ -175,6 +175,13 @@ if(QILIN_HOST)
     target_link_libraries(qilin_audio_out_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_audio_out_test COMMAND qilin_audio_out_test)
     set_tests_properties(qilin_audio_out_test PROPERTIES TIMEOUT 60)
+
+    # The data folder from WINDWAKERHD_SAVE_DIR named in Japanese and with accents: created where it says, a file
+    # written and read back there (Mario Kart Double Dash's test).
+    add_executable(qilin_paths_test host/tests/paths_test.cpp)
+    target_include_directories(qilin_paths_test PRIVATE runtime/include)  # (qilin/path.hpp)
+    target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_warnings)
+    add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
 endif()
 
 # ---- The game's files: runtime code too (no std::format) ----
