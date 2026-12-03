@@ -257,6 +257,11 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         if (menu.quit_requested()) break;
         if (exit_after > 0 && std::chrono::steady_clock::now() - window_opened > std::chrono::milliseconds(exit_after)) break;
         if (menu.take_dump_request()) renderer.dump_next(menu.dump_folder());
+        // Full screen as last left (F11, Alt+Enter), kept for the next start.
+        if (display.take_fullscreen_changed() && display.fullscreen() != settings.fullscreen) {
+            settings.fullscreen = display.fullscreen();
+            if (!windwaker::save_settings(folder, settings)) qilin::rt::log("the settings can't be saved");
+        }
         if (dumps_made < dump_seconds.size() &&
             std::chrono::steady_clock::now() - window_opened > std::chrono::duration<double>(dump_seconds[dumps_made])) {
             const char* dir = std::getenv("QILIN_DUMP_DIR");
