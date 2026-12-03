@@ -282,8 +282,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (line.front() == '[') {
             if (line.back() != ']') return fail("a section is written [name]");
             section = lower(trim(line.substr(1, line.size() - 2)));
-            if (section != "display" && section != "controls" && section != "console")
-                return fail("there's no section [" + section + "] (display, controls, console)");
+            if (section != "display" && section != "sound" && section != "controls" && section != "console")
+                return fail("there's no section [" + section + "] (display, sound, controls, console)");
             return true;
         }
         const size_t eq = line.find('=');
@@ -408,6 +408,16 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                             "' (preset fullscreen monitor scaling smooth look scanlines mask widescreen internal_scale fxaa fsr "
                             "fsr_sharpness shadow_resolution light_resolution texture_lod_bias bloom anisotropy vsync frame_interpolation interpolation_delay gpu "
                             "performance_overlay match_refresh variable_refresh gamepad_screen gamepad_size)");
+            }
+            return true;
+        }
+        if (section == "sound") {
+            if (name == "volume") {
+                if (!number(s.volume, 0, 100)) return false;
+            } else if (name == "mute_unfocused") {
+                if (!boolean(s.mute_unfocused)) return false;
+            } else {
+                return fail("[sound] has no '" + name + "' (volume mute_unfocused)");
             }
             return true;
         }
@@ -585,6 +595,12 @@ std::string settings_text(const Settings& s) {
         "# gamepad_size: the inset's width, as a percentage of the window's, 10 to 50.\n"
         "gamepad_screen = " + gamepad_screen_name(s.gamepad_screen) + "\n"
         "gamepad_size = " + std::to_string(s.gamepad_size) + "\n"
+        "\n"
+        "[sound]\n"
+        "# The game's sound, 0 to 100 (percent of it as made), and whether it is silent while another\n"
+        "# program's window has the keyboard.\n"
+        "volume = " + std::to_string(s.volume) + "\n"
+        "mute_unfocused = " + b(s.mute_unfocused) + "\n"
         "\n"
         "[controls]\n"
         "# The controller the game is given: pro (a Wii U Pro Controller: the game on the television alone)\n"

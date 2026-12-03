@@ -199,6 +199,8 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         } else {
             audio.push(lr, frames, rate);
         }
+        // What the output has to say (no device, one lost, one playing again), in the log; the game goes on in any case.
+        for (const std::string& note : audio.take_notes()) qilin::rt::log("%s", note.c_str());
     });
     // The two pictures: the television's, and the GamePad's in a corner, in
     // a window of its own, swapped in by Tab, or hidden (the settings' "The
@@ -368,6 +370,8 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             display.set_post({settings.fxaa, settings.fsr, 2.0f * (1.0f - float(settings.fsr_sharpness) / 100.0f)});
         }
         const bool rumble = settings.rumble && windwaker::rumble_on() && !menu.is_open();
+        // The sound's volume as the settings have it, silent while another window has the keyboard if they ask.
+        audio.set_volume(settings.volume, settings.mute_unfocused && !display.focused());
         display.rumble(rumble);  // (each turn: it is renewed a quarter of a second at a time)
         display.set_inset(screen == GamePadScreen::inset ? float(settings.gamepad_size) / 100.0f : 0.0f);
         const int now = int(screen) * 2 + (pad_in_front ? 1 : 0);

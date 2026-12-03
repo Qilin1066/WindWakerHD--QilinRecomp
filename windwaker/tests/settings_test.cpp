@@ -50,12 +50,16 @@ int main() {
     changed.gamepad_size = 42;
     changed.language = "german";
     changed.tv_sound = "surround";
+    changed.volume = 35, changed.mute_unfocused = true;
     changed.controls[kCtlA] = {{Binding::kMouse, 0, {}}, {Binding::kKey, 0, "Left Shift"}};
     changed.controls[kCtlZR].clear();
     check(parse_settings(settings_text(changed), back, error), ("changed settings don't read back: " + error).c_str());
     check(settings_text(back) == settings_text(changed), "changed settings read back differently");
     check(back.gamepad_screen == GamePadScreen::window && back.gamepad_size == 42, "the GamePad's screen");
     check(back.language == "german" && back.tv_sound == "surround", "the console's settings");
+    check(d.volume == 100 && !d.mute_unfocused && back.volume == 35 && back.mute_unfocused, "the sound's volume, and silence in the background");
+    check(refused("[sound]\nvolume = 101\n", "line 2:"), "a volume over 100");
+    check(refused("[sound]\ndevice = Speakers\n", "line 2:"), "a sound setting there isn't");
     check(back.controls[kCtlZR].empty() && back.controls[kCtlA].size() == 2, "the controls");
 
     // The enhancements: resolution in percent (or the other recomps' multiples), AA, FSR, shadows, LOD, bloom.
