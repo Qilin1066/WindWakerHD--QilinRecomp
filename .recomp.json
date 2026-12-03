@@ -26,5 +26,5 @@
   "tags": [
     "in-progress"
   ],
-  "notes": "Plays from the title through the prologue to Outset Island, with sound and saves, at the game's own 30 frames a second (shown at the display's refresh rate by frame interpolation); not yet tested further. No download yet: it is built from source."
+  "notes": "Plays from the title through the prologue to Outset Island, with sound and saves, at the game's own 30 frames a second (shown at the display's refresh rate by frame interpolation). No download yet: it is built from source."
 }

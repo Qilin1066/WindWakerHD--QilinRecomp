@@ -6,7 +6,7 @@ A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, 
 
 ## Status
 
-Plays from the title through the prologue to Outset Island, with sound and saves, at the game's own 30 frames a second (shown at the display's refresh rate with frame interpolation). Not yet tested further.
+Plays from the title through the prologue to Outset Island, with sound and saves, at the game's own 30 frames a second (shown at the display's refresh rate with frame interpolation).
 
 | Part | State |
 |---|---|
