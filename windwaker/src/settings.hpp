@@ -1,6 +1,6 @@
 // The settings file: windwakerhd.ini in the game's data folder
 // (host/paths.hpp), as the other Qilin recomps keep theirs: [display],
-// [controls] and [console] sections, written with every key and its comments
+// [sound], [controls] and [console] sections, written with every key and its comments
 // the first time the game runs. The settings menu (F1 or Esc in the game)
 // changes them and saves them back; the file can be edited by hand too. A
 // preset sets the enhancements' defaults and any key after it overrides one.
@@ -100,6 +100,9 @@ struct Settings {
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
     GamePadScreen gamepad_screen = GamePadScreen::inset;
     unsigned gamepad_size = 30;       // inset: the GamePad's picture's width, as a percentage of the window's
+    // [sound]
+    unsigned volume = 100;        // the game's sound, 0-100 (percent of it as made)
+    bool mute_unfocused = false;  // silent while another program's window has the keyboard
     // [controls]
     Controller controller = Controller::pro;
     bool rumble = true;  // the GamePad's rumble on the controller

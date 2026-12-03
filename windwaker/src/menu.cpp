@@ -784,6 +784,11 @@ void Menu::display_page() {
 }
 
 void Menu::game_page() {
+    ImGui::SeparatorText("Sound");
+    int volume = int(s_.volume);
+    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = unsigned(volume);
+    ImGui::Checkbox("Silent while another window is in front", &s_.mute_unfocused);
+
     ImGui::SeparatorText("The Wii U's own settings (read the next time the game starts)");
     const auto combo = [](const char* label, std::string& value, const char* const* names, const char* const* labels, int n) {
         int at = 0;
