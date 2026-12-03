@@ -448,6 +448,8 @@ int main(int argc, char** argv) {
 #endif
     rt::install_crash_handler();
 #if QILIN_WINDOW
+    // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
+    qilin::host::set_fatal_handler([](const char* message) { qilin::rt::fatal(nullptr, "%s", message); });
     const std::filesystem::path folder = qilin::host::user_folder();
     open_log(folder);
 #endif
