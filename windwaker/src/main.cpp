@@ -232,6 +232,15 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     const host::Display::Frame tv{1, 1, tv_pixel, tv_aspect, 1080}, pad{1, 1, pad_pixel, 854.0f / 480.0f, 480};
     uint64_t shown_swap = ~uint64_t{0};
     uint64_t shown_picture = ~uint64_t{0};
+    // F9's pictures: the renderer's picture last shown as the window's main
+    // one (the GamePad's, swapped in front), read back on this thread while
+    // it is still on the screen (Renderer::read_back).
+    host::Display::Drawn captured{};
+    menu.set_frame_source([&renderer, &captured](std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
+        if (!captured.image || !renderer.read_back(captured, rgba)) return false;
+        width = captured.width, height = captured.height;
+        return rgba.size() == size_t{width} * height * 4;
+    });
     // The display's refreshes, for frame interpolation's timing: a present
     // returns just after one (it waits for the picture before to be shown).
     auto presented_at = std::chrono::steady_clock::now();
@@ -430,6 +439,8 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             else display.present_image(pics.tv.image, pics.tv.view, pics.tv.width, pics.tv.height, pics.tv.aspect, pics.tv.lines);
             if (screen == GamePadScreen::window) display.present_second(&pics.drc);
             shown = now;
+            captured = pad_in_front && pics.drc.image ? pics.drc : pics.tv;
+            menu.frame_shown();  // (F9: a capture takes it)
         } else if (!pics.tv.image && (now != shown || swaps != shown_swap)) {
             shown_swap = swaps;
             pixel(tv_pixel, tv_colour);

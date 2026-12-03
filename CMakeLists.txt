@@ -143,7 +143,7 @@ if(QILIN_HOST)
         target_compile_options(qilin_imgui PRIVATE -w)
     endif()
 
-    add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/audio.cpp host/src/paths.cpp)
+    add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/audio.cpp host/src/paths.cpp host/src/capture.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE runtime/include)  # (qilin/path.hpp)
     target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
     # Vulkan structures are written {sType} with the rest zeroed: that's the idiom, not a mistake.
@@ -509,6 +509,8 @@ if(QILIN_HOST)
         windwaker/src/interpolate.cpp windwaker/src/pipelines.cpp)
     target_link_libraries(windwaker_window PUBLIC windwaker_cafe qilin_host qilin_imgui SDL3::SDL3-static)
     target_compile_options(windwaker_window PRIVATE ${windwaker_warnings})
+    # The menu's About line and F9's info.txt say the version (it was "?": the define was only the program's).
+    target_compile_definitions(windwaker_window PRIVATE WINDWAKERHD_VERSION="${PROJECT_VERSION}")
     # Vulkan structures written {sType} with the rest zeroed, as in the host layer.
     if(NOT MSVC)
         target_compile_options(windwaker_window PRIVATE -Wno-missing-field-initializers)
@@ -585,6 +587,13 @@ target_include_directories(qilin_layout_test PRIVATE host/include)
 target_link_libraries(qilin_layout_test PRIVATE qilin_warnings)
 qilin_tool(qilin_layout_test)
 add_test(NAME qilin_layout_test COMMAND qilin_layout_test)
+# A capture's files, the PNG and tar writers (capture.cpp), read back by an
+# independent reading of each format (from Ridge Racer 7's and Mario Kart: Double Dash!!'s).
+add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
+target_include_directories(qilin_capture_test PRIVATE host/include)
+target_link_libraries(qilin_capture_test PRIVATE qilin_warnings)
+qilin_tool(qilin_capture_test)
+add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 add_executable(qilin_frame_times_test host/tests/frame_times_test.cpp)
 target_include_directories(qilin_frame_times_test PRIVATE host/include)
 target_link_libraries(qilin_frame_times_test PRIVATE qilin_warnings)

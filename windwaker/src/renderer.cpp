@@ -2900,6 +2900,7 @@ struct Renderer::Impl {
     // between<f>_<alpha>.ppm: alpha of the way from frame f-1 to f).
     bool dumping_between(uint64_t f) const { return dump_between && f + 1 >= dump_between && f <= dump_between + 1; }
     VkCommandPool dump_pool = VK_NULL_HANDLE;
+    VkCommandPool read_back_pool = VK_NULL_HANDLE;  // Renderer::read_back's (the main thread's)
     void save_picture(const Picture& p, const std::string& name) {
         if (!dump_pool) {
             VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -3591,6 +3592,7 @@ Renderer::~Renderer() {
     vkDestroySampler(dev, d.compare_sampler, nullptr);
     if (d.probe_pool) vkDestroyQueryPool(dev, d.probe_pool, nullptr);
     if (d.dump_pool) vkDestroyCommandPool(dev, d.dump_pool, nullptr);
+    if (d.read_back_pool) vkDestroyCommandPool(dev, d.read_back_pool, nullptr);
     vkDestroyPipelineCache(dev, d.cache, nullptr);
     vkDestroyPipelineLayout(dev, d.layout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, d.set_layout, nullptr);
@@ -3615,6 +3617,95 @@ void Renderer::dump_next(const std::filesystem::path& folder) {
 Renderer::Pictures Renderer::latest() const {
     const std::lock_guard g(impl_->published_mutex);
     return impl_->published;
+}
+
+// A picture as shown (left in TRANSFER_SRC_OPTIMAL by the renderer and the
+// display alike), copied out through a buffer the CPU can read. Its own
+// command pool and buffer, so that nothing of the renderer's thread is
+// touched; a failure is logged and gives false, never a stop (a capture for a
+// report mustn't end the game it reports on).
+bool Renderer::read_back(const qilin::host::Display::Drawn& picture, std::vector<uint8_t>& rgba) {
+    Impl& d = *impl_;
+    rgba.clear();
+    if (!picture.image || !picture.width || !picture.height) return false;
+    const VkDevice dev = d.gpu.device;
+    const VkDeviceSize bytes = VkDeviceSize(picture.width) * picture.height * 4;
+    auto failed = [](VkResult r, const char* what) {
+        if (r >= 0) return false;
+        rt::log("renderer: the picture can't be read back (%s: %d)", what, int(r));
+        return true;
+    };
+    if (!d.read_back_pool) {
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.queueFamilyIndex = d.gpu.family;
+        if (failed(vkCreateCommandPool(dev, &pci, nullptr, &d.read_back_pool), "vkCreateCommandPool")) return false;
+    }
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkCommandBuffer c = VK_NULL_HANDLE;
+    bool ok = false;
+    [&] {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = bytes;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (failed(vkCreateBuffer(dev, &bci, nullptr, &buffer), "vkCreateBuffer")) return;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(dev, buffer, &req);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = d.gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (failed(vkAllocateMemory(dev, &mai, nullptr, &memory), "vkAllocateMemory")) return;
+        if (failed(vkBindBufferMemory(dev, buffer, memory, 0), "vkBindBufferMemory")) return;
+        if (failed(vkResetCommandPool(dev, d.read_back_pool, 0), "vkResetCommandPool")) return;
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = d.read_back_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (failed(vkAllocateCommandBuffers(dev, &ai, &c), "vkAllocateCommandBuffers")) return;
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (failed(vkBeginCommandBuffer(c, &bi), "vkBeginCommandBuffer")) return;
+        // After whatever the queue had before (the frame drawn, the present's sampling).
+        VkMemoryBarrier2 before{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        before.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        before.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        before.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        before.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1, dep.pMemoryBarriers = &before;
+        vkCmdPipelineBarrier2(c, &dep);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {picture.width, picture.height, 1};
+        vkCmdCopyImageToBuffer(c, picture.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        VkMemoryBarrier2 after{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        after.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        after.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        after.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        after.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        dep.pMemoryBarriers = &after;
+        vkCmdPipelineBarrier2(c, &dep);
+        if (failed(vkEndCommandBuffer(c), "vkEndCommandBuffer")) return;
+        VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        cbi.commandBuffer = c;
+        VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        si.commandBufferInfoCount = 1;
+        si.pCommandBufferInfos = &cbi;
+        {
+            const std::lock_guard q(host::queue_mutex());
+            if (failed(vkQueueSubmit2(d.gpu.queue, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit2")) return;
+            if (failed(vkQueueWaitIdle(d.gpu.queue), "vkQueueWaitIdle")) return;
+        }
+        void* mapped = nullptr;
+        if (failed(vkMapMemory(dev, memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory")) return;
+        const auto* p = static_cast<const uint8_t*>(mapped);
+        rgba.assign(p, p + bytes);
+        vkUnmapMemory(dev, memory);
+        ok = true;
+    }();
+    if (buffer) vkDestroyBuffer(dev, buffer, nullptr);
+    if (memory) vkFreeMemory(dev, memory, nullptr);
+    return ok;
 }
 
 Renderer::Pictures Renderer::due(std::chrono::steady_clock::time_point when) {

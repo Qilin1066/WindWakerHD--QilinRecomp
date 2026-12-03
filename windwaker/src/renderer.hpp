@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "gx2.hpp"
 #include "qilin/host/display.hpp"
@@ -79,6 +80,11 @@ public:
     // by then (with interpolation each picture is due at a refresh; without,
     // as soon as it's made). Pictures older than it are let go.
     Pictures due(std::chrono::steady_clock::time_point when);
+    // A picture of these, as last shown, read back as RGBA8 (F9's capture
+    // for a report; the bytes as stored, sRGB or not). On the main thread,
+    // after it was presented, while it is still the one on the screen. Waits
+    // for the GPU. False (and the log says why) if it can't be read.
+    bool read_back(const qilin::host::Display::Drawn& picture, std::vector<uint8_t>& rgba);
 
     // The display's refreshes, for interpolation's timing: when one happened
     // (a present just returned) and how far apart they are.

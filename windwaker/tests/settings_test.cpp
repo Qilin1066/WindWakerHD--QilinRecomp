@@ -105,6 +105,7 @@ int main() {
     check(refused("[display]\ngamepad_screen = beside\n", "line 2:"), "an unknown GamePad screen");
     check(refused("[console]\nlanguage = japanese\n", "line 2:"), "a language the release doesn't have");
     check(refused("[controls]\n\na = key:Escape\n", "line 3:"), "a key the program keeps");
+    check(refused("[controls]\na = key:F9\n", "line 2:"), "nor F9 (a capture for a report)");
     check(refused("[controls]\nhome = pad:Guide\n", "line 2:"), "a control the GamePad's settings don't have");
     check(refused("vsync = true\n", "line 1:"), "a key before any section");
     check(refused("[controls]\na = pad:A\na = pad:B\n", "line 3:"), "a control set twice");

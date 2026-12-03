@@ -82,7 +82,7 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
             return false;
         }
         if (key_reserved(name)) {
-            why = "key:" + name + " is kept for the program (Escape and F1 open the settings menu, F3 the frame times, F9 saves a frame for bug reports, F11 is full screen)";
+            why = "key:" + name + " is kept for the program (Escape and F1 open the settings menu, F3 the frame times, F9 a frame and a capture for a report, F11 is full screen)";
             return false;
         }
         b = {Binding::kKey, 0, name};

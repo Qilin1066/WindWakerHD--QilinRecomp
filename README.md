@@ -32,7 +32,7 @@ Run `tools/build-windwakerhd.ps1` under PowerShell, or the CMake commands under 
 
 ### In the game
 
-**F1 or Esc** (a controller: Back and Start together) pauses the game and opens the settings: **Controls** (Pro Controller or GamePad, bindings, rumble), **Display** (picture, refresh, the GamePad's screen, resolution, widescreen and other enhancements) and **Game** (language, TV sound). F3 shows frame times, F9 saves the next frame for a bug report, F11 or Alt+Enter is full screen. Settings (`windwakerhd.ini`), saves and the log are kept in `qilin/windwakerhd` in your per-user application data.
+**F1 or Esc** (a controller: Back and Start together) pauses the game and opens the settings: **Controls** (Pro Controller or GamePad, bindings, rumble), **Display** (picture, refresh, the GamePad's screen, resolution, widescreen and other enhancements) and **Game** (language, TV sound). F3 shows frame times, F9 captures the next pictures for a bug report (with the log and the settings, in one `.tar` in `captures` in the data folder: send it with the report; the renderer's own dump of the next frame goes to `frames` beside it), F11 or Alt+Enter is full screen. Settings (`windwakerhd.ini`), saves and the log (`windwakerhd.log`, and `windwakerhd.old.log` the run before) are kept in `qilin/windwakerhd` in your per-user application data.
 
 ## Building
 
