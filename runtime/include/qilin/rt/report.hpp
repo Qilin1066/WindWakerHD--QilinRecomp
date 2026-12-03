@@ -26,5 +26,10 @@ void report_crash(const char* what);
 // Report crashes the program didn't catch, then end it (exit code 70, as
 // fatal). Also an exception nothing caught (std::terminate).
 void install_crash_handler();
+// On Windows, room kept on this thread's stack for the handler (and on POSIX
+// a stack of its own for it), so a stack overflow is reported too: the
+// handler can't run on the stack that ran out. Each thread that may overflow
+// calls it once (install_crash_handler does, for its own).
+void prepare_crash_stack();
 
 }  // namespace qilin::rt
