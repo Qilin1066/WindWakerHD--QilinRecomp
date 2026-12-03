@@ -40,8 +40,10 @@ public:
 
     // Handle the window's events. False once the player has closed it.
     bool poll();
-    // The pad's buttons and the mouse's left button held now (PadButton bits),
-    // as of the last poll.
+    // The pads' buttons and the mouse's left button held now (PadButton bits),
+    // as of the last poll. Every controller connected is read, as one (each
+    // stick is whichever is pushed furthest). Nothing is held while another
+    // program's window has the keyboard's focus.
     uint32_t buttons() const;
     // A key by its SDL name ("X", "Space", "Left Shift"): a code for key_down,
     // or -1 if there's no such key. Whether it's held, as of the last poll
@@ -57,7 +59,7 @@ public:
     // The pad's gyroscope, as of the last poll: radians a second about its
     // own axes (x to its right, y up, z towards the player; anticlockwise
     // looking down an axis is positive), as SDL gives them. False (and 0s)
-    // without a pad that has one.
+    // without a pad that has one (the first that has, of several).
     bool gyro(float& x, float& y, float& z) const;
     bool has_gyro() const;
     // How far the mouse moved over the window during the last poll (window
@@ -67,7 +69,10 @@ public:
     // The pointer hidden and held in the window, its movement still
     // reported (for turning the GamePad with the mouse), or let go.
     void capture_mouse(bool on);
-    // Rumble on the first pad, on or off.
+    // Rumble on every pad, on or off. While it is on, call it again at each
+    // poll: it is asked of the pad a quarter of a second at a time, so that a
+    // program that stops stops the rumble. Off while another window has the
+    // focus.
     void rumble(bool on);
     // Show a frame of RGBA8 pixels, at `aspect` (displayed width / height);
     // `lines`: the console picture's height in its own pixels (whole
@@ -159,6 +164,9 @@ public:
     // The picture's settings, from the next present.
     void set_picture(const Picture& p);
     const Picture& picture() const;
+    // Whether one of this display's windows has the keyboard's focus
+    // (headless, and QILIN_TEST_WINDOW's window that never takes it: always).
+    bool focused() const;
     bool fullscreen() const;
     void set_fullscreen(bool on);
     // The displays connected, by name, and moving the window to one (empty: the main one).
