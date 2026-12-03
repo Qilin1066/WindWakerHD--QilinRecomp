@@ -506,7 +506,7 @@ if(QILIN_HOST)
     # The window's part of the runtime: the settings file and menu (with the
     # host layer, SDL3, Dear ImGui).
     add_library(windwaker_window STATIC windwaker/src/settings.cpp windwaker/src/menu.cpp windwaker/src/renderer.cpp windwaker/src/texture.cpp
-        windwaker/src/interpolate.cpp)
+        windwaker/src/interpolate.cpp windwaker/src/pipelines.cpp)
     target_link_libraries(windwaker_window PUBLIC windwaker_cafe qilin_host qilin_imgui SDL3::SDL3-static)
     target_compile_options(windwaker_window PRIVATE ${windwaker_warnings})
     # Vulkan structures written {sType} with the rest zeroed, as in the host layer.
@@ -540,6 +540,14 @@ if(TARGET qilin_volk)
     target_include_directories(windwaker_texture_test PRIVATE windwaker/src)
     target_link_libraries(windwaker_texture_test PRIVATE qilin_volk qilin_warnings)
     add_test(NAME windwaker_texture_test COMMAND windwaker_texture_test)
+    # The renderer's pipelines kept between runs (pipelines.hpp): what one run
+    # made, the next makes ahead, from its files checked against the device
+    # (no GPU: pipelines stood in for by numbers).
+    add_executable(windwaker_pipelines_test windwaker/tests/pipelines_test.cpp windwaker/src/pipelines.cpp)
+    target_include_directories(windwaker_pipelines_test PRIVATE windwaker/src)
+    target_link_libraries(windwaker_pipelines_test PRIVATE qilin_rt qilin_volk qilin_warnings)
+    add_test(NAME windwaker_pipelines_test COMMAND windwaker_pipelines_test ${CMAKE_CURRENT_BINARY_DIR}/pipelines-test)
+    set_tests_properties(windwaker_pipelines_test PROPERTIES TIMEOUT 60)
 endif()
 
 # The game: built only from the player's own copy.

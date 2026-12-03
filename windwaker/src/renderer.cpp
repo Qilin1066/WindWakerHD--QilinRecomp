@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "interpolate.hpp"
+#include "pipelines.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
 #include "shader_abi.hpp"
@@ -240,6 +242,7 @@ struct Renderer::Impl {
     VkPipelineCache cache = VK_NULL_HANDLE;
     std::filesystem::path cache_file;
     std::map<uint64_t, std::vector<uint32_t>> modules;  // SPIR-V by shader_abi::key
+    std::mutex shaders_mutex;  // the shader file's reader, shared with the pipeline store's worker
     struct Module {
         uint64_t key;
         const std::vector<uint32_t>* words;
@@ -258,7 +261,10 @@ struct Renderer::Impl {
         return mask;
     }
     std::map<std::pair<uint64_t, uint32_t>, Module> module_of;  // by (the structure's hash, its program)
-    std::map<std::vector<uint32_t>, VkPipeline> pipelines;
+    // Every pipeline made, recorded for the next run and made ahead by its
+    // worker then (pipelines.hpp); its key is everything make_pipeline() needs.
+    std::unique_ptr<PipelineStore> store;
+    std::atomic<bool> logic_op_missed{false}, blend_shared{false};  // make_pipeline()'s notes, said on the drawing thread
     // The streams of the fetch shaders the game wrote as microcode, by their program's
     // address and a hash of the program (a buffer can be written again with another).
     std::map<std::pair<uint32_t, uint64_t>, Words> microcode_streams;
@@ -389,7 +395,7 @@ struct Renderer::Impl {
     // A slow frame's account (logged in render): what it made, and how long that took.
     struct Made {
         unsigned pipelines = 0, shaders = 0, textures = 0;
-        double pipeline_ms = 0, shader_ms = 0, texture_ms = 0, cache_ms = 0;
+        double pipeline_ms = 0, shader_ms = 0, texture_ms = 0;
     } account;
     static double ms_since(std::chrono::steady_clock::time_point t) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -420,34 +426,22 @@ struct Renderer::Impl {
 
     explicit Impl(host::Gpu& g) : gpu(g) {}
 
-    // The pipelines made, for the next run (written whole, then moved into
-    // place). At most every 30 seconds while new ones are being made, as the
-    // game ends with exit() and nothing after it runs.
-    size_t saved_pipelines = 0;
+    // The pipelines made, for the next run: written by the store's worker
+    // (never this thread), at most every 30 seconds while new ones are being
+    // made, as the game ends with exit() and nothing after it runs.
     std::chrono::steady_clock::time_point saved_at = std::chrono::steady_clock::now();
-    void save_cache() {
-        const auto t0 = std::chrono::steady_clock::now();
-        struct Timed {
-            double& ms;
-            std::chrono::steady_clock::time_point t;
-            ~Timed() { ms += ms_since(t); }
-        } saving{account.cache_ms, t0};
-        saved_pipelines = pipelines.size();
-        saved_at = std::chrono::steady_clock::now();
-        size_t size = 0;
-        if (vkGetPipelineCacheData(gpu.device, cache, &size, nullptr) != VK_SUCCESS || !size) return;
-        std::vector<char> data(size);
-        if (vkGetPipelineCacheData(gpu.device, cache, &size, data.data()) != VK_SUCCESS) return;
-        std::filesystem::path part = cache_file;
-        part += ".part";  // (not through string(): a name outside the code page would throw there)
-        bool ok = false;
-        {
-            std::ofstream out(part, std::ios::binary);
-            out.write(data.data(), static_cast<std::streamsize>(size));
-            ok = static_cast<bool>(out);
+    // The driver's cache as it is now (on the store's worker: the cache needs
+    // no lock against vkCreateGraphicsPipelines).
+    std::vector<uint8_t> cache_data() const {
+        for (int tries = 0; tries < 4; ++tries) {
+            size_t size = 0;
+            if (vkGetPipelineCacheData(gpu.device, cache, &size, nullptr) != VK_SUCCESS || !size) return {};
+            std::vector<uint8_t> data(size);
+            const VkResult r = vkGetPipelineCacheData(gpu.device, cache, &size, data.data());
+            if (r == VK_SUCCESS) return data.resize(size), data;
+            if (r != VK_INCOMPLETE) return {};  // (VK_INCOMPLETE: the cache grew in between, and is asked for again)
         }
-        std::error_code e;
-        if (ok) std::filesystem::rename(part, cache_file, e);  // replaces the old one, Windows too
+        return {};
     }
 
     void note(const std::string& what) {
@@ -1126,7 +1120,9 @@ struct Renderer::Impl {
         if (it == modules.end()) {
             std::string error;
             const auto t0 = std::chrono::steady_clock::now();
+            std::unique_lock reading(shaders_mutex);
             auto words = shaders->find(key, error);
+            reading.unlock();
             account.shader_ms += ms_since(t0), ++account.shaders;
             if (!words)
                 rt::fatal(nullptr, "renderer: the game uses a %s shader the build didn't translate (%016llx)%s%s", pixel ? "pixel" : "vertex",
@@ -1212,17 +1208,40 @@ struct Renderer::Impl {
         }
     }
 
+    // A pipeline's key (PipelineStore::Key): everything make_pipeline() makes
+    // it from, so that the store's worker can make it again at the next start.
+    // A change to the layout or the meaning: a new kPipelineKeyVersion.
+    static constexpr uint32_t kPipelineKeyVersion = 1;
+    enum KeyWord : size_t {
+        kKeyVs = 0,             // the vertex shader's key (shader_abi::key), two words
+        kKeyPs = 2,             // the pixel shader's, two words
+        kKeyTopology = 4,       // the topology's class: 0 points, 1 lines, 2 triangles
+        kKeyDepth = 5,          // the depth target's format (VK_FORMAT_UNDEFINED: none)
+        kKeyStencil = 6,        // it has stencil
+        kKeyLogic = 7,          // CB_COLOR_CONTROL's ROP3 code
+        kKeyDepthClamp = 8,     // depth clamped
+        kKeyAlphaToMask = 9,    // alpha to coverage
+        kKeyPsInputs = 10,      // the pixel shader's inputs (shader_abi::Interface::inputs)
+        kKeyPsSemantics = 11,   // and their semantics, four a word, eight words
+        kKeyColour = 19,        // then each colour target's format, blending (bit 31: on) and write mask
+    };
+    PipelineStore::Key pipeline_key;  // (a draw's, reused: no allocation a draw)
     VkPipeline pipeline(const Module& vsm, const Module& psm, uint32_t topology_class, const std::vector<VkFormat>& colour,
                         const std::vector<uint32_t>& targets_used, VkFormat depth, bool stencil) {
         const Registers& r = st->reg;
         const bool writes_off = ((r.cb_color_control >> 4) & 7) == 1;  // SPECIAL_OP "disable": no colour writes
-        std::vector<uint32_t> key;
+        PipelineStore::Key& key = pipeline_key;
+        key.clear();
         auto put64 = [&](uint64_t v) { key.push_back(uint32_t(v)), key.push_back(uint32_t(v >> 32)); };
         put64(vsm.key), put64(psm.key);
         key.push_back(topology_class), key.push_back(uint32_t(depth)), key.push_back(stencil);
         key.push_back((r.cb_color_control >> 16) & 0xFF);  // the logic operation
         key.push_back(!r.z_clip && gpu.depth_clamp);
         key.push_back(r.alpha_to_mask);
+        key.push_back(psm.interface.inputs);
+        for (uint32_t i = 0; i < 32; i += 4)
+            key.push_back(uint32_t(psm.interface.semantics[i]) | uint32_t(psm.interface.semantics[i + 1]) << 8 |
+                          uint32_t(psm.interface.semantics[i + 2]) << 16 | uint32_t(psm.interface.semantics[i + 3]) << 24);
         for (size_t i = 0; i < colour.size(); ++i) {
             const uint32_t t = targets_used[i];
             const bool blend = (r.cb_color_control >> (8 + t)) & 1;
@@ -1230,32 +1249,62 @@ struct Renderer::Impl {
             key.push_back(blend ? r.cb_blend_control[t] | 1u << 31 : 0);
             key.push_back(writes_off ? 0 : (r.cb_target_mask >> (4 * t)) & 15);
         }
-        if (auto it = pipelines.find(key); it != pipelines.end()) return it->second;
+        return store->get(key);
+    }
+
+    // The pipeline for a key (pipeline()): on the drawing thread for a draw,
+    // or on the store's worker (`ahead`) for a key an earlier run recorded.
+    // VK_NULL_HANDLE: the driver couldn't make it (said, its shaders saved).
+    VkPipeline make_pipeline(const PipelineStore::Key& key, bool ahead) {
+        if (key.size() < kKeyColour || (key.size() - kKeyColour) % 3) rt::fatal(nullptr, "renderer: a pipeline key of %zu words", key.size());
+        const uint64_t vs_key = key[kKeyVs] | uint64_t(key[kKeyVs + 1]) << 32, ps_key = key[kKeyPs] | uint64_t(key[kKeyPs + 1]) << 32;
+        // The two shaders: the drawing thread has read them (shader()); the worker reads its own.
+        const std::vector<uint32_t>* vs_module = nullptr;
+        const std::vector<uint32_t>* ps_module = nullptr;
+        std::optional<std::vector<uint32_t>> vs_read, ps_read;
+        if (!ahead) {
+            vs_module = &modules.at(vs_key), ps_module = &modules.at(ps_key);
+        } else {
+            std::string error;
+            const std::lock_guard reading(shaders_mutex);
+            vs_read = shaders->find(vs_key, error), ps_read = shaders->find(ps_key, error);
+            if (!vs_read || !ps_read) return VK_NULL_HANDLE;  // (not in this build's shaders: a draw needing it stops in shader())
+            vs_module = &*vs_read, ps_module = &*ps_read;
+        }
+        const uint32_t topology_class = key[kKeyTopology];
+        const VkFormat depth = static_cast<VkFormat>(key[kKeyDepth]);
+        const bool stencil = key[kKeyStencil] != 0;
+        const size_t colours = (key.size() - kKeyColour) / 3;
+        std::vector<VkFormat> colour(colours);
+        for (size_t i = 0; i < colours; ++i) colour[i] = static_cast<VkFormat>(key[kKeyColour + 3 * i]);
+        const uint32_t ps_inputs = std::min<uint32_t>(key[kKeyPsInputs], 32);
+        std::array<uint8_t, 32> ps_semantics{};
+        for (uint32_t i = 0; i < 32; ++i) ps_semantics[i] = static_cast<uint8_t>(key[kKeyPsSemantics + i / 4] >> (8 * (i % 4)));
 
         // Linked locations (relocate()).
         std::array<uint32_t, 32> ps_to{}, vs_to{};
         for (uint32_t i = 0; i < 32; ++i) ps_to[i] = vs_to[i] = 31;
-        for (uint32_t i = 0; i < psm.interface.inputs; ++i) {
-            ps_to[psm.interface.semantics[i] & 31u] = i;
+        for (uint32_t i = 0; i < ps_inputs; ++i) {
+            ps_to[ps_semantics[i] & 31u] = i;
         }
-        uint32_t spare = psm.interface.inputs;
+        uint32_t spare = ps_inputs;
         std::array<bool, 32> written{};  // the vertex shader's output locations
         {
-            const std::vector<uint32_t>& w = *vsm.words;
+            const std::vector<uint32_t>& w = *vs_module;
             for (size_t i = 5; i < w.size(); i += std::max<uint32_t>(w[i] >> 16, 1))
                 if ((w[i] & 0xFFFF) == 71 && (w[i] >> 16) == 4 && w[i + 2] == 30) written[w[i + 3] & 31] = true;
         }
         for (uint32_t loc = 0; loc < 32; ++loc) {
             if (!written[loc]) continue;
             bool read = false;
-            for (uint32_t i = 0; i < psm.interface.inputs; ++i)
-                if ((psm.interface.semantics[i] & 31u) == loc) vs_to[loc] = i, read = true;
+            for (uint32_t i = 0; i < ps_inputs; ++i)
+                if ((ps_semantics[i] & 31u) == loc) vs_to[loc] = i, read = true;
             if (!read) {
                 if (spare >= 28) rt::fatal(nullptr, "renderer: a vertex shader with more parameters than the GPU's locations");
                 vs_to[loc] = spare++;
             }
         }
-        const std::vector<uint32_t> vs_words = relocate(*vsm.words, false, vs_to), ps_words = relocate(*psm.words, true, ps_to);
+        const std::vector<uint32_t> vs_words = relocate(*vs_module, false, vs_to), ps_words = relocate(*ps_module, true, ps_to);
         const VkShaderModule vs = make_module(vs_words), ps = make_module(ps_words);
         const VkPipelineShaderStageCreateInfo stages[2] = {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr},
@@ -1270,17 +1319,16 @@ struct Renderer::Impl {
         VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         rs.polygonMode = VK_POLYGON_MODE_FILL;
         rs.lineWidth = 1.0f;
-        rs.depthClampEnable = !r.z_clip && gpu.depth_clamp;
+        rs.depthClampEnable = key[kKeyDepthClamp] != 0;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-        ms.alphaToCoverageEnable = r.alpha_to_mask;  // with one sample, a threshold at half
+        ms.alphaToCoverageEnable = key[kKeyAlphaToMask] != 0;  // with one sample, a threshold at half
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         std::vector<VkPipelineColorBlendAttachmentState> att(colour.size());
         for (size_t i = 0; i < colour.size(); ++i) {
-            const uint32_t t = targets_used[i];
-            const uint32_t b = r.cb_blend_control[t];
+            const uint32_t b = key[kKeyColour + 3 * i + 1] & 0x7FFFFFFF;
             VkPipelineColorBlendAttachmentState& a = att[i];
-            a.blendEnable = (r.cb_color_control >> (8 + t)) & 1;
+            a.blendEnable = key[kKeyColour + 3 * i + 1] >> 31;
             if (a.blendEnable) {
                 a.srcColorBlendFactor = factor(b & 31), a.colorBlendOp = blend_op((b >> 5) & 7), a.dstColorBlendFactor = factor((b >> 8) & 31);
                 if ((b >> 29) & 1) {
@@ -1290,19 +1338,19 @@ struct Renderer::Impl {
                     a.srcAlphaBlendFactor = a.srcColorBlendFactor, a.alphaBlendOp = a.colorBlendOp, a.dstAlphaBlendFactor = a.dstColorBlendFactor;
                 }
             }
-            a.colorWriteMask = writes_off ? 0 : (r.cb_target_mask >> (4 * t)) & 15;
+            a.colorWriteMask = key[kKeyColour + 3 * i + 2];
         }
         // The logic operation: CB_COLOR_CONTROL's ROP3 code (source 0xCC,
         // destination 0xAA), which Vulkan has for every code without the pattern.
-        const uint32_t rop3 = (r.cb_color_control >> 16) & 0xFF;
+        const uint32_t rop3 = key[kKeyLogic];
         const std::optional<VkLogicOp> logic = logic_op(rop3);
         if (!logic) rt::fatal(nullptr, "renderer: the logic operation %02X (ROP3 with a pattern), which Vulkan hasn't", rop3);
         const bool use_logic = *logic != VK_LOGIC_OP_COPY;
-        if (use_logic && !gpu.logic_op) note("a logic operation other than copy, which the GPU hasn't: drawn as copy");
+        if (use_logic && !gpu.logic_op) logic_op_missed = true;  // (said by the drawing thread: note_pipelines())
         if (!gpu.independent_blend)
             for (size_t i = 1; i < att.size(); ++i)
                 if (std::memcmp(&att[i], &att[0], sizeof att[0]) != 0) {
-                    note("the GPU blends every colour target alike: the first target's blending used for all");
+                    blend_shared = true;
                     att[i] = att[0];
                 }
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
@@ -1340,7 +1388,7 @@ struct Renderer::Impl {
         VkPipeline p = VK_NULL_HANDLE;
         const auto t0 = std::chrono::steady_clock::now();
         const VkResult made_it = vkCreateGraphicsPipelines(gpu.device, cache, 1, &gp, nullptr, &p);
-        account.pipeline_ms += ms_since(t0), ++account.pipelines;
+        if (!ahead) account.pipeline_ms += ms_since(t0), ++account.pipelines;
         vkDestroyShaderModule(gpu.device, vs, nullptr);
         vkDestroyShaderModule(gpu.device, ps, nullptr);
         if (made_it != VK_SUCCESS) {
@@ -1352,7 +1400,7 @@ struct Renderer::Impl {
             p = VK_NULL_HANDLE;
             const std::filesystem::path dir = cache_file.parent_path();
             char stem_text[64];
-            std::snprintf(stem_text, sizeof stem_text, "failed_%016llx_%016llx", static_cast<unsigned long long>(vsm.key), static_cast<unsigned long long>(psm.key));
+            std::snprintf(stem_text, sizeof stem_text, "failed_%016llx_%016llx", static_cast<unsigned long long>(vs_key), static_cast<unsigned long long>(ps_key));
             const std::string stem = stem_text;
             auto write = [&](const std::vector<uint32_t>& w, const char* ext) {
                 std::ofstream f(dir / (stem + ext), std::ios::binary);
@@ -1362,11 +1410,17 @@ struct Renderer::Impl {
             write(ps_words, ".ps.spv");
             rt::log("renderer: the GPU's driver couldn't make the pipeline for vertex shader %016llx and pixel shader %016llx "
                     "(VkResult %d): its draws are skipped; the shaders are in %s (send them with a bug report)",
-                    static_cast<unsigned long long>(vsm.key), static_cast<unsigned long long>(psm.key), static_cast<int>(made_it),
+                    static_cast<unsigned long long>(vs_key), static_cast<unsigned long long>(ps_key), static_cast<int>(made_it),
                     qilin::utf8_path(dir / (stem + ".*.spv")).c_str());
         }
-        pipelines.emplace(std::move(key), p);
         return p;
+    }
+    // make_pipeline()'s notes, from either thread, said here (on the drawing thread, once a frame).
+    void note_pipelines() {
+        if (logic_op_missed.load(std::memory_order_relaxed) && logic_op_missed.exchange(false))
+            note("a logic operation other than copy, which the GPU hasn't: drawn as copy");
+        if (blend_shared.load(std::memory_order_relaxed) && blend_shared.exchange(false))
+            note("the GPU blends every colour target alike: the first target's blending used for all");
     }
 
     // ------------------------------------------------------------ draws
@@ -3109,10 +3163,9 @@ struct Renderer::Impl {
         sum_render += took;
         // A frame that took the renderer long: what it made (the hitches in play).
         if (took > 50.0 || since > 60.0)
-            rt::log("renderer: frame %llu came %.0f ms after the last, took %.0f ms: %u pipelines made in %.0f ms, %u shaders read in %.0f ms, %u textures in %.0f ms, "
-                    "the pipeline cache saved in %.0f ms",
+            rt::log("renderer: frame %llu came %.0f ms after the last, took %.0f ms: %u pipelines made in %.0f ms, %u shaders read in %.0f ms, %u textures in %.0f ms",
                     static_cast<unsigned long long>(f.number), since, took, account.pipelines, account.pipeline_ms, account.shaders, account.shader_ms, account.textures,
-                    account.texture_ms, account.cache_ms);
+                    account.texture_ms);
         if (f.number % 300 == 1 && timed) {
             rt::log("renderer: frames %.1f ms on average (%.0f fps; the slowest %.1f ms): the renderer %.1f ms of it on the CPU, "
                     "%.1f ms of that waiting for the GPU; the rest is the game's own code",
@@ -3388,7 +3441,11 @@ struct Renderer::Impl {
                 phase_frames = 0;
             }
         }
-        if (pipelines.size() != saved_pipelines && std::chrono::steady_clock::now() - saved_at > std::chrono::seconds(30)) save_cache();
+        note_pipelines();
+        if (store->made_since_save() && std::chrono::steady_clock::now() - saved_at > std::chrono::seconds(30)) {
+            store->save();  // (on the store's worker)
+            saved_at = std::chrono::steady_clock::now();
+        }
         if (logging) {
             rt::log("renderer: frame %llu saved in %s", static_cast<unsigned long long>(f.number), dump_folder().c_str());
             std::ofstream(qilin::native_path(dump_folder() + "/frame" + std::to_string(f.number) + "_draws.txt")) << draw_log;
@@ -3401,7 +3458,7 @@ struct Renderer::Impl {
             if (f.number % 300 == 1)
                 rt::log("renderer: frame %llu: %llu draws (%llu not), %zu descriptor sets, %llu KB uploaded, %zu pipelines, %zu shaders, %zu textures (%llu read so far)",
                         static_cast<unsigned long long>(f.number), static_cast<unsigned long long>(draws), static_cast<unsigned long long>(skipped),
-                        sets_this_frame.size(), static_cast<unsigned long long>(bytes / 1024), pipelines.size(), modules.size(), textures_.size(),
+                        sets_this_frame.size(), static_cast<unsigned long long>(bytes / 1024), store->size(), modules.size(), textures_.size(),
                         static_cast<unsigned long long>(texture_loads));
         }
     }
@@ -3440,9 +3497,12 @@ Renderer::Renderer(host::Gpu& gpu, const std::filesystem::path& shader_file, con
     pl.pushConstantRangeCount = 1;
     pl.pPushConstantRanges = &pc;
     check(vkCreatePipelineLayout(gpu.device, &pl, nullptr, &d.layout_), "vkCreatePipelineLayout");
+    // The driver's cache as an earlier run left it (if this device and driver
+    // wrote it and it is whole), and the pipelines that run made, made again
+    // by the store's worker while the game starts.
+    d.store = std::make_unique<PipelineStore>(cache_file, PipelineStore::device_of(gpu.properties), Impl::kPipelineKeyVersion);
+    const std::vector<uint8_t> cached = d.store->load_cache();
     VkPipelineCacheCreateInfo pcc{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    std::vector<char> cached;
-    if (std::ifstream in{cache_file, std::ios::binary}) cached.assign(std::istreambuf_iterator<char>(in), {});
     pcc.initialDataSize = cached.size();
     pcc.pInitialData = cached.empty() ? nullptr : cached.data();
     if (vkCreatePipelineCache(gpu.device, &pcc, nullptr, &d.cache) != VK_SUCCESS) {
@@ -3451,6 +3511,7 @@ Renderer::Renderer(host::Gpu& gpu, const std::filesystem::path& shader_file, con
     } else if (!cached.empty()) {
         rt::log("renderer: %zu KB of pipelines from earlier runs", cached.size() / 1024);
     }
+    d.store->start([&d](const PipelineStore::Key& key, bool ahead) { return d.make_pipeline(key, ahead); }, [&d] { return d.cache_data(); });
     // Samplers: linear and wrapping until the game's (GX2Sampler) are read; and one comparing depth.
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
@@ -3518,7 +3579,8 @@ Renderer::~Renderer() {
         for (auto& [k, x] : r.keyed) d.destroy(x);
     for (const Impl::PoolBlock& b : d.pool) vkFreeMemory(dev, b.memory, nullptr);
     for (auto& [k, v] : d.samplers_) vkDestroySampler(dev, v, nullptr);
-    for (auto& [k, p] : d.pipelines) vkDestroyPipeline(dev, p, nullptr);
+    d.store->stop();  // (the worker stopped, the files written a last time)
+    for (VkPipeline p : d.store->all()) vkDestroyPipeline(dev, p, nullptr);
     for (VkImageView v : {d.dummy_view, d.dummy_depth_view})
         if (v) vkDestroyImageView(dev, v, nullptr);
     for (VkImage i : {d.dummy, d.dummy_depth})
@@ -3527,7 +3589,6 @@ Renderer::~Renderer() {
         if (m) vkFreeMemory(dev, m, nullptr);
     vkDestroySampler(dev, d.sampler, nullptr);
     vkDestroySampler(dev, d.compare_sampler, nullptr);
-    d.save_cache();
     if (d.probe_pool) vkDestroyQueryPool(dev, d.probe_pool, nullptr);
     if (d.dump_pool) vkDestroyCommandPool(dev, d.dump_pool, nullptr);
     vkDestroyPipelineCache(dev, d.cache, nullptr);
