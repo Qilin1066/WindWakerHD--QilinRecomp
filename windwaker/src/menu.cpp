@@ -15,6 +15,7 @@
 
 #include "kernel.hpp"
 #include "keyboard.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
 
 #ifndef WINDWAKERHD_VERSION
@@ -123,6 +124,12 @@ Menu::~Menu() {
     if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
 }
 
+void Menu::notify(const std::string& text, uint64_t ms) {
+    if (!ok_) return;
+    banner_ = text;
+    banner_until_ = SDL_GetTicks() + ms;
+}
+
 bool Menu::take_controls_changed() {
     const bool was = controls_changed_;
     controls_changed_ = false;
@@ -188,7 +195,7 @@ bool Menu::handle(const void* event) {
             if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame-time readout, kept in the settings
                 s_.performance_overlay = !s_.performance_overlay;
                 if (!save_settings(folder_, s_))
-                    qilin::rt::log("the settings can't be saved to %s", settings_file(folder_).string().c_str());
+                    qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
                 return true;
             }
             break;
@@ -238,7 +245,7 @@ void Menu::close() {
     if (open_) {
         s_.fullscreen = display_.fullscreen();
         if (!save_settings(folder_, s_))
-            qilin::rt::log("the settings can't be saved to %s", settings_file(folder_).string().c_str());
+            qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
     }
     open_ = opening_ = peek_ = false;
     capture_ = -1;
@@ -307,7 +314,7 @@ void Menu::tick() {
             if (quit_) {
                 s_.fullscreen = display_.fullscreen();
                 if (!save_settings(folder_, s_))
-                    qilin::rt::log("the settings can't be saved to %s", settings_file(folder_).string().c_str());
+                    qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
             } else {
                 close();
             }
@@ -334,11 +341,13 @@ void Menu::tick() {
         return;
     }
     if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
-    if (hint_ || s_.performance_overlay) {
+    if (!banner_.empty() && SDL_GetTicks() >= banner_until_) banner_.clear();
+    if (hint_ || s_.performance_overlay || !banner_.empty()) {
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
         if (hint_) draw_hint();
+        if (!banner_.empty()) draw_banner();
         if (s_.performance_overlay) draw_frame_times();
         ImGui::Render();
         drawn_ = true;
@@ -437,6 +446,19 @@ void Menu::draw_hint() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     ImGui::TextUnformatted(kHint);
+    ImGui::End();
+}
+
+// notify()'s text, top right (the frame times are top left, the hint bottom left).
+void Menu::draw_banner() {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float pad = 12.0f;
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - pad, vp->WorkPos.y + pad), ImGuiCond_Always, ImVec2(1, 0));
+    ImGui::SetNextWindowBgAlpha(0.6f);
+    ImGui::Begin("##banner", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
+                     ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextUnformatted(banner_.c_str());
     ImGui::End();
 }
 
@@ -780,8 +802,8 @@ void Menu::game_page() {
     ImGui::TextWrapped("The Wind Waker HD QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        WINDWAKERHD_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT).");
-    ImGui::TextWrapped("Settings file: %s", settings_file(folder_).string().c_str());
-    ImGui::TextWrapped("Saves and the pipeline cache: %s", folder_.string().c_str());
+    ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
+    ImGui::TextWrapped("Saves and the pipeline cache: %s", qilin::utf8_path(folder_).c_str());
 }
 
 }  // namespace windwaker

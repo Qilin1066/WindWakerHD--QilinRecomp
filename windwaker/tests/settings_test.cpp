@@ -1,9 +1,14 @@
 // The settings file (settings.hpp): what's written reads back the same, and
-// a line that can't be read is refused with its number.
+// a line that can't be read is refused with its number (and, loading the
+// file, left at its default with the rest kept).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 
 #include "input.hpp"
 #include "qilin/host/pad.hpp"
@@ -99,6 +104,65 @@ int main() {
     check(refused("[controls]\nhome = pad:Guide\n", "line 2:"), "a control the GamePad's settings don't have");
     check(refused("vsync = true\n", "line 1:"), "a key before any section");
     check(refused("[controls]\na = pad:A\na = pad:B\n", "line 3:"), "a control set twice");
+    // ---- Values in quotes, a byte-order mark ----
+    {
+        Settings t;
+        check(parse_settings("\xEF\xBB\xBF[display]\nvsync = false\n", t, error) && !t.vsync, "a file saved with a byte-order mark");
+        check(parse_settings("[display]\ngpu = Radeon (card #2)\n", t, error) && t.gpu == "Radeon (card", "a # outside quotes starts a comment");
+        check(parse_settings("[display]\ngpu = \"Radeon (card #2)\"   # the second one\nmonitor = \"  LG \"\"27\"\" #1 \"\n", t, error) &&
+                  t.gpu == "Radeon (card #2)" && t.monitor == "  LG \"27\" #1 ",
+              "a value in quotes keeps its #, its quotes and its spaces");
+        check(refused("[display]\ngpu = \"Radeon #2\n", "line 2: a value that opens with a quote needs its closing quote"), "a quote left open");
+        check(refused("[display]\ngpu = \"Radeon\" 2\n", "line 2: unexpected text after the closing quote"), "text after a closing quote");
+        Settings named = d;
+        named.monitor = " DELL #1", named.gpu = "\"Quoted\" GPU";
+        check(parse_settings(settings_text(named), t, error) && t.monitor == named.monitor && t.gpu == named.gpu,
+              "names with a #, a quote or a space at an end read back as they were");
+        check(!parse_settings("[display]\nanisotropy = 3\n", t, error) && t.gpu == named.gpu, "a file that doesn't read leaves the settings given untouched");
+    }
+    // ---- The file in the data folder ----
+    {
+        // (Named outside the code page, as a Japanese or accented user name makes the data folder's.)
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / u8"windwakerhd_settings_test_設定_Ærø";
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        const auto file_text = [&](const char* name) {
+            std::ifstream in(dir / name, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        const Settings s = load_settings(dir);
+        check(settings_text(s) == text && std::filesystem::exists(dir / "windwakerhd.ini"), "a missing windwakerhd.ini is written with the defaults");
+        Settings edited = s;
+        edited.look = qilin::host::Look::crt;
+        edited.controls[kCtlA] = {{Binding::kKey, 0, "Q"}};
+        const Settings again = save_settings(dir, edited) ? load_settings(dir) : s;
+        check(again.look == qilin::host::Look::crt && settings_text(again) == settings_text(edited), "saving, then loading, keeps a change");
+        check(!std::filesystem::exists(dir / "windwakerhd.ini.tmp"), "the temporary file is gone");
+        // A folder nothing can be written in (here: "inside" a file): the defaults, and the game goes on.
+        { std::ofstream(dir / "not-a-folder") << "x"; }
+        const Settings unwritable = load_settings(dir / "not-a-folder");
+        check(settings_text(unwritable) == text, "a folder that can't be written: the defaults, without stopping");
+        check(!save_settings(dir / "not-a-folder", edited), "and saving there says it failed");
+        // A file with mistakes: the game starts, the good lines kept, the bad ones at their defaults.
+        const std::string broken = "[display]\nlook = crt\nvsync = maybe\nanisotropy = 3\n[nonsense]\nbloom = 3\n[display]\nbloom = 40\n"
+                                   "[controls]\na = key:Q, pad:Nope\nb = key:W\nwarp = key:E\n";
+        { std::ofstream(dir / "windwakerhd.ini", std::ios::binary) << broken; }
+        std::vector<std::string> problems;
+        const Settings kept = load_settings(dir, &problems);
+        check(kept.look == qilin::host::Look::crt && kept.vsync == d.vsync && kept.anisotropy == d.anisotropy && kept.bloom == 40 &&
+                  kept.controls[kCtlA] == d.controls[kCtlA] && kept.controls[kCtlB] == std::vector<Binding>{{Binding::kKey, 0, "W"}},
+              "a file with mistakes keeps every line that reads; the others (and a whole unknown section) are the defaults");
+        check(!problems.empty() && problems[0].find("5 lines") != std::string::npos && problems[0].find("windwakerhd.ini.bad") != std::string::npos,
+              "and the problems are told: five of them");
+        check(problems.size() == 5 && problems[1].find("line 3:") != std::string::npos, "the first three by their lines, and that the log has the rest");
+        check(file_text("windwakerhd.ini.bad") == broken, "the file as it was is kept as windwakerhd.ini.bad");
+        Settings reread;
+        check(parse_settings(file_text("windwakerhd.ini"), reread, error) && settings_text(reread) == settings_text(kept), "and windwakerhd.ini is written back clean");
+        std::vector<std::string> errors;
+        const Settings going = parse_settings_keeping_going(broken, errors);
+        check(errors.size() == 5 && settings_text(going) == settings_text(kept), "reading on past mistakes gives the same, with each mistake said");
+        std::filesystem::remove_all(dir);
+    }
     // The GamePad's state from the bindings (input.hpp).
     {
         const auto keys = [](std::initializer_list<const char*> held) {

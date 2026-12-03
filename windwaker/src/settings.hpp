@@ -4,8 +4,9 @@
 // the first time the game runs. The settings menu (F1 or Esc in the game)
 // changes them and saves them back; the file can be edited by hand too. A
 // preset sets the enhancements' defaults and any key after it overrides one.
-// A line that can't be read stops the program, naming the line, rather than
-// being ignored.
+// A line that can't be read is said (in the log, and on the screen at the
+// start) and left at its default, the file as it was kept beside it as
+// windwakerhd.ini.bad, rather than being ignored or stopping the game.
 //
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
@@ -122,15 +123,23 @@ qilin::host::Picture picture_of(const Settings& s);
 // Read settings from text. On a problem: false, with `error` saying what
 // and where ("line 12: ...").
 bool parse_settings(const std::string& text, Settings& out, std::string& error);
+// The same, reading on past problems: each bad line said in `errors` and left
+// out (its setting stays the default), every good one kept.
+Settings parse_settings_keeping_going(const std::string& text, std::vector<std::string>& errors);
 
 // The file's text for the given settings, with comments explaining each part.
 std::string settings_text(const Settings& s);
 
 // windwakerhd.ini in `folder`: read it, or write the defaults there if it's
-// missing. A file that doesn't read stops the program.
-Settings load_settings(const std::filesystem::path& folder);
-// Write it back (through a temporary file, so a failure leaves the old one);
-// false if it can't be written.
+// missing (a folder that can't be written: the defaults, said in the log).
+// Lines that don't read are left at their defaults: the file as it was is
+// copied to windwakerhd.ini.bad, the rest written back, and what was wrong
+// added to `problems` (for the screen) and the log. A file that is there but
+// can't be read at all stops the program, so that it isn't overwritten.
+Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems = nullptr);
+// Write it back (through a temporary file, flushed to the disk before it
+// takes the old one's place, so a failure leaves the old one); false if it
+// can't be written.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 

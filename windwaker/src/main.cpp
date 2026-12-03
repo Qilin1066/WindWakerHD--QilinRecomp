@@ -133,7 +133,8 @@ void open_log(const std::filesystem::path& folder) {
 }
 
 // The window until the program ends or the player closes it or quits.
-uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::path& folder, windwaker::Settings& settings) {
+uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::path& folder, windwaker::Settings& settings,
+                      const std::vector<std::string>& settings_problems) {
     namespace host = qilin::host;
     host::Display::Options o;
     o.title = "The Wind Waker HD";
@@ -144,6 +145,11 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     host::Display display(o);
     qilin::rt::log("graphics device: %s", display.device_name().c_str());
     windwaker::Menu menu(display, settings, folder);
+    if (!settings_problems.empty()) {  // lines of the settings file that didn't read
+        std::string text;
+        for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
+        menu.notify(text);
+    }
     // The renderer, called at each of the program's swaps; detached (under
     // the lock, so no frame is half done) before it goes.
     static std::mutex renderer_mutex;
@@ -499,9 +505,10 @@ int main(int argc, char** argv) {
     if (const unsigned n = rt::unprovided_data([](const rt::ImportEntry& e) { rt::log("  no value yet for data %s (%s)", e.name, e.library); }))
         rt::fatal(nullptr, "the program imports %u variables the runtime has no value for (above)", n);
 #if QILIN_WINDOW
-    windwaker::Settings settings = windwaker::load_settings(folder);
+    std::vector<std::string> settings_problems;  // lines of the file that didn't read (shown once the window is up)
+    windwaker::Settings settings = windwaker::load_settings(folder, &settings_problems);
     windwaker::set_console_language(settings.language);
-    const uint32_t result = run_windowed(loaded, folder, settings);
+    const uint32_t result = run_windowed(loaded, folder, settings, settings_problems);
 #else
     // QILIN_EXIT_AFTER_MS=n: as if the player closed the game after n ms (for
     // tests and scripts).
