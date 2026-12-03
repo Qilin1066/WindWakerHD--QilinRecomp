@@ -154,14 +154,15 @@ if(QILIN_HOST)
     endif()
 
     # The Vulkan layer's own test: a device, an offscreen frame, read back. Skips
-    # (exit 77) where there's no Vulkan 1.3 device, as on CI runners.
+    # (exit 77) where there's no Vulkan 1.3 device; CI's Linux jobs have Mesa's and
+    # set QILIN_REQUIRE_GRAPHICS, which makes a skip a failure.
     add_executable(qilin_vktest host/tests/vktest.cpp)
     target_link_libraries(qilin_vktest PRIVATE qilin_host qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
 
     # A controller reaches the game (SDL's virtual gamepad). Needs a window:
-    # skips where there's no display, as on CI runners.
+    # skips where there's no display (CI's Linux jobs run it under Xvfb, required).
     add_executable(qilin_padtest host/tests/padtest.cpp)
     target_link_libraries(qilin_padtest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_padtest COMMAND qilin_padtest)
@@ -509,6 +510,13 @@ if(QILIN_HOST)
     # A program that runs until it's closed, for trying the window and the menu by hand:
     # qilin_program_idle windwaker/tests/programs/idle.rpx
     qilin_add_program(qilin_program_idle ${CMAKE_CURRENT_SOURCE_DIR}/windwaker/tests/programs/idle.rpx 1 WINDOW)
+endif()
+
+# The PowerShell scripts parse (no game files): on every machine that has PowerShell.
+find_program(QILIN_POWERSHELL NAMES pwsh powershell)
+if(QILIN_POWERSHELL)
+    add_test(NAME windwaker_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+             -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
 endif()
 
 # The guest printf formatter.
