@@ -252,7 +252,6 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             at = *end == ',' ? end + 1 : end;
         }
     size_t dumps_made = 0;
-    bool rumbling = false;
     while (!running.done && display.poll()) {
         menu.tick();
         if (menu.quit_requested()) break;
@@ -355,7 +354,7 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             display.set_post({settings.fxaa, settings.fsr, 2.0f * (1.0f - float(settings.fsr_sharpness) / 100.0f)});
         }
         const bool rumble = settings.rumble && windwaker::rumble_on() && !menu.is_open();
-        if (rumble != rumbling) display.rumble(rumbling = rumble);
+        display.rumble(rumble);  // (each turn: it is renewed a quarter of a second at a time)
         display.set_inset(screen == GamePadScreen::inset ? float(settings.gamepad_size) / 100.0f : 0.0f);
         const int now = int(screen) * 2 + (pad_in_front ? 1 : 0);
         // The picture for the next refresh: with interpolation, the one due

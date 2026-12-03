@@ -146,32 +146,64 @@ struct Display::Impl {
     uint64_t present_id = 0, waitable_id = 0;
     PresentStats present_stats;
     uint32_t buttons = 0;
-    SDL_Gamepad* pad = nullptr;
+    struct Pad {
+        SDL_Gamepad* pad = nullptr;
+        SDL_JoystickID id = 0;
+        bool gyro = false;     // it has a gyroscope, and it is on
+        bool pressed = false;  // a button seen since it was opened (said once)
+    };
+    std::vector<Pad> pads;  // every controller, as opened
     bool rumbling = false;
-    bool pad_pressed = false;  // a button seen since the pad was opened (said once)
+    uint64_t rumble_until = 0;  // SDL's ticks: when the rumble asked for is asked for again
+    bool test_window = false;  // QILIN_TEST_WINDOW: a window that never has the focus, read all the same
     bool log_input = false;    // WINDWAKERHD_INPUT_LOG: every change of the buttons
     uint32_t logged = 0;
 
-    // Play with this one (the first, or the one just connected if there's none).
+    // Every controller is played with (the game has one player: they are read
+    // as one): the first SDL lists can be a virtual pad or a wheel's base,
+    // which would leave the real controller doing nothing.
     void open_pad(SDL_JoystickID id) {
-        if (pad) return;
-        pad = SDL_OpenGamepad(id);
-        pad_pressed = false;
+        for (const Pad& p : pads)
+            if (p.id == id) return;
+        SDL_Gamepad* pad = SDL_OpenGamepad(id);
         if (!pad) {
             say("controllers: can't open \"%s\": %s", SDL_GetGamepadNameForID(id) ? SDL_GetGamepadNameForID(id) : "?", SDL_GetError());
             return;
         }
+        Pad entry;
+        entry.pad = pad, entry.id = id;
         const char* name = SDL_GetGamepadName(pad);
-        say("controllers: playing with \"%s\" (press a button to check it)", name ? name : "a controller");
-        has_gyro = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
-        if (has_gyro) say("controllers: it has a gyroscope (for aiming by motion)");
+        say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
+        entry.gyro = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
+        if (entry.gyro) say("controllers: it has a gyroscope (for aiming by motion)");
+        pads.push_back(entry);
+        rumble_until = 0;  // (rumble that is on reaches it at the next call)
     }
-    void open_first_pad() {
+    void close_pad(SDL_JoystickID id) {
+        for (size_t i = 0; i < pads.size(); ++i)
+            if (pads[i].id == id) {
+                const char* name = SDL_GetGamepadName(pads[i].pad);
+                say("controllers: \"%s\" disconnected", name ? name : "the controller");
+                SDL_RumbleGamepad(pads[i].pad, 0, 0, 0);
+                SDL_CloseGamepad(pads[i].pad);
+                pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
+                return;
+            }
+    }
+    void open_all_pads() {
         int n = 0;
         if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
-            for (int i = 0; i < n && !pad; ++i) open_pad(ids[i]);
+            for (int i = 0; i < n; ++i) open_pad(ids[i]);
             SDL_free(ids);
         }
+    }
+    bool any_gyro() const {
+        return std::any_of(pads.begin(), pads.end(), [](const Pad& p) { return p.gyro; });
+    }
+    void rumble_off() {
+        if (!rumbling) return;
+        for (const Pad& p : pads) SDL_RumbleGamepad(p.pad, 0, 0, 0);
+        rumbling = false;
     }
     float stick_x = 0, stick_y = 0, left_x = 0, left_y = 0;
     bool stick_as_dpad = true;
@@ -180,7 +212,6 @@ struct Display::Impl {
     float mouse_dx = 0, mouse_dy = 0;  // moved since the last poll, window pixels
     bool mouse_right = false;
     bool mouse_captured = false;
-    bool has_gyro = false;
     float gyro[3] = {};  // rad/s
     float pic_x = 0, pic_y = 0, pic_w = 1, pic_h = 1;  // the picture's place, last present
     std::function<bool(const void*)> hook;
@@ -902,7 +933,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
         d.log_input = std::getenv("WINDWAKERHD_INPUT_LOG") != nullptr;
         list_controllers();
-        d.open_first_pad();  // those already connected (not only the ones SDL announces later)
+        d.open_all_pads();  // those already connected (not only the ones SDL announces later)
         const SDL_DisplayID on = display_named(options.monitor);
         SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, options.title);
@@ -910,7 +941,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, options.height);
         // QILIN_TEST_WINDOW=1 (automated runs): off the screens, never taking
         // the focus, never fullscreen, so a run disturbs no one at the PC.
-        const bool test_window = std::getenv("QILIN_TEST_WINDOW") != nullptr;
+        const bool test_window = d.test_window = std::getenv("QILIN_TEST_WINDOW") != nullptr;
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, test_window ? -20000 : SDL_WINDOWPOS_CENTERED_DISPLAY(on));
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, test_window ? -20000 : SDL_WINDOWPOS_CENTERED_DISPLAY(on));
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
@@ -1021,13 +1052,7 @@ bool Display::poll() {
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.open_pad(e.gdevice.which);
-        if (e.type == SDL_EVENT_GAMEPAD_REMOVED && d.pad && SDL_GetGamepadID(d.pad) == e.gdevice.which) {
-            say("controllers: \"%s\" disconnected", SDL_GetGamepadName(d.pad) ? SDL_GetGamepadName(d.pad) : "the controller");
-            SDL_CloseGamepad(d.pad);
-            d.pad = nullptr;
-            d.rumbling = false;
-            d.open_first_pad();  // another takes over, if there is one
-        }
+        if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
         // Full screen, whatever else is going on.
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
             (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
@@ -1044,8 +1069,19 @@ bool Display::poll() {
             d.moved = true;
         }
     }
+    d.stick_x = d.stick_y = d.left_x = d.left_y = 0;
+    d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
+    if (!focused()) {  // nothing is held while another window has the focus
+        d.buttons = 0;
+        d.mouse_right = false;
+        d.rumble_off();
+        return true;
+    }
     uint32_t b = 0;
-    if (SDL_Gamepad* p = d.pad) {
+    bool gyro_read = false;
+    for (Impl::Pad& pad : d.pads) {
+        SDL_Gamepad* const p = pad.pad;
+        uint32_t held = 0;
         struct Map {
             SDL_GamepadButton sdl;
             uint32_t bit;
@@ -1061,34 +1097,42 @@ bool Display::poll() {
             {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kPadR3},
         };
         for (const Map& m : kMap)
-            if (SDL_GetGamepadButton(p, m.sdl)) b |= m.bit;
-        if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16384) b |= kPadLT;
-        if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16384) b |= kPadRT;
+            if (SDL_GetGamepadButton(p, m.sdl)) held |= m.bit;
+        if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16384) held |= kPadLT;
+        if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16384) held |= kPadRT;
         const int x = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTX), y = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTY);
         if (d.stick_as_dpad) {
-            if (x < -16384) b |= kPadLeft;
-            if (x > 16384) b |= kPadRight;
-            if (y < -16384) b |= kPadUp;
-            if (y > 16384) b |= kPadDown;
+            if (x < -16384) held |= kPadLeft;
+            if (x > 16384) held |= kPadRight;
+            if (y < -16384) held |= kPadUp;
+            if (y > 16384) held |= kPadDown;
         }
         const auto axis = [](int v) {  // a dead zone of a quarter, then linear to 1
             const float f = std::clamp(v / 32767.0f, -1.0f, 1.0f);
             return std::fabs(f) < 0.25f ? 0.0f : (f - std::copysign(0.25f, f)) / 0.75f;
         };
-        d.stick_x = axis(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX));
-        d.stick_y = -axis(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY));
-        d.left_x = axis(x);
-        d.left_y = -axis(y);
-        if (!d.has_gyro || !SDL_GetGamepadSensorData(p, SDL_SENSOR_GYRO, d.gyro, 3)) d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
-    } else {
-        d.stick_x = d.stick_y = d.left_x = d.left_y = 0;
-        d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
+        // Each stick, y up; of the controllers', the one pushed furthest.
+        const auto stick = [&](int sx, int sy, float& out_x, float& out_y) {
+            const float fx = axis(sx), fy = -axis(sy);
+            if (fx * fx + fy * fy > out_x * out_x + out_y * out_y) out_x = fx, out_y = fy;
+        };
+        stick(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.stick_x, d.stick_y);
+        stick(x, y, d.left_x, d.left_y);
+        // (The gyroscope of the first controller that has one.)
+        if (pad.gyro && !gyro_read) {
+            gyro_read = true;
+            if (!SDL_GetGamepadSensorData(p, SDL_SENSOR_GYRO, d.gyro, 3)) d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
+        }
+        b |= held;
+        if (!pad.pressed && held) {
+            pad.pressed = true;
+            say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
+        }
     }
-    if (d.pad && !d.pad_pressed && (b & ~uint32_t(kPadClick))) {
-        d.pad_pressed = true;
-        say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(d.pad) ? SDL_GetGamepadName(d.pad) : "the controller", b);
-    }
-    const SDL_MouseButtonFlags mouse = SDL_GetMouseState(nullptr, nullptr);
+    // (The mouse's buttons only while it is over one of this program's windows: a click on another program's isn't the game's.)
+    const SDL_Window* const over = SDL_GetMouseFocus();
+    const SDL_MouseButtonFlags mouse =
+        d.test_window || over == d.window || (over && over == d.pad_window.window) ? SDL_GetMouseState(nullptr, nullptr) : SDL_MouseButtonFlags{0};
     if (mouse & SDL_BUTTON_LMASK) b |= kPadClick;
     d.mouse_right = (mouse & SDL_BUTTON_RMASK) != 0;
     if (d.log_input && b != d.logged) say("input: buttons 0x%05x", b);
@@ -1103,7 +1147,7 @@ int Display::key_code(const char* name) const {
     return sc == SDL_SCANCODE_UNKNOWN ? -1 : static_cast<int>(sc);
 }
 bool Display::key_down(int code) const {
-    if (impl_->window == nullptr || code < 0) return false;
+    if (impl_->window == nullptr || code < 0 || !focused()) return false;
     int n = 0;
     const bool* k = SDL_GetKeyboardState(&n);
     return code < n && k[code];
@@ -1127,7 +1171,7 @@ bool Display::mouse_moved(float& x, float& y) const {
 bool Display::gyro(float& x, float& y, float& z) const {
     const Impl& d = *impl_;
     x = d.gyro[0], y = d.gyro[1], z = d.gyro[2];
-    return d.pad && d.has_gyro;
+    return d.any_gyro();
 }
 void Display::capture_mouse(bool on) {
     Impl& d = *impl_;
@@ -1135,7 +1179,7 @@ void Display::capture_mouse(bool on) {
     SDL_SetWindowRelativeMouseMode(d.window, on);
     d.mouse_captured = on;
 }
-bool Display::has_gyro() const { return impl_->pad && impl_->has_gyro; }
+bool Display::has_gyro() const { return impl_->any_gyro(); }
 void Display::mouse_delta(float& dx, float& dy) const {
     dx = impl_->mouse_dx;
     dy = impl_->mouse_dy;
@@ -1144,9 +1188,15 @@ bool Display::mouse_right() const { return impl_->mouse_right; }
 
 void Display::rumble(bool on) {
     Impl& d = *impl_;
-    if (!d.pad || on == d.rumbling) return;
-    d.rumbling = on;
-    SDL_RumbleGamepad(d.pad, on ? 0xFFFF : 0, on ? 0xFFFF : 0, on ? 60000 : 0);
+    // SDL's rumble runs for a set time: each call asks for a quarter of a
+    // second, renewed every 100 ms while it's on, so a program that stops
+    // stops the rumble (and rumble held for longer than one request goes on).
+    const bool active = on && focused();
+    const uint64_t now = SDL_GetTicks();
+    if (active == d.rumbling && (!active || now < d.rumble_until)) return;
+    for (const Impl::Pad& p : d.pads) SDL_RumbleGamepad(p.pad, active ? 0xFFFF : 0, active ? 0xFFFF : 0, active ? 250 : 0);
+    d.rumbling = active;
+    d.rumble_until = now + 100;
 }
 
 void Display::Impl::show(const Src& main, const Src* second) {
@@ -1406,6 +1456,12 @@ const std::string& Display::device_name() const { return impl_->gpu.name; }
 
 void Display::set_picture(const Picture& p) { impl_->picture = p; }
 const Picture& Display::picture() const { return impl_->picture; }
+bool Display::focused() const {
+    const Impl& d = *impl_;
+    if (!d.window || d.test_window) return true;
+    if (SDL_GetWindowFlags(d.window) & SDL_WINDOW_INPUT_FOCUS) return true;
+    return d.pad_window.window && (SDL_GetWindowFlags(d.pad_window.window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+}
 
 bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN) != 0; }
 // The fullscreen mode for even frames: the desktop's (borderless) when its
