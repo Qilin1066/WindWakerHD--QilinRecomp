@@ -3509,9 +3509,9 @@ Renderer::Renderer(host::Gpu& gpu, const std::filesystem::path& shader_file, con
     }
     // The shaders, read once each (ShaderStore); those of the recorded
     // pipelines by the store's worker, before it makes them.
-    d.modules = std::make_unique<ShaderStore>([&d](uint64_t key, std::string& error) {
+    d.modules = std::make_unique<ShaderStore>([&d](uint64_t key, std::string& why) {
         const std::lock_guard reading(d.shaders_mutex);
-        return d.shaders->find(key, error);
+        return d.shaders->find(key, why);
     });
     PipelineStore::Shaders shaders_of{d.modules.get(), [](const PipelineStore::Key& key, std::vector<uint64_t>& out) {
                                           if (key.size() < Impl::kKeyColour) return;
