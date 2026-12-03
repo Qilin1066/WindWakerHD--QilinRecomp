@@ -23,7 +23,7 @@ public:
     // `shader_file`: the build's translated shaders (shader_blob.hpp);
     // `cache_file`: where the pipelines made are kept between runs (Vulkan's
     // pipeline cache; the driver ignores one from another GPU or driver).
-    Renderer(qilin::host::Gpu& gpu, const std::string& shader_file, const std::string& cache_file);
+    Renderer(qilin::host::Gpu& gpu, const std::filesystem::path& shader_file, const std::filesystem::path& cache_file);
     ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;

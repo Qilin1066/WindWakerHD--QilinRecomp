@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -42,7 +43,7 @@ struct Chunk {
 class Reader {
 public:
     // The whole file; an error says what's wrong with it.
-    static std::optional<Reader> open(const std::string& path, std::string& error);
+    static std::optional<Reader> open(const std::filesystem::path& file, std::string& error);
     size_t size() const { return entries_.size(); }
     // A module's words, or nothing if the build made none with that key.
     // Unpacks its chunk the first time (the last few are kept).
