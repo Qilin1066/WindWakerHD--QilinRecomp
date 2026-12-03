@@ -30,6 +30,7 @@
 
 #include "cafe.hpp"
 #include "kernel.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
 
 namespace windwaker {
@@ -221,7 +222,7 @@ public:
             }
             fs::path found;
             for (fs::directory_iterator it(p, ec), e; !ec && it != e; it.increment(ec))
-                if (lower(it->path().filename().string()) == lower(name)) found = it->path();
+                if (lower(qilin::utf8_path(it->path().filename())) == lower(name)) found = it->path();
             p = found.empty() ? p / name : found;
         }
         return p;
@@ -306,7 +307,7 @@ public:
         if (!fs::is_directory(p, ec)) return false;
         for (fs::directory_iterator it(p, ec), e; !ec && it != e; it.increment(ec)) {
             const bool dir = it->is_directory(ec);
-            out.emplace_back(it->path().filename().string(), Node{dir, dir ? 0 : static_cast<uint64_t>(it->file_size(ec))});
+            out.emplace_back(qilin::utf8_path(it->path().filename()), Node{dir, dir ? 0 : static_cast<uint64_t>(it->file_size(ec))});
         }
         std::ranges::sort(out, {}, &std::pair<std::string, Node>::first);
         return true;

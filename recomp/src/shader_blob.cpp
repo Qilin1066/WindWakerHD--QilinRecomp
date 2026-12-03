@@ -16,8 +16,10 @@ constexpr size_t kKept = 48;  // chunks kept unpacked (48 MB)
 
 void Reader::Free::operator()(ZSTD_DCtx_s* c) const { ZSTD_freeDCtx(c); }
 
-std::optional<Reader> Reader::open(const std::string& path, std::string& error) {
-    std::ifstream in(path, std::ios::binary);
+std::optional<Reader> Reader::open(const std::filesystem::path& file, std::string& error) {
+    std::ifstream in(file, std::ios::binary);
+    const auto u8 = file.u8string();  // (for the messages: string() throws for a name outside the code page)
+    const std::string path(u8.begin(), u8.end());
     if (!in) {
         error = "can't open " + path;
         return std::nullopt;

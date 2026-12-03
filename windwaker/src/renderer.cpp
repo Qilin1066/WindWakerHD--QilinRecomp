@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "interpolate.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/system.hpp"
 #include "shader_abi.hpp"
 #include "shader_blob.hpp"
@@ -237,7 +238,7 @@ struct Renderer::Impl {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipelineCache cache = VK_NULL_HANDLE;
-    std::string cache_file;
+    std::filesystem::path cache_file;
     std::map<uint64_t, std::vector<uint32_t>> modules;  // SPIR-V by shader_abi::key
     struct Module {
         uint64_t key;
@@ -375,7 +376,7 @@ struct Renderer::Impl {
 
     std::set<std::string> noted;  // things not carried out yet, logged once each
     bool logging = false;         // the dumped frame: each draw described in draw_log
-    std::string dump_wanted;      // dump_next's folder, until the next frame takes it (under options_mutex)
+    std::string dump_wanted;      // dump_next's folder (UTF-8; opened through qilin::native_path), until the next frame takes it (under options_mutex)
     std::string dump_dir;         // where the last dump_next went
     // Where a dump goes: dump_next's folder, or QILIN_DUMP_DIR, or here.
     std::string dump_folder() const {
@@ -437,7 +438,8 @@ struct Renderer::Impl {
         if (vkGetPipelineCacheData(gpu.device, cache, &size, nullptr) != VK_SUCCESS || !size) return;
         std::vector<char> data(size);
         if (vkGetPipelineCacheData(gpu.device, cache, &size, data.data()) != VK_SUCCESS) return;
-        const std::string part = cache_file + ".part";
+        std::filesystem::path part = cache_file;
+        part += ".part";  // (not through string(): a name outside the code page would throw there)
         bool ok = false;
         {
             std::ofstream out(part, std::ios::binary);
@@ -1348,7 +1350,7 @@ struct Renderer::Impl {
             // look, and the draws that need it skipped rather than the game
             // stopped.
             p = VK_NULL_HANDLE;
-            const std::filesystem::path dir = std::filesystem::path(cache_file).parent_path();
+            const std::filesystem::path dir = cache_file.parent_path();
             char stem_text[64];
             std::snprintf(stem_text, sizeof stem_text, "failed_%016llx_%016llx", static_cast<unsigned long long>(vsm.key), static_cast<unsigned long long>(psm.key));
             const std::string stem = stem_text;
@@ -1361,7 +1363,7 @@ struct Renderer::Impl {
             rt::log("renderer: the GPU's driver couldn't make the pipeline for vertex shader %016llx and pixel shader %016llx "
                     "(VkResult %d): its draws are skipped; the shaders are in %s (send them with a bug report)",
                     static_cast<unsigned long long>(vsm.key), static_cast<unsigned long long>(psm.key), static_cast<int>(made_it),
-                    (dir / (stem + ".*.spv")).string().c_str());
+                    qilin::utf8_path(dir / (stem + ".*.spv")).c_str());
         }
         pipelines.emplace(std::move(key), p);
         return p;
@@ -2280,7 +2282,7 @@ struct Renderer::Impl {
                 char name[64];
                 std::snprintf(name, sizeof name, "/%016llx.%s.bin", static_cast<unsigned long long>(m->key), pixel ? "ps" : "vs");
                 const std::string path = dump_folder() + name;
-                if (!std::ifstream(path)) std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(rt::guest_ptr((*copy)[at + 1])), (*copy)[at]);
+                if (!std::ifstream(qilin::native_path(path))) std::ofstream(qilin::native_path(path), std::ios::binary).write(reinterpret_cast<const char*>(rt::guest_ptr((*copy)[at + 1])), (*copy)[at]);
             }
             char line[400];
             std::snprintf(line, sizeof line,
@@ -2465,7 +2467,7 @@ struct Renderer::Impl {
             std::vector<uint64_t> probe_samples(probe_draws.size());
             vkGetQueryPoolResults(gpu.device, probe_pool, 0, uint32_t(probe_samples.size()), probe_samples.size() * sizeof(uint64_t), probe_samples.data(),
                                   sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-            std::ofstream probe_out(dir + "/frame" + std::to_string(number) + "_pixel.txt");
+            std::ofstream probe_out(qilin::native_path(dir + "/frame" + std::to_string(number) + "_pixel.txt"));
             probe_out << "the draws reaching each pixel of their targets (samples passed; \"no depth\": with the depth test off)\n";
             for (size_t i = 0; i < probe_samples.size(); ++i)
                 if (probe_samples[i]) {
@@ -2520,7 +2522,7 @@ struct Renderer::Impl {
                 check(vkQueueSubmit2(gpu.queue, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit2");
                 vkQueueWaitIdle(gpu.queue);
             }
-            std::ofstream f(dir + "/frame" + std::to_string(number) + "_" + it.name + ".ppm", std::ios::binary);
+            std::ofstream f(qilin::native_path(dir + "/frame" + std::to_string(number) + "_" + it.name + ".ppm"), std::ios::binary);
             f << "P6\n" << it.w << " " << it.h << "\n255\n";
             for (uint32_t i = 0; i < it.w * it.h; ++i) f.write(reinterpret_cast<const char*>(out.mapped + 4 * i), 3);
             vkDestroyBuffer(gpu.device, out.buffer, nullptr);
@@ -2561,7 +2563,7 @@ struct Renderer::Impl {
             char name[96];
             std::snprintf(name, sizeof name, "/frame%llu_%08X_%ux%u_%ux%u.%s", static_cast<unsigned long long>(number), t.address, t.width,
                           t.height, t.ew, t.eh, bytes == 2 ? "r16f" : (d32 ? "d32f" : "r32f"));
-            std::ofstream(dir + name, std::ios::binary).write(reinterpret_cast<const char*>(out.mapped), std::streamsize(VkDeviceSize(t.ew) * t.eh * bytes));
+            std::ofstream(qilin::native_path(dir + name), std::ios::binary).write(reinterpret_cast<const char*>(out.mapped), std::streamsize(VkDeviceSize(t.ew) * t.eh * bytes));
             vkDestroyBuffer(gpu.device, out.buffer, nullptr);
             vkFreeMemory(gpu.device, out.memory, nullptr);
         }
@@ -2881,7 +2883,7 @@ struct Renderer::Impl {
                 check(vkQueueSubmit2(gpu.queue, 1, &si, VK_NULL_HANDLE), "vkQueueSubmit2");
                 vkQueueWaitIdle(gpu.queue);
             }
-            std::ofstream file(dump_folder() + "/" + name + ".ppm", std::ios::binary);
+            std::ofstream file(qilin::native_path(dump_folder() + "/" + name + ".ppm"), std::ios::binary);
             file << "P6\n" << p.width << " " << p.height << "\n255\n";
             for (uint32_t i = 0; i < p.width * p.height; ++i) file.write(reinterpret_cast<const char*>(out.mapped + 4 * i), 3);
             vkDestroyBuffer(gpu.device, out.buffer, nullptr);
@@ -3280,7 +3282,7 @@ struct Renderer::Impl {
             if (!dump_wanted.empty()) {
                 dump_dir = std::exchange(dump_wanted, {});
                 std::error_code ec;
-                std::filesystem::create_directories(dump_dir, ec);
+                std::filesystem::create_directories(qilin::native_path(dump_dir), ec);
                 logging = true;
             }
         }
@@ -3389,7 +3391,7 @@ struct Renderer::Impl {
         if (pipelines.size() != saved_pipelines && std::chrono::steady_clock::now() - saved_at > std::chrono::seconds(30)) save_cache();
         if (logging) {
             rt::log("renderer: frame %llu saved in %s", static_cast<unsigned long long>(f.number), dump_folder().c_str());
-            std::ofstream(dump_folder() + "/frame" + std::to_string(f.number) + "_draws.txt") << draw_log;
+            std::ofstream(qilin::native_path(dump_folder() + "/frame" + std::to_string(f.number) + "_draws.txt")) << draw_log;
             dump(f.number);
             logging = false;
         }
@@ -3405,13 +3407,13 @@ struct Renderer::Impl {
     }
 };
 
-Renderer::Renderer(host::Gpu& gpu, const std::string& shader_file, const std::string& cache_file) : impl_(std::make_unique<Impl>(gpu)) {
+Renderer::Renderer(host::Gpu& gpu, const std::filesystem::path& shader_file, const std::filesystem::path& cache_file) : impl_(std::make_unique<Impl>(gpu)) {
     Impl& d = *impl_;
     d.cache_file = cache_file;
     std::string error;
     d.shaders = shader_blob::Reader::open(shader_file, error);
     if (!d.shaders) die("the game's shaders: %s (the build makes this file beside the executable)", error.c_str());
-    rt::log("renderer: %zu shaders in %s", d.shaders->size(), shader_file.c_str());
+    rt::log("renderer: %zu shaders in %s", d.shaders->size(), qilin::utf8_path(shader_file).c_str());
     for (const VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(gpu.physical, f, &fp);
@@ -3546,7 +3548,7 @@ void Renderer::set_options(const Options& o) {
 
 void Renderer::dump_next(const std::filesystem::path& folder) {
     const std::lock_guard g(impl_->options_mutex);
-    impl_->dump_wanted = folder.string();
+    impl_->dump_wanted = qilin::utf8_path(folder);
 }
 
 Renderer::Pictures Renderer::latest() const {
