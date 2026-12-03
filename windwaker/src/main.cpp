@@ -49,6 +49,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/pad.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/path.hpp"
 #include "settings.hpp"
 
 namespace {
@@ -126,9 +127,12 @@ void open_log(const std::filesystem::path& folder) {
     const std::filesystem::path log = folder / "windwakerhd.log", old = folder / "windwakerhd.old.log";
     std::error_code ec;
     std::filesystem::rename(log, old, ec);
-    if (std::FILE* f = std::fopen(log.string().c_str(), "w")) {
+    // (By its wide name on Windows: a narrow one is read in the code page, and a user's folder may be outside it.)
+    if (std::FILE* f = qilin::open_file(log, "w")) {
         qilin::rt::set_log_file(f);
-        qilin::rt::set_log_path(log.string().c_str());
+        qilin::rt::set_log_path(qilin::utf8_path(log).c_str());
+    } else {
+        std::fprintf(stderr, "windwakerhd: the log %s can't be written: only here\n", qilin::utf8_path(log).c_str());
     }
 }
 
@@ -155,10 +159,9 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     static std::mutex renderer_mutex;
     static windwaker::Renderer* renderer_now = nullptr;
     // The shaders the build translated, beside the executable (QILIN_SHADERS: elsewhere).
-    const char* shader_env = std::getenv("QILIN_SHADERS");
-    const std::string shader_file =
-        shader_env && *shader_env ? std::string(shader_env) : (host::program_folder() / "windwakerhd.shaders").string();
-    windwaker::Renderer renderer(display.gpu(), shader_file, (folder / "pipelines.bin").string());
+    const std::filesystem::path shader_env = qilin::env_path("QILIN_SHADERS");
+    const std::filesystem::path shader_file = !shader_env.empty() ? shader_env : host::program_folder() / "windwakerhd.shaders";
+    windwaker::Renderer renderer(display.gpu(), shader_file, folder / "pipelines.bin");
     {
         const std::lock_guard g(renderer_mutex);
         renderer_now = &renderer;
