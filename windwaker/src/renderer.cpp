@@ -241,8 +241,11 @@ struct Renderer::Impl {
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipelineCache cache = VK_NULL_HANDLE;
     std::filesystem::path cache_file;
-    std::map<uint64_t, std::vector<uint32_t>> modules;  // SPIR-V by shader_abi::key
-    std::mutex shaders_mutex;  // the shader file's reader, shared with the pipeline store's worker
+    // The shaders' SPIR-V by shader_abi::key, each read once from the shader
+    // file: the recorded pipelines' by the pipeline store's worker, ahead
+    // (pipelines.hpp), the rest by the draws that first need them.
+    std::unique_ptr<ShaderStore> modules;
+    std::mutex shaders_mutex;  // the shader file's reader, shared by the drawing thread and the pipeline store's worker
     struct Module {
         uint64_t key;
         const std::vector<uint32_t>* words;
@@ -1116,20 +1119,16 @@ struct Renderer::Impl {
             rt::fatal(nullptr, "renderer: a %s shader whose program (%u bytes at %08X) isn't memory", pixel ? "pixel" : "vertex", size, program);
         const abi::Interface f = abi::interface_of(pixel, [&](size_t at) { return at / 4 < copy.size() ? copy[at / 4] : 0u; });
         const uint64_t key = abi::key(rt::guest_ptr(program), size, f);
-        auto it = modules.find(key);
-        if (it == modules.end()) {
-            std::string error;
-            const auto t0 = std::chrono::steady_clock::now();
-            std::unique_lock reading(shaders_mutex);
-            auto words = shaders->find(key, error);
-            reading.unlock();
-            account.shader_ms += ms_since(t0), ++account.shaders;
-            if (!words)
-                rt::fatal(nullptr, "renderer: the game uses a %s shader the build didn't translate (%016llx)%s%s", pixel ? "pixel" : "vertex",
-                          static_cast<unsigned long long>(key), error.empty() ? "" : ": ", error.c_str());
-            it = modules.emplace(key, std::move(*words)).first;
-        }
-        return module_of[ck] = Module{key, &it->second, f, pixel ? output_locations(it->second) : 0};
+        // (Read ahead by the pipeline store's worker if an earlier run drew with it.)
+        std::string error;
+        bool here = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::vector<uint32_t>* words = modules->get(key, error, &here);
+        if (here) account.shader_ms += ms_since(t0), ++account.shaders;
+        if (!words)
+            rt::fatal(nullptr, "renderer: the game uses a %s shader the build didn't translate (%016llx)%s%s", pixel ? "pixel" : "vertex",
+                      static_cast<unsigned long long>(key), error.empty() ? "" : ": ", error.c_str());
+        return module_of[ck] = Module{key, words, f, pixel ? output_locations(*words) : 0};
     }
 
     // The pair's modules with their parameters linked: the pixel shader's
@@ -1258,18 +1257,14 @@ struct Renderer::Impl {
     VkPipeline make_pipeline(const PipelineStore::Key& key, bool ahead) {
         if (key.size() < kKeyColour || (key.size() - kKeyColour) % 3) rt::fatal(nullptr, "renderer: a pipeline key of %zu words", key.size());
         const uint64_t vs_key = key[kKeyVs] | uint64_t(key[kKeyVs + 1]) << 32, ps_key = key[kKeyPs] | uint64_t(key[kKeyPs + 1]) << 32;
-        // The two shaders: the drawing thread has read them (shader()); the worker reads its own.
-        const std::vector<uint32_t>* vs_module = nullptr;
-        const std::vector<uint32_t>* ps_module = nullptr;
-        std::optional<std::vector<uint32_t>> vs_read, ps_read;
-        if (!ahead) {
-            vs_module = &modules.at(vs_key), ps_module = &modules.at(ps_key);
-        } else {
-            std::string error;
-            const std::lock_guard reading(shaders_mutex);
-            vs_read = shaders->find(vs_key, error), ps_read = shaders->find(ps_key, error);
-            if (!vs_read || !ps_read) return VK_NULL_HANDLE;  // (not in this build's shaders: a draw needing it stops in shader())
-            vs_module = &*vs_read, ps_module = &*ps_read;
+        // The two shaders: read already, by the draw (shader()) or by the
+        // worker ahead (a recorded key's shaders are expected: ShaderStore).
+        std::string error;
+        const std::vector<uint32_t>* vs_module = modules->get(vs_key, error);
+        const std::vector<uint32_t>* ps_module = modules->get(ps_key, error);
+        if (!vs_module || !ps_module) {
+            if (!ahead) rt::fatal(nullptr, "renderer: a pipeline's shaders not read");
+            return VK_NULL_HANDLE;  // (not in this build's shaders: a draw needing it stops in shader())
         }
         const uint32_t topology_class = key[kKeyTopology];
         const VkFormat depth = static_cast<VkFormat>(key[kKeyDepth]);
@@ -3459,7 +3454,7 @@ struct Renderer::Impl {
             if (f.number % 300 == 1)
                 rt::log("renderer: frame %llu: %llu draws (%llu not), %zu descriptor sets, %llu KB uploaded, %zu pipelines, %zu shaders, %zu textures (%llu read so far)",
                         static_cast<unsigned long long>(f.number), static_cast<unsigned long long>(draws), static_cast<unsigned long long>(skipped),
-                        sets_this_frame.size(), static_cast<unsigned long long>(bytes / 1024), store->size(), modules.size(), textures_.size(),
+                        sets_this_frame.size(), static_cast<unsigned long long>(bytes / 1024), store->size(), modules->size(), textures_.size(),
                         static_cast<unsigned long long>(texture_loads));
         }
     }
@@ -3512,7 +3507,19 @@ Renderer::Renderer(host::Gpu& gpu, const std::filesystem::path& shader_file, con
     } else if (!cached.empty()) {
         rt::log("renderer: %zu KB of pipelines from earlier runs", cached.size() / 1024);
     }
-    d.store->start([&d](const PipelineStore::Key& key, bool ahead) { return d.make_pipeline(key, ahead); }, [&d] { return d.cache_data(); });
+    // The shaders, read once each (ShaderStore); those of the recorded
+    // pipelines by the store's worker, before it makes them.
+    d.modules = std::make_unique<ShaderStore>([&d](uint64_t key, std::string& error) {
+        const std::lock_guard reading(d.shaders_mutex);
+        return d.shaders->find(key, error);
+    });
+    PipelineStore::Shaders shaders_of{d.modules.get(), [](const PipelineStore::Key& key, std::vector<uint64_t>& out) {
+                                          if (key.size() < Impl::kKeyColour) return;
+                                          out.push_back(key[Impl::kKeyVs] | uint64_t(key[Impl::kKeyVs + 1]) << 32);
+                                          out.push_back(key[Impl::kKeyPs] | uint64_t(key[Impl::kKeyPs + 1]) << 32);
+                                      }};
+    d.store->start([&d](const PipelineStore::Key& key, bool ahead) { return d.make_pipeline(key, ahead); }, [&d] { return d.cache_data(); },
+                   std::move(shaders_of));
     // Samplers: linear and wrapping until the game's (GX2Sampler) are read; and one comparing depth.
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;

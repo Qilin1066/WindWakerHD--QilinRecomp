@@ -111,6 +111,83 @@ void append(std::vector<uint8_t>& out, const T& v) {
 
 }  // namespace
 
+void ShaderStore::expect(const std::vector<uint64_t>& keys) {
+    for (const uint64_t key : keys) {
+        auto [it, fresh] = expected_.try_emplace(key);
+        if (!fresh) continue;
+        it->second = std::make_unique<Entry>();
+        order_.emplace_back(key, it->second.get());
+    }
+}
+
+bool ShaderStore::read_next() {
+    for (; next_ < order_.size(); ++next_) {
+        Entry& e = *order_[next_].second;
+        uint8_t unread = kUnread;
+        if (!e.state.compare_exchange_strong(unread, kReading, std::memory_order_acq_rel)) continue;  // (a draw has read it, or is reading it)
+        const uint64_t key = order_[next_++].first;
+        fill(e, key);
+        ++read_ahead_;
+        return true;
+    }
+    return false;
+}
+
+// `e` claimed (kReading) by this thread: read, then published to the others.
+void ShaderStore::fill(Entry& e, uint64_t key) {
+    e.words = read_(key, e.error);
+    {
+        const std::lock_guard lock(mutex_);
+        e.state.store(kRead, std::memory_order_release);
+    }
+    read_cv_.notify_all();
+}
+
+const ShaderStore::Words* ShaderStore::result(const Entry& e, std::string& error) const {
+    if (e.words) return &*e.words;
+    error = e.error;
+    return nullptr;
+}
+
+const ShaderStore::Words* ShaderStore::get(uint64_t key, std::string& error, bool* here) {
+    if (here) *here = false;
+    if (const auto it = expected_.find(key); it != expected_.end()) {
+        Entry& e = *it->second;
+        uint8_t state = e.state.load(std::memory_order_acquire);
+        if (state == kRead) return result(e, error);  // (read: no lock)
+        if (state == kUnread && e.state.compare_exchange_strong(state, kReading, std::memory_order_acq_rel)) {
+            // The worker hasn't reached it: read here (it passes it by).
+            if (here) *here = true;
+            fill(e, key);
+            ++read_drawing_;
+            return result(e, error);
+        }
+        if (state != kRead) {
+            // The worker is reading it: wait for that.
+            if (here) *here = true;
+            ++waited_;
+            std::unique_lock lock(mutex_);
+            read_cv_.wait(lock, [&] { return e.state.load(std::memory_order_acquire) == kRead; });
+        }
+        return result(e, error);
+    }
+    // One no recorded pipeline used: the drawing thread's own.
+    auto [it, fresh] = others_.try_emplace(key);
+    Entry& e = it->second;
+    if (fresh) {
+        if (here) *here = true;
+        e.words = read_(key, e.error);
+        ++read_drawing_;
+    }
+    return result(e, error);
+}
+
+size_t ShaderStore::size() const {
+    size_t n = others_.size();
+    for (const auto& [key, e] : order_) n += e->state.load(std::memory_order_acquire) == kRead;
+    return n;
+}
+
 PipelineStore::Device PipelineStore::device_of(const VkPhysicalDeviceProperties& p) {
     Device d;
     d.vendor = p.vendorID, d.device = p.deviceID, d.driver = p.driverVersion;
@@ -139,8 +216,8 @@ std::vector<uint8_t> PipelineStore::load_cache() {
     return data;
 }
 
-void PipelineStore::start(Make make, CacheData data) {
-    make_ = std::move(make), data_ = std::move(data);
+void PipelineStore::start(Make make, CacheData data, Shaders shaders) {
+    make_ = std::move(make), data_ = std::move(data), shaders_ = std::move(shaders);
     if (cache_file_.empty()) return;
     // The pipelines an earlier run on this device made, made again on the worker while the game starts.
     const std::vector<uint8_t> file = read_file(keys_file_);
@@ -178,6 +255,12 @@ void PipelineStore::start(Make make, CacheData data) {
         rt::log("renderer: the pipelines recorded on disk are damaged: not made ahead");
     }
     rt::log("renderer: %zu pipelines to make ahead (recorded by an earlier run)", ahead_.size());
+    if (shaders_.store && shaders_.of) {
+        // Their shaders, read first (in the order the pipelines were first made).
+        std::vector<uint64_t> keys;
+        for (const Key& k : ahead_) shaders_.of(k, keys);
+        shaders_.store->expect(keys);
+    }
     ahead_done_ = false;
     thread_ = std::thread([this] { worker(); });
 }
@@ -223,6 +306,18 @@ VkPipeline PipelineStore::make_for_draw(const Key& key, std::unique_lock<std::mu
 }
 
 void PipelineStore::worker() {
+    // The shaders first: a draw that needs one finds it read (or reads it itself, as without the worker).
+    if (shaders_.store) {
+        for (;;) {
+            {
+                const std::lock_guard lock(mutex_);
+                if (quit_) break;
+            }
+            if (!shaders_.store->read_next()) break;
+        }
+        if (const uint64_t n = shaders_.store->counts().ahead)
+            rt::log("renderer: %llu shaders read ahead", static_cast<unsigned long long>(n));
+    }
     for (const Key& key : ahead_) {
         {
             const std::lock_guard lock(mutex_);
