@@ -44,6 +44,8 @@ public:
     // the game has parked, builds the menu's (or the hint's) drawing.
     void tick();
     bool quit_requested() const { return quit_; }
+    // Text shown in the window's corner for a while (what the settings file had wrong, at the start).
+    void notify(const std::string& text, uint64_t ms = 20000);
     // F9 was pressed (once each press): save the next frame, into dump_folder().
     bool take_dump_request() { return std::exchange(dump_requested_, false); }
     std::filesystem::path dump_folder() const { return folder_ / "frames"; }
@@ -65,6 +67,7 @@ private:
     void display_page();
     void game_page();
     void draw_hint();
+    void draw_banner();
     void draw_keyboard();
     void draw_frame_times();
     void bind(const Binding& b);
@@ -82,6 +85,8 @@ private:
     std::string keyboard_text_;
     std::vector<std::string> frame_details_;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)
+    std::string banner_;  // notify()'s text, until banner_until_
+    uint64_t banner_until_ = 0;
     uint64_t opening_since_ = 0;
     // Setting a control by pressing it.
     int capture_ = -1;          // the Control being set, or -1
