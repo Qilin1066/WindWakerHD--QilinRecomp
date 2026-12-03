@@ -263,8 +263,38 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
             at = *end == ',' ? end + 1 : end;
         }
     size_t dumps_made = 0;
+    // A thread that only watches, as the other recomps have: it says in the log when the game shows no new frame for
+    // 10 s while the menu isn't open (stuck, or a long load), when this loop (input, the menu, presenting) stops for
+    // 5 s, and when each goes again. It changes nothing: the log is for working out what happened.
+    static std::atomic<uint64_t> main_passes{0};
+    static std::atomic<bool> menu_shown{false}, watching{true};
+    watching = true;
+    std::thread([] {
+        uint64_t seen_swaps = swaps.load(), seen_passes = main_passes.load();
+        unsigned game_still = 0, main_still = 0;
+        while (watching.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (const uint64_t f = swaps.load(); f != seen_swaps || menu_shown.load()) {
+                if (game_still >= 10) qilin::rt::log("watchdog: the game shows frames again, after %u s without a new one", game_still);
+                seen_swaps = f, game_still = 0;
+            } else if (++game_still == 10) {
+                qilin::rt::log("watchdog: the game has shown no new frame for 10 s (stuck, or a long load), at swap %llu", static_cast<unsigned long long>(f));
+            }
+            if (const uint64_t p = main_passes.load(); p != seen_passes) {
+                if (main_still >= 5) qilin::rt::log("watchdog: the main loop runs again, after %u s stopped", main_still);
+                seen_passes = p, main_still = 0;
+            } else if (++main_still == 5) {
+                qilin::rt::log("watchdog: the main loop (input, the menu, presenting) has been stopped for 5 s");
+            }
+        }
+    }).detach();
+    struct StopWatching {
+        ~StopWatching() { watching = false; }
+    } stop_watching;
     while (!running.done && display.poll()) {
+        main_passes.fetch_add(1, std::memory_order_relaxed);
         menu.tick();
+        menu_shown = menu.is_open();
         if (menu.quit_requested()) break;
         if (exit_after > 0 && std::chrono::steady_clock::now() - window_opened > std::chrono::milliseconds(exit_after)) break;
         if (menu.take_dump_request()) renderer.dump_next(menu.dump_folder());
