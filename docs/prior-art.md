@@ -16,9 +16,7 @@ The Wii recomps' *runtimes* do not carry over: the Wii's SDK is linked into the 
 ## 2. The game
 
 - **zeldaret/tww**: a decompilation of the GameCube game, CC0. The Wind Waker HD is a remaster built on that code, so its names for the game's functions and classes are the most likely source of names here, wherever a function survived the move from CodeWarrior on Gekko to the Wii U's compiler. Whether the RPX carries symbols of its own is the first thing `qilin symbols` answers. *Not yet examined against the RPX.*
-
-
-- A static recompilation of another Wii U game, Tekken Tag Tournament 2 (`Petexy/Tekken-Tag-2-Recompiled`), shows the approach works on Cafe OS: lifted PowerPC code over reimplemented system libraries. *Licence not checked.*
+- A static recompilation of another Wii U game, Tekken Tag Tournament 2 (`Petexy/Tekken-Tag-2-Recompiled`), shows the approach works on Cafe OS: lifted PowerPC code over reimplemented system libraries.
 
 ## 3. The Wii U
 
