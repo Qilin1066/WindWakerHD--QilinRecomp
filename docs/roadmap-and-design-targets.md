@@ -7,7 +7,7 @@ The requirements and scope are the same as the other Qilin recomps' (GBTGhoulies
 ## Targets
 - **Game:** *The Legend of Zelda: The Wind Waker HD* (Nintendo, 2013), the **Europe/Australia** release (Redump: "Legend of Zelda, The - The Wind Waker HD (Europe, Australia) (En,Fr,De,Es,It)"), recognised by the SHA-256 of its RPX (recorded by the first analysis). Other regions and versions are other binaries and out of scope for now.
 - **Controller: a Wii U Pro Controller, by default** (the owner, 2026-11-22, replacing "the GamePad only"). The game plays on the television alone with it: the player's controls feed a Pro Controller on padscore's channel 0 (`offline.cpp`, wut's layouts), the GamePad stays attached but idle (a console always has one), and the game takes the Pro Controller when its A is pressed at Controller Selection. The GamePad mode (its buttons and sticks, motion sensors, touch screen and second screen: see *Input* and *The GamePad's screen*) stays selectable (`controller = gamepad`). No Wii Remotes. The GamePad's own sound isn't needed in Pro mode (the game's sound goes to the television), and motion is not to be worked on (the owner).
-- **Platforms:** 64-bit Windows, Linux and macOS (Intel and Apple Silicon), on x86-64 or ARM64, with Vulkan. See *Hardware scope* below.
+- **Platforms:** 64-bit Windows, Linux and macOS (Intel and Apple Silicon), on x86-64 or ARM64, with Vulkan; and iPadOS and iOS (arm64), built on a Mac by the macOS download (`docs/platforms.md`). See *Hardware scope* below.
 - **Language:** **C++23** throughout (recompiler, generated code and runtime). Minimum compilers: GCC 14, Clang 19, Xcode 16, Visual Studio 2022 17.10.
 - **Graphics API:** **Vulkan 1.3, and only Vulkan.** We require the 1.3 core API, and only the optional features and limits that Mesa's v3dv driver on a Pi 4 provides, so one render path works everywhere (MoltenVK on macOS). See *Vulkan baseline* below.
 - **Reference:** Cemu running the original game is ground truth for behaviour, visuals and audio, as Dolphin is for the Wii recomps. Its code is not copied (`prior-art.md`).
@@ -42,7 +42,7 @@ The requirements and scope are the same as the other Qilin recomps' (GBTGhoulies
 - **macOS on Intel and Apple Silicon Macs**, through MoltenVK (Vulkan on top of Metal): any 64-bit Mac with a Metal GPU running macOS 10.15 (Catalina) or later. The runtime (what players run) is built for macOS 10.15 and doesn't use `std::format`, which Apple's libc++ only has from macOS 13.3; the developer tools (`qilin`, the tests) need 13.3;
 - **ARM boards** with Vulkan 1.3 drivers, e.g. Raspberry Pi 4 and newer (Mesa v3dv, Mesa 24.3 or later).
 
-**Out of scope:** anything without Vulkan 1.3, 32-bit hosts, and phones and tablets (iOS, iPadOS, Android).
+**Out of scope:** anything without Vulkan 1.3, 32-bit hosts, and phones and tablets other than the iPad and iPhone through the macOS download (Android).
 
 **Low-end reference:** a Raspberry Pi 4–class board, as for the other recomps: what efficiency is measured against, not a floor. The Wii U is a far stronger console than the Wii (three cores, a GPU with programmable shaders, a 1080p picture), so whether a Pi 4 can hold the game's own frame rate at a reduced internal resolution is **open** and will be measured, not promised. The Vulkan feature set stays 1.3 core plus what v3dv supports, so the one render path runs wherever the speed allows.
 

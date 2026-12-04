@@ -1,5 +1,7 @@
 # WindWakerHD--QilinRecomp
 
+**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
+
 A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, Wii U, 2013) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
 
 > **No game data is included, and none ever will be.** You need your own copy of the game: the Europe/Australia release, as a `.wua` archive, a dump's folder or the `.rpx`. The tools read it from a path you give them.
@@ -29,6 +31,7 @@ The settings are in the game's own menu (F1 or Esc; on a controller, Back and St
 - **Controllers, keyboard and mouse** — any controller SDL3 knows, every button rebindable, with rumble; motion aiming by a controller's gyroscope or the mouse.
 - **Sound and language** — mono, stereo or surround, and English, French, German, Spanish or Italian.
 - **A controller-friendly launcher** — picks your copy, builds and starts the game, and can be added to Steam.
+- **Windows, Linux, macOS and the iPad** — on x86-64 and ARM64, built from the source or, on a Mac, by the download's app from your copy; and the iPad and iPhone, built and installed from the Mac (a paid Apple developer membership may be needed), played with a controller, aiming by turning the iPad or the controller.
 
 ## Status
 
@@ -44,7 +47,8 @@ Plays from the title through the prologue to Outset Island, with sound and saves
 | Input | ✅ Wii U Pro Controller (default) or GamePad, from controllers and the keyboard |
 | Enhancements | ✅ internal resolution, widescreen up to 32:9, FXAA, FSR 1, anisotropic filtering, bloom |
 | Frame rates above 30 | ✅ by frame interpolation (a picture each refresh, made from the game's own values between its 30 a second; about 5 ms more latency plus `interpolation_delay`'s share of a frame, 25% by default; `docs/graphics.md`); the game's logic itself stays at 30 |
-| CI | ✅ six configurations on Linux, macOS and Windows, warnings as errors |
+| iPad and iPhone | 🔨 built by the Mac download ("Play on iPad"; a free Apple ID's build goes without the capability that asks for the Wii U's address space, and the game says at start-up whether the iPad gave it all the same; `docs/platforms.md`) |
+| CI | ✅ six configurations on Linux, macOS and Windows, warnings as errors; the macOS download, and the iOS kit built for an iPad and run in an iPad Simulator |
 
 ## Playing
 
@@ -52,7 +56,15 @@ Plays from the title through the prologue to Outset Island, with sound and saves
 
 With Visual Studio 2022 17.10 or newer ("Desktop development with C++") installed, double-click **`Play Wind Waker HD.bat`** to open the controller-compatible launcher. Choose your copy if needed, then use the D-pad or left stick and confirm to select Play. The menu can also rebuild the game and check for source updates. To start it from Steam, add the `Play The Wind Waker HD.exe` found in the build folder's `launcher` directory after the first launch. **`Update Wind Waker HD.bat`** gets the latest code, rebuilds and starts the game; **`Test Wind Waker HD.bat`** does the same and keeps the logs in a `logs` folder beside the project's folder. With Python installed they build with zig's Clang (installed with pip), whose build of the game runs about a third faster than Visual Studio's; `-Msvc` on `tools/build-windwakerhd.ps1` picks Visual Studio's.
 
-### Linux and macOS
+### macOS: the download
+
+The macOS download (`WindWakerHD--QilinRecomp-X.Y.Z-macos.dmg`, on the releases page, for Apple silicon and Intel Macs) is an app that builds the game on your Mac from your copy, with Apple's own compiler, and starts it: drag it onto Applications, open it, choose your `.wua` (or the `cking.rpx` in an extracted copy's `code` folder) and wait for the first build. Its `README.txt` has the details.
+
+### iPad and iPhone
+
+On a Mac with Xcode, the macOS download's app can also build the game for an iPad or iPhone and install it there (**Play on iPad**; it copies your `.wua` across), as the other QilinRecomp projects' do. The game is played there with a controller (Back and Start together open the settings; touch works the menu). The Wii U's 4 GB of address space is asked of iPadOS with a capability (Extended Virtual Addressing) that a free Apple ID may not be able to sign: with a free Apple ID the app is built again without it, and the game says when it starts whether the iPad gave it the address space all the same. `docs/platforms.md` has what is built and what CI checks in the iPad Simulator.
+
+### Linux, and macOS from the source
 
 Run `tools/build-windwakerhd.ps1` under PowerShell, or the CMake commands under [Building](#building) with `-DQILIN_GAME=<your copy>`.
 
@@ -97,7 +109,7 @@ build/qilin cfg      <game> [--json cfg.json]     # function discovery and contr
 build/qilin coverage <game> [--list]              # every word: code, padding, data, dead or unknown (exit 3 if any unknown)
 build/qilin suspects <game>                       # functions with problems, for review
 build/qilin lift     <game> -o generated [--files n]   # every function as C++; keep out of git
-build/qilin shaders  <game> -o <file>             # every shader translated, for the game's build
+build/qilin shaders  <game> -o <file> [--cpp <file.cpp>]   # every shader translated, for the game's build (--cpp: built into it)
 build/qilin disasm   words.bin [--base 0x02000000]     # a file of big-endian words, decoded
 build/qilin wua      file.wua                     # what a .wua archive holds
 build/qilin extract  file.wua -o folder [--only prefix]   # its files, or those under a prefix
@@ -122,7 +134,7 @@ On Windows, `Analyse game.bat` builds `qilin` and writes the analysis of your co
 | `runtime/` | The guest machine: memory, loading, reports |
 | `windwaker/` | The game's executable: Cafe OS, the renderer, sound, input, the settings menu; test programs |
 | `host/` | Window, Vulkan, audio, data paths; the window's shaders |
-| `tools/` | Build, analysis and test scripts, the decoder check, the test programs' sources |
+| `tools/` | Build, analysis and test scripts, the decoder check, the test programs' sources; `player-kit/`: the macOS download, its launcher and the iOS kit |
 | `cmake/` | CMake helpers |
 | `docs/` | Roadmap, design targets and analysis notes |
 | `*.bat` | The Windows double-click scripts |

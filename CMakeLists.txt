@@ -3,6 +3,11 @@ cmake_minimum_required(VERSION 3.25)
 # macOS a Vulkan 1.3 MoltenVK runs on; so runtime code avoids std::format,
 # which Apple's libc++ only has from 13.3. The developer tools (qilin, the
 # tests) need 13.3 and are built for it.
+# iPadOS and iOS (-DCMAKE_SYSTEM_NAME=iOS, tools/player-kit/ios.cmake): iOS
+# 16, the oldest the iOS kit is built for (docs/platforms.md).
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0 CACHE STRING "oldest iOS the runtime runs on")
+endif()
 if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
@@ -35,6 +40,16 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
+# iPadOS and iOS: the game's runtime only (the iOS kit, target
+# windwakerhd_ios_kit), for a device or the Simulator, as the other Qilin
+# recomps'. QILIN_IOS is defined for every compile: the host layer's iOS side
+# (host/src/ios.cpp), the game from the app's Documents (windwaker/src/main.cpp).
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(QILIN_IOS ON)
+    add_compile_definitions(QILIN_IOS=1)
+else()
+    set(QILIN_IOS OFF)
+endif()
 option(QILIN_EXACT_FP "The game's lifted code with Broadway's exact floating point (slower) instead of the host's" OFF)
 option(QILIN_FP_NAN_TRAP "Call qilin::rt::fp::new_nan() wherever lifted code makes a NaN from operands that aren't (for a debugger)" OFF)
 if(QILIN_FP_NAN_TRAP)
@@ -66,7 +81,7 @@ endif()
 
 # Developer tools on macOS: macOS 13.3 or later (std::format).
 function(qilin_tool target)
-    if(APPLE)
+    if(APPLE AND NOT QILIN_IOS)  # (an iOS build makes the iOS kit only: no tools)
         target_compile_options(${target} PRIVATE -mmacosx-version-min=13.3)
         target_link_options(${target} PRIVATE -mmacosx-version-min=13.3)
     endif()
@@ -110,6 +125,14 @@ if(QILIN_HOST)
     set(SDL_TESTS OFF CACHE BOOL "" FORCE)
     set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
     set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)  # synthetic input: not needed
+    if(QILIN_IOS)
+        # Not used on iPadOS: OpenGL ES (no OpenGL anywhere), the camera, and
+        # HIDAPI, whose Bluetooth controllers would need a Bluetooth
+        # permission; controllers come through Apple's GameController.
+        set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+        set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+        set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+    endif()
     FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL GIT_TAG release-3.4.20 GIT_SHALLOW ON)
     FetchContent_Declare(VulkanHeaders GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers
                          GIT_TAG vulkan-sdk-1.4.363.0 GIT_SHALLOW ON)
@@ -121,6 +144,16 @@ if(QILIN_HOST)
     target_include_directories(qilin_volk PUBLIC ${volk_SOURCE_DIR})
     target_link_libraries(qilin_volk PUBLIC Vulkan::Headers ${CMAKE_DL_LIBS})
     target_compile_definitions(qilin_volk PUBLIC VK_NO_PROTOTYPES)
+    if(QILIN_IOS)
+        # MoltenVK is linked in statically (iOS has no dlopen for it), and
+        # its library defines every Vulkan function under its own name: volk's
+        # pointers of the same names go into namespace volk (VOLK_NAMESPACE,
+        # which compiles volk.c as C++), and volk is given MoltenVK's
+        # vkGetInstanceProcAddr (host/src/moltenvk.cpp). The window's
+        # surface is a Metal layer's (VK_EXT_metal_surface).
+        set_source_files_properties(${volk_SOURCE_DIR}/volk.c PROPERTIES LANGUAGE CXX)
+        target_compile_definitions(qilin_volk PUBLIC VOLK_NAMESPACE VK_USE_PLATFORM_METAL_EXT)
+    endif()
 
     # Dear ImGui (MIT) for the settings menu, as the other Qilin recomps draw
     # theirs: the same commit (v1.93.0), its core and its SDL3 and Vulkan
@@ -146,11 +179,14 @@ if(QILIN_HOST)
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/audio.cpp host/src/paths.cpp host/src/capture.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE runtime/include)  # (qilin/path.hpp)
     target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
+    if(QILIN_IOS)  # iPadOS and iOS: start-up, messages, the big stack, MoltenVK linked in (ios.hpp)
+        target_sources(qilin_host PRIVATE host/src/ios.cpp host/src/moltenvk.cpp)
+    endif()
     # Vulkan structures are written {sType} with the rest zeroed: that's the idiom, not a mistake.
     # (On the sources, so it comes after -Wextra on the command line.)
     if(NOT MSVC)
-        set_source_files_properties(host/src/vulkan.cpp host/src/display.cpp host/src/audio.cpp host/src/paths.cpp host/tests/vktest.cpp
-                                    PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+        set_source_files_properties(host/src/vulkan.cpp host/src/display.cpp host/src/audio.cpp host/src/paths.cpp host/src/ios.cpp
+                                    host/tests/vktest.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
     endif()
 
     # The Vulkan layer's own test: a device, an offscreen frame, read back. Skips
@@ -255,6 +291,15 @@ add_executable(qilin_tests recomp/tests/tests.cpp)
 target_link_libraries(qilin_tests PRIVATE qilin_core qilin_rt qilin_warnings)
 qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# The macOS download's launcher (tools/player-kit/launcher, the same files in
+# every Qilin recomp), built with the player kit (package-macos.sh): "Play
+# The Wind Waker HD" builds the game from the player's copy with the kit, and
+# "Play on iPad" builds it for an iPad with the iOS kit the app carries.
+if(APPLE AND NOT QILIN_IOS AND QILIN_PLAYER_KIT AND QILIN_HOST)
+    include(tools/player-kit/launcher/launcher.cmake)
+    qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR}
+        LIBRARIES qilin_imgui qilin_volk SDL3::SDL3-static)
+endif()
 # With spirv-val about, the module the unit test translates is validated too.
 find_program(QILIN_SPIRV_VAL spirv-val)
 if(QILIN_SPIRV_VAL)
@@ -562,6 +607,9 @@ if(QILIN_GAME)
     if(NOT QILIN_HOST)
         message(FATAL_ERROR "the game needs the host platform layer: configure with QILIN_HOST=ON")
     endif()
+    if(QILIN_IOS)
+        message(FATAL_ERROR "iOS builds make the iOS kit only: the game is linked by its Xcode project (tools/player-kit/ios)")
+    endif()
     qilin_add_program(windwakerhd "${QILIN_GAME}" ${QILIN_LIFT_FILES} WINDOW)
     # The host's own floating point in the game's code (QILIN_FAST_FP: the
     # efficiency first); the tests and the test programs keep Broadway's exact.
@@ -579,6 +627,62 @@ if(QILIN_GAME)
     add_dependencies(windwakerhd windwakerhd_shaders)
     add_custom_command(TARGET windwakerhd POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${qilin_shaders} $<TARGET_FILE_DIR:windwakerhd>)
+endif()
+
+# ---- The player kit: everything the game needs but the code lifted and translated from the player's copy ----
+# For the macOS download (tools/player-kit), as the other Qilin recomps' (Ridge Racer 7's, Toy Commander's):
+#   kit/lib/libwindwakerhd_kit.a   the game's program (windwaker_kit_main: main.cpp), linked whole
+#   kit/lib/libwindwakerhd_libs.a  what it links: the Cafe OS runtime, the renderer and the settings menu, the host
+#                                  layer, the guest machine, the game's files' readers, Zstandard's decoder, volk,
+#                                  Dear ImGui and SDL3
+#   kit/include/                   the runtime's headers, which the lifted code includes
+#   kit/qilin                      the recompiler (identify, lift, shaders)
+#   kit/build-flags.txt            how the launcher (tools/player-kit/launcher, build.cpp) compiles and links the code
+#                                  `qilin lift` and `qilin shaders --cpp` make from the player's own copy
+# macOS: universal, with Apple's clang (package-macos.sh, tools/player-kit/macos.cmake). The iOS kit (iPadOS and iOS,
+# a device or the Simulator), which the macOS download's app carries for "Play on iPad", is built the same way for iOS
+# (package-ios-kit.sh, tools/player-kit/ios.cmake). The game's program there takes the translated shaders built into
+# it (QILIN_BUILT_IN_SHADERS: an iPad app is sealed as it is built, and the player's Mac builds both from the same
+# work folder), not from a file beside it.
+option(QILIN_PLAYER_KIT "Build the player kit (tools/player-kit): the game's runtime as archives, for the macOS download" OFF)
+if(QILIN_IOS)
+    include(tools/player-kit/ios.cmake)
+elseif(APPLE)
+    include(tools/player-kit/macos.cmake)
+endif()
+if(QILIN_PLAYER_KIT)
+    if(NOT APPLE)
+        message(FATAL_ERROR "the player kit is the macOS download's (and its iOS kit's): build it on a Mac (tools/player-kit/package-macos.sh)")
+    endif()
+    if(NOT QILIN_HOST OR NOT TARGET SDL3-static)
+        message(FATAL_ERROR "the player kit needs the host platform layer, with SDL3 built statically (QILIN_HOST=ON)")
+    endif()
+    if(QILIN_GAME)
+        message(FATAL_ERROR "the player kit is built without the game: leave QILIN_GAME empty")
+    endif()
+    add_library(windwaker_kit_main STATIC windwaker/src/main.cpp)
+    target_link_libraries(windwaker_kit_main PRIVATE windwaker_window)
+    target_compile_definitions(windwaker_kit_main PRIVATE QILIN_GAME_NAME="windwakerhd" WINDWAKERHD_VERSION="${PROJECT_VERSION}"
+                               QILIN_WINDOW=1 QILIN_BUILT_IN_SHADERS=1 $<$<NOT:$<BOOL:${QILIN_EXACT_FP}>>:QILIN_FAST_FP=1>)
+    target_compile_options(windwaker_kit_main PRIVATE ${windwaker_warnings} -Wno-missing-field-initializers)
+    set(kit_whole windwaker_kit_main)
+    set(kit_libraries windwaker_window windwaker_cafe qilin_host qilin_rt qilin_game qilin_zstd qilin_volk qilin_imgui SDL3-static)
+    set(kit_runtime "${CMAKE_BINARY_DIR}/kit/libwindwakerhd_kit.a")
+    set(kit_archive "${CMAKE_BINARY_DIR}/kit/libwindwakerhd_libs.a")
+    # What the lifted code is compiled with, in build-flags.txt: as the game's own build compiles it (no contraction:
+    # the guest's fused multiply-adds are written as std::fma, nothing else is fused; the host's floating point unless
+    # QILIN_EXACT_FP), with no warnings. The launcher adds -Igen and this computer's processor.
+    set(lifted_text "-ffp-contract=off")
+    if(NOT QILIN_EXACT_FP)
+        string(APPEND lifted_text " -DQILIN_FAST_FP=1")
+    endif()
+    if(QILIN_IOS)
+        qilin_player_kit_ios()  # tools/player-kit/ios.cmake: one archive with MoltenVK, linked by the kit's Xcode project
+    else()
+        qilin_player_kit_macos()  # tools/player-kit/macos.cmake
+    endif()
+    # What the lifted code includes.
+    install(DIRECTORY runtime/include/qilin DESTINATION kit/include COMPONENT windwakerhd)
 endif()
 
 # The frame-time statistics (host/include/qilin/host/frame_times.hpp): no window needed.

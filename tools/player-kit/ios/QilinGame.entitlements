@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The game's entitlements (QilinGame.xcconfig's CODE_SIGN_ENTITLEMENTS).
+     The Wii U's memory is 4 GB of address space reserved in one piece
+     (runtime/include/qilin/rt/memory.hpp), of which the game backs about a
+     gigabyte and a half: iPadOS may give an app that much address space only
+     with Extended Virtual Addressing. The increased memory limit lets the
+     game use more of the iPad's memory where the iPad allows it. Apple likely
+     offers neither to a free Apple ID (Personal Team), so signing with them may
+     need a paid Apple Developer Program membership; the launcher then builds
+     without them, and the game says at start-up whether the iPad gave it the
+     address space all the same (docs/platforms.md). -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+</dict>
+</plist>
