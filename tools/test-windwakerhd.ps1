@@ -38,7 +38,7 @@ $failed = Get-ChildItem (Join-Path $env:LOCALAPPDATA "qilin\windwakerhd") -Filte
 if ($failed) {
     $zip = Join-Path $logs "shaders_$stamp.zip"
     Compress-Archive -Path $failed.FullName -DestinationPath $zip -Force
-    Write-Host "The driver refused $($failed.Count / 2) shader pair(s): send $zip too" -ForegroundColor Yellow
+    Write-Host "The driver refused $($failed.Count / 2) shader pair(s): send $zip with a bug report too" -ForegroundColor Yellow
 }
 # The executable's map, for the profile's host addresses.
 $map = Join-Path $root "build-game\Release\windwakerhd.map"  # (Visual Studio's build only)
