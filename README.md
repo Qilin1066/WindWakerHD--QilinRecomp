@@ -4,6 +4,32 @@ A static recompilation of **The Legend of Zelda: The Wind Waker HD** (Nintendo, 
 
 > **No game data is included, and none ever will be.** You need your own copy of the game: the Europe/Australia release, as a `.wua` archive, a dump's folder or the `.rpx`. The tools read it from a path you give them.
 
+## Features
+
+The settings are in the game's own menu (F1 or Esc; on a controller, Back and Start together).
+
+### Picture
+
+- **Ultrawide** — the screen's own shape, 21:9 or 32:9, with the game drawing more at each side and the menus and HUD kept unstretched towards the middle.
+- **Internal resolution** — 50% to 400% of the game's 1920×1080, or matched to the screen; shadows from 50% to 400% and the light buffers up to 200% besides.
+- **FXAA and AMD FSR 1** — FXAA anti-aliasing, and FSR 1 upscaling to the window with adjustable sharpening.
+- **Textures and effects** — anisotropic filtering up to 16×, a texture LOD bias, and the bloom's strength from none to half as much again.
+- **Presets** — original, low-end and desktop, as starting points.
+- **CRT look** — optional scanlines and phosphor stripes, besides sharp whole-multiple scaling, fit or fill.
+
+### Performance
+
+- **Smooth at any refresh rate** — frame interpolation makes a picture for each refresh of the display between the game's own 30 a second; full screen can pick a multiple of 60 Hz, and G-Sync and FreeSync are supported.
+- **Low latency** — each frame is drawn as the game records it, so it reaches the screen about 12 ms sooner; a frame-time graph on F3.
+- **Fewer hitches** — pipelines and shaders seen before are made ready while the game boots, so new scenes don't stutter.
+
+### Play
+
+- **Pro Controller or GamePad** — play as with the Pro Controller, or with the GamePad, its screen shown in a corner, in a window of its own, swapped in with Tab, or hidden.
+- **Controllers, keyboard and mouse** — any controller SDL3 knows, every button rebindable, with rumble; motion aiming by a controller's gyroscope or the mouse.
+- **Sound and language** — mono, stereo or surround, and English, French, German, Spanish or Italian.
+- **A controller-friendly launcher** — picks your copy, builds and starts the game, and can be added to Steam.
+
 ## Status
 
 Plays from the title through the prologue to Outset Island, with sound and saves, at the game's own 30 frames a second (shown at the display's refresh rate with frame interpolation).
