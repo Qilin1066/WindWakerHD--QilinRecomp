@@ -17,6 +17,11 @@ namespace {
 std::filesystem::path user_data_base() {
 #if defined(_WIN32)
     return env_path("LOCALAPPDATA");
+#elif defined(QILIN_IOS)
+    // The app's Documents, which the Files app shows (UIFileSharingEnabled):
+    // the player can copy saves in and out.
+    if (const auto home = env_path("HOME"); !home.empty()) return home / "Documents";
+    return {};
 #elif defined(__APPLE__)
     if (const auto home = env_path("HOME"); !home.empty()) return home / "Library" / "Application Support";
     return {};

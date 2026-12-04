@@ -32,7 +32,11 @@ namespace {
 
 constexpr uint64_t kHintMs = 8000;     // how long the hint shows at the start
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
+#if defined(QILIN_IOS)
+constexpr const char* kHint = "Back + Start on the controller (or Esc): settings";
+#else
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
+#endif
 constexpr uint64_t kBannerMs = 6000;    // how long a capture's file name shows
 constexpr unsigned kCaptureFrames = 4;  // F9: this many pictures in a row
 constexpr const char* kLanguages[] = {"english", "french", "german", "spanish", "italian"};
@@ -52,6 +56,24 @@ void check(VkResult r) {
 
 uint32_t lowest_bit(uint32_t v) { return v & (~v + 1); }
 
+// Where the menu draws: the window less what the system covers on an iPad
+// (its rounded corners, the home indicator's strip: SDL's safe area), in
+// ImGui's coordinates (the window's). The whole window on a desktop.
+void usable_area(SDL_Window* window, ImVec2& pos, ImVec2& size) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    pos = vp->WorkPos, size = vp->WorkSize;
+#if defined(QILIN_IOS)
+    SDL_Rect safe{};
+    if (!window || !SDL_GetWindowSafeArea(window, &safe) || safe.w <= 0 || safe.h <= 0) return;
+    const float x0 = std::max(pos.x, vp->Pos.x + float(safe.x)), y0 = std::max(pos.y, vp->Pos.y + float(safe.y));
+    const float x1 = std::min(pos.x + size.x, vp->Pos.x + float(safe.x + safe.w));
+    const float y1 = std::min(pos.y + size.y, vp->Pos.y + float(safe.y + safe.h));
+    if (x1 > x0 && y1 > y0) pos = ImVec2(x0, y0), size = ImVec2(x1 - x0, y1 - y0);
+#else
+    (void)window;
+#endif
+}
+
 }  // namespace
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder)
@@ -67,6 +89,12 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     ImGui::StyleColorsDark();
     // 1.25x, as the other recomps have it, times the display's own scale.
     float dpi = SDL_GetWindowDisplayScale(window);
+#if defined(QILIN_IOS)
+    // UIKit's window is in points already: the display's scale is mostly
+    // its pixel density, which ImGui's framebuffer scale covers.
+    if (const float density = SDL_GetWindowPixelDensity(window); density > 0.0f) dpi /= density;
+    if (dpi < 1.0f) dpi = 1.0f;
+#endif
     if (!(dpi > 0.0f)) dpi = 1.0f;
     ImGui::GetStyle().ScaleAllSizes(1.25f * dpi);
     ImGui::GetStyle().FontScaleMain = 1.25f;
@@ -437,8 +465,9 @@ bool Menu::frame_times_shown() const { return s_.performance_overlay; }
 void Menu::draw_frame_times() {
     const host::FrameTimes& t = display_.frame_times();
     const host::FrameTimes::Summary s = t.summary();
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 8.0f, vp->WorkPos.y + 8.0f), ImGuiCond_Always);
+    ImVec2 at, size;
+    usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
+    ImGui::SetNextWindowPos(ImVec2(at.x + 8.0f, at.y + 8.0f), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.55f);
     ImGui::Begin("##frame times", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
@@ -461,8 +490,9 @@ void Menu::draw_frame_times() {
 // OK and Cancel. The game's limit on length is kept to.
 void Menu::draw_keyboard() {
     const keyboard::Request kb = keyboard::current();
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.75f), ImGuiCond_Always,
+    ImVec2 at, size;
+    usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
+    ImGui::SetNextWindowPos(ImVec2(at.x + size.x * 0.5f, at.y + size.y * 0.75f), ImGuiCond_Always,
                             ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowBgAlpha(0.9f);
     ImGui::Begin("##keyboard", nullptr,
@@ -512,9 +542,10 @@ void Menu::draw_keyboard() {
 }
 
 void Menu::draw_hint() {
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImVec2 at, size;
+    usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
     const float pad = 12.0f;
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + pad, vp->WorkPos.y + vp->WorkSize.y - pad), ImGuiCond_Always, ImVec2(0, 1));
+    ImGui::SetNextWindowPos(ImVec2(at.x + pad, at.y + size.y - pad), ImGuiCond_Always, ImVec2(0, 1));
     ImGui::SetNextWindowBgAlpha(0.6f);
     ImGui::Begin("##hint", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
@@ -525,9 +556,10 @@ void Menu::draw_hint() {
 
 // notify()'s text, top right (the frame times are top left, the hint bottom left).
 void Menu::draw_banner() {
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImVec2 at, size;
+    usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
     const float pad = 12.0f;
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - pad, vp->WorkPos.y + pad), ImGuiCond_Always, ImVec2(1, 0));
+    ImGui::SetNextWindowPos(ImVec2(at.x + size.x - pad, at.y + pad), ImGuiCond_Always, ImVec2(1, 0));
     ImGui::SetNextWindowBgAlpha(0.6f);
     ImGui::Begin("##banner", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
@@ -537,9 +569,10 @@ void Menu::draw_banner() {
 }
 
 void Menu::draw_menu() {
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->WorkPos);
-    ImGui::SetNextWindowSize(vp->WorkSize);
+    ImVec2 at, size;
+    usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
+    ImGui::SetNextWindowPos(at);
+    ImGui::SetNextWindowSize(size);
     ImGui::SetNextWindowBgAlpha(0.88f);
     ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     ImGui::TextUnformatted("The Wind Waker HD - settings (the game is paused)");
@@ -594,9 +627,14 @@ void Menu::controls_page() {
     if (pro) ImGui::BeginDisabled();  // the Pro Controller has no motion sensors
     ImGui::SeparatorText("Motion (the game aims by turning the GamePad)");
     int motion = int(s_.motion);
+#if defined(QILIN_IOS)
+    // (No mouse to turn it with: the iPad itself, or a controller that has a gyroscope.)
+    ImGui::RadioButton("A controller's gyroscope, or the iPad's", &motion, int(Motion::gyro));
+#else
     ImGui::RadioButton("A controller's gyroscope", &motion, int(Motion::gyro));
     ImGui::SameLine();
     ImGui::RadioButton("The mouse, right button held", &motion, int(Motion::mouse));
+#endif
     ImGui::SameLine();
     ImGui::RadioButton("Off", &motion, int(Motion::off));
     s_.motion = Motion(motion);
@@ -673,10 +711,15 @@ void Menu::controls_page() {
         note_.clear();
     }
     ImGui::TextDisabled("The face buttons are where they sit on the GamePad (its A is an Xbox pad's B). An input added to one control moves there from another.");
+#if defined(QILIN_IOS)
+    ImGui::TextDisabled("Back + Start on the controller (or Esc): this menu. Back + the right stick pressed in: the GamePad's picture swapped in.");
+#else
     ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen.");
+#endif
 }
 
 void Menu::display_page() {
+#if !defined(QILIN_IOS)  // iPadOS: the whole screen, always
     ImGui::SeparatorText("Window");
     bool full = display_.fullscreen();
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
@@ -702,6 +745,7 @@ void Menu::display_page() {
             ImGui::EndCombo();
         }
     }
+#endif
 
     ImGui::SeparatorText("Picture");
     int mode = int(s_.scaling);
@@ -737,6 +781,7 @@ void Menu::display_page() {
         ImGui::TextDisabled("100%%: all between the game's pictures, the smoothest. Less: sooner, carried on past its newest\n"
                             "(a little overshoot where things stop or turn).");
     }
+#if !defined(QILIN_IOS)  // iPadOS: the display's own refresh, no modes to choose
     const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;
     ImGui::Checkbox("Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
@@ -745,6 +790,7 @@ void Menu::display_page() {
         display_.set_fullscreen(true);  // the mode for the new choice
     }
     if (!display_.mode_note().empty()) ImGui::TextWrapped("%s", display_.mode_note().c_str());
+#endif
     ImGui::SeparatorText("The GamePad's screen");
     const bool pro = s_.controller == Controller::pro;
     if (pro) {
@@ -755,9 +801,14 @@ void Menu::display_page() {
     int screen = int(s_.gamepad_screen);
     ImGui::RadioButton("In a corner", &screen, int(GamePadScreen::inset));
     ImGui::SameLine();
+#if defined(QILIN_IOS)
+    // (One window on an iPad: no window of its own. No Tab on most: Back and the right stick swap too.)
+    ImGui::RadioButton("Swapped in (Back + right stick, or Tab)", &screen, int(GamePadScreen::swap));
+#else
     ImGui::RadioButton("A window of its own", &screen, int(GamePadScreen::window));
     ImGui::SameLine();
     ImGui::RadioButton("Swapped in (Tab)", &screen, int(GamePadScreen::swap));
+#endif
     ImGui::SameLine();
     ImGui::RadioButton("Hidden", &screen, int(GamePadScreen::hidden));
     s_.gamepad_screen = GamePadScreen(screen);
@@ -765,7 +816,11 @@ void Menu::display_page() {
         int size = int(s_.gamepad_size);
         if (ImGui::SliderInt("Its size", &size, 10, 50, "%d%% of the width", ImGuiSliderFlags_AlwaysClamp)) s_.gamepad_size = unsigned(size);
     }
+#if defined(QILIN_IOS)
+    ImGui::TextDisabled("The map, the items and the menus the game puts on the GamePad (played with the controller).");
+#else
     ImGui::TextDisabled("The map, the items and the menus the game puts on the GamePad: click or drag on it to touch it.");
+#endif
     if (pro) ImGui::EndDisabled();
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,10 @@ public:
     // `shader_file`: the build's translated shaders (shader_blob.hpp);
     // `cache_file`: where the pipelines made are kept between runs (Vulkan's
     // pipeline cache; the driver ignores one from another GPU or driver).
-    Renderer(qilin::host::Gpu& gpu, const std::filesystem::path& shader_file, const std::filesystem::path& cache_file);
+    // `built_in`: the same shaders built into the program instead (the
+    // player kit's builds, qilin shaders --cpp), read in place of the file.
+    Renderer(qilin::host::Gpu& gpu, const std::filesystem::path& shader_file, const std::filesystem::path& cache_file,
+             std::span<const uint8_t> built_in = {});
     ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;

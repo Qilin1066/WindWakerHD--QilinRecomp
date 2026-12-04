@@ -59,7 +59,9 @@ public:
     // The pad's gyroscope, as of the last poll: radians a second about its
     // own axes (x to its right, y up, z towards the player; anticlockwise
     // looking down an axis is positive), as SDL gives them. False (and 0s)
-    // without a pad that has one (the first that has, of several).
+    // without a pad that has one (the first that has, of several). On iPadOS
+    // and iOS, where no controller has one, the device's own, turned to the
+    // screen's way up.
     bool gyro(float& x, float& y, float& z) const;
     bool has_gyro() const;
     // How far the mouse moved over the window during the last poll (window
@@ -167,6 +169,12 @@ public:
     // Whether one of this display's windows has the keyboard's focus
     // (headless, and QILIN_TEST_WINDOW's window that never takes it: always).
     bool focused() const;
+    // iPadOS and iOS: the app isn't in front (the system's "will enter the
+    // background" until "did enter the foreground", as of the last poll).
+    // Nothing is presented meanwhile (the system allows no GPU work there);
+    // the caller stops its own drawing too, and lets what was submitted
+    // finish (with the queue's lock: queue_mutex). Always false elsewhere.
+    bool in_background() const;
     bool fullscreen() const;
     void set_fullscreen(bool on);
     // Whether the window went into or out of full screen since the last call

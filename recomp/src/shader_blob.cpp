@@ -26,37 +26,50 @@ std::optional<Reader> Reader::open(const std::filesystem::path& file, std::strin
     }
     Reader r;
     r.file_.assign(std::istreambuf_iterator<char>(in), {});
-    const auto& f = r.file_;
+    r.data_ = r.file_;  // (a vector's move keeps its bytes where they are: the span stays good)
+    if (!r.parse(path, error)) return std::nullopt;
+    return r;
+}
+
+std::optional<Reader> Reader::open(std::span<const uint8_t> bytes, const std::string& name, std::string& error) {
+    Reader r;
+    r.data_ = bytes;
+    if (!r.parse(name, error)) return std::nullopt;
+    return r;
+}
+
+bool Reader::parse(const std::string& path, std::string& error) {
+    const auto& f = data_;
     if (f.size() < 16 || u32(f.data()) != kMagic || u32(f.data() + 4) != kVersion) {
         error = path + " isn't a shader file of this version (rebuild the game)";
-        return std::nullopt;
+        return false;
     }
     const uint32_t n = u32(f.data() + 8), c = u32(f.data() + 12);
     const size_t table = 16 + size_t(n) * 20, end = table + size_t(c) * 16;
     if (end > f.size()) {
         error = path + " is cut short";
-        return std::nullopt;
+        return false;
     }
-    r.entries_.resize(n);
+    entries_.resize(n);
     for (uint32_t i = 0; i < n; ++i) {
         const uint8_t* p = f.data() + 16 + size_t(i) * 20;
-        r.entries_[i] = {u64(p), u32(p + 8), u32(p + 12), u32(p + 16)};
+        entries_[i] = {u64(p), u32(p + 8), u32(p + 12), u32(p + 16)};
     }
-    r.chunks_.resize(c);
+    chunks_.resize(c);
     for (uint32_t i = 0; i < c; ++i) {
         const uint8_t* p = f.data() + table + size_t(i) * 16;
-        r.chunks_[i] = {u64(p), u32(p + 8), u32(p + 12)};
-        if (r.chunks_[i].at + r.chunks_[i].packed > f.size() || r.chunks_[i].unpacked > kChunkBytes) {
+        chunks_[i] = {u64(p), u32(p + 8), u32(p + 12)};
+        if (chunks_[i].at + chunks_[i].packed > f.size() || chunks_[i].unpacked > kChunkBytes) {
             error = path + ": a chunk outside the file";
-            return std::nullopt;
+            return false;
         }
     }
-    for (const Entry& e : r.entries_)
-        if (e.chunk >= c || uint64_t(e.offset) + e.bytes > r.chunks_[e.chunk].unpacked || e.bytes % 4) {
+    for (const Entry& e : entries_)
+        if (e.chunk >= c || uint64_t(e.offset) + e.bytes > chunks_[e.chunk].unpacked || e.bytes % 4) {
             error = path + ": a module outside its chunk";
-            return std::nullopt;
+            return false;
         }
-    return r;
+    return true;
 }
 
 std::optional<std::vector<uint32_t>> Reader::find(uint64_t key, std::string& error) {
@@ -67,7 +80,7 @@ std::optional<std::vector<uint32_t>> Reader::find(uint64_t key, std::string& err
         const Chunk& c = chunks_[it->chunk];
         std::vector<uint8_t> out(c.unpacked);
         if (!context_) context_.reset(ZSTD_createDCtx());
-        const size_t got = ZSTD_decompressDCtx(context_.get(), out.data(), out.size(), file_.data() + c.at, c.packed);
+        const size_t got = ZSTD_decompressDCtx(context_.get(), out.data(), out.size(), data_.data() + c.at, c.packed);
         if (ZSTD_isError(got) || got != c.unpacked) {
             error = std::string("a shader chunk doesn't unpack: ") + (ZSTD_isError(got) ? ZSTD_getErrorName(got) : "wrong size");
             return std::nullopt;

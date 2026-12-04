@@ -45,6 +45,8 @@ public:
     // Open and showing: the main loop shows the paused picture under it
     // (present_again) and gives the game no input.
     bool is_open() const { return open_; }
+    // Open, or opening (the game asked to pause): the game's pause is the menu's.
+    bool holds_pause() const { return open_ || opening_; }
     // The game's software keyboard is showing: typing goes to it, not to the GamePad.
     bool keyboard_active() const { return keyboard_active_; }
     // Once per pass of the main loop, after the display's poll: opens once

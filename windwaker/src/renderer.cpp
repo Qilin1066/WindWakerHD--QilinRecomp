@@ -3460,13 +3460,21 @@ struct Renderer::Impl {
     }
 };
 
-Renderer::Renderer(host::Gpu& gpu, const std::filesystem::path& shader_file, const std::filesystem::path& cache_file) : impl_(std::make_unique<Impl>(gpu)) {
+Renderer::Renderer(host::Gpu& gpu, const std::filesystem::path& shader_file, const std::filesystem::path& cache_file,
+                   std::span<const uint8_t> built_in)
+    : impl_(std::make_unique<Impl>(gpu)) {
     Impl& d = *impl_;
     d.cache_file = cache_file;
     std::string error;
-    d.shaders = shader_blob::Reader::open(shader_file, error);
-    if (!d.shaders) die("the game's shaders: %s (the build makes this file beside the executable)", error.c_str());
-    rt::log("renderer: %zu shaders in %s", d.shaders->size(), qilin::utf8_path(shader_file).c_str());
+    if (!built_in.empty()) {
+        d.shaders = shader_blob::Reader::open(built_in, "the shaders built into the game", error);
+        if (!d.shaders) die("the game's shaders: %s", error.c_str());
+        rt::log("renderer: %zu shaders, built into the game", d.shaders->size());
+    } else {
+        d.shaders = shader_blob::Reader::open(shader_file, error);
+        if (!d.shaders) die("the game's shaders: %s (the build makes this file beside the executable)", error.c_str());
+        rt::log("renderer: %zu shaders in %s", d.shaders->size(), qilin::utf8_path(shader_file).c_str());
+    }
     for (const VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(gpu.physical, f, &fp);

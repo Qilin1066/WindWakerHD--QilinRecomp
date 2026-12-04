@@ -157,6 +157,10 @@ void override_function(uint32_t address, GuestOverride fn);
 void call_original(Cpu& c, uint32_t address);
 
 [[noreturn]] void fatal(Cpu* c, const char* format, ...) QILIN_PRINTF(2, 3);
+// Also given fatal's message, after it is written and before the program
+// ends: where nobody sees stderr or the log (an iPad app), the host shows it.
+// Unset (the desktops), nothing more happens.
+void on_fatal(void (*show)(const char* message));
 void log(const char* format, ...) QILIN_PRINTF(1, 2);
 // The name the messages start with ("windwakerhd").
 void set_program_name(const char* name);

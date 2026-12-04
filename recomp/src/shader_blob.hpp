@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -44,13 +45,18 @@ class Reader {
 public:
     // The whole file; an error says what's wrong with it.
     static std::optional<Reader> open(const std::filesystem::path& file, std::string& error);
+    // The same, from bytes built into the program (the player kit's builds:
+    // qilin shaders --cpp), read where they are; `name` for the messages.
+    static std::optional<Reader> open(std::span<const uint8_t> bytes, const std::string& name, std::string& error);
     size_t size() const { return entries_.size(); }
     // A module's words, or nothing if the build made none with that key.
     // Unpacks its chunk the first time (the last few are kept).
     std::optional<std::vector<uint32_t>> find(uint64_t key, std::string& error);
 
 private:
-    std::vector<uint8_t> file_;
+    bool parse(const std::string& name, std::string& error);
+    std::vector<uint8_t> file_;     // the file's bytes, when read from one
+    std::span<const uint8_t> data_;  // the blob: file_, or the bytes built in
     std::vector<Entry> entries_;
     std::vector<Chunk> chunks_;
     std::map<uint32_t, std::vector<uint8_t>> unpacked_;  // the chunks kept

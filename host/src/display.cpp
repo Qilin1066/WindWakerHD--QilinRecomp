@@ -8,7 +8,11 @@
 #include "qilin/host/display.hpp"
 
 #include <SDL3/SDL.h>
+#if defined(QILIN_IOS)
+#include <SDL3/SDL_metal.h>
+#else
 #include <SDL3/SDL_vulkan.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -29,12 +33,30 @@ namespace qilin::host {
 namespace {
 constexpr VkFormat kFrameFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
+#if !defined(QILIN_IOS)
 VkSurfaceKHR make_sdl_surface(VkInstance instance, void* window) {
     VkSurfaceKHR s = VK_NULL_HANDLE;
     if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(window), instance, nullptr, &s))
         die("cannot create a Vulkan surface for the window: %s", SDL_GetError());
     return s;
 }
+#else
+// iPadOS and iOS: the window is a Metal one, and its surface is made from its
+// layer here, so SDL never looks for a Vulkan library of its own (MoltenVK
+// is linked in, and SDL's search would find volk's names first). A surface
+// made again (recreate_surface) uses the same view.
+SDL_MetalView g_metal_view = nullptr;
+VkSurfaceKHR make_sdl_surface(VkInstance instance, void* window) {
+    if (!g_metal_view) g_metal_view = SDL_Metal_CreateView(static_cast<SDL_Window*>(window));
+    if (!g_metal_view) die("cannot make a Metal view for the window: %s", SDL_GetError());
+    VkMetalSurfaceCreateInfoEXT ci{VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT};
+    ci.pLayer = static_cast<const CAMetalLayer*>(SDL_Metal_GetLayer(g_metal_view));
+    if (!ci.pLayer) die("the window's Metal view has no layer: %s", SDL_GetError());
+    VkSurfaceKHR s = VK_NULL_HANDLE;
+    check(vkCreateMetalSurfaceEXT(instance, &ci, nullptr, &s), "vkCreateMetalSurfaceEXT");
+    return s;
+}
+#endif
 
 void need_format(const Gpu& gpu, VkFormat f, VkFormatFeatureFlags want, const char* what) {
     VkFormatProperties p;
@@ -135,6 +157,12 @@ struct Display::Impl {
     bool need_rebuild = false;
     bool vsync_built = true;  // the present mode the swapchain has
     bool fullscreen_changed = false;  // (take_fullscreen_changed)
+    // iPadOS: the app isn't in front (in the background, or another app's
+    // or the system's view over it). Nothing is drawn or submitted then.
+    bool background = false;
+    // iPadOS and iOS: the device's own gyroscope (the iPad held as the
+    // GamePad), read where no controller has one.
+    SDL_Sensor* device_gyro = nullptr;
     // Rebuilds for a suboptimal swapchain since the window last changed size:
     // a few, then it is used as it is (a surface that stays suboptimal would
     // otherwise cost a rebuild, with a wait for the GPU, every frame).
@@ -200,7 +228,7 @@ struct Display::Impl {
         }
     }
     bool any_gyro() const {
-        return std::any_of(pads.begin(), pads.end(), [](const Pad& p) { return p.gyro; });
+        return device_gyro || std::any_of(pads.begin(), pads.end(), [](const Pad& p) { return p.gyro; });
     }
     void rumble_off() {
         if (!rumbling) return;
@@ -446,6 +474,10 @@ struct Display::Impl {
 
     void open_second(const char* title, uint32_t width, uint32_t height) {
         if (pad_window.window || !window) return;
+#if defined(QILIN_IOS)
+        (void)title, (void)width, (void)height;
+        return;  // one window: the app's (the GamePad's picture is in a corner or swapped in)
+#endif
         SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
@@ -935,6 +967,22 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // (What the system's sound mixer and the like call the program, where SDL would say "SDL Application".)
         SDL_SetHint(SDL_HINT_APP_NAME, options.title);
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
+#if defined(QILIN_IOS)
+        // The iPad's own gyroscope (Core Motion), for aiming by turning the
+        // iPad as the GamePad is turned, where no controller has one. Without
+        // it (the Simulator, an iPod) motion comes from a controller only.
+        if (!SDL_InitSubSystem(SDL_INIT_SENSOR)) {
+            say("the device's sensors can't be read: %s", SDL_GetError());
+        } else {
+            int n = 0;
+            if (SDL_SensorID* ids = SDL_GetSensors(&n)) {
+                for (int i = 0; i < n && !d.device_gyro; ++i)
+                    if (SDL_GetSensorTypeForID(ids[i]) == SDL_SENSOR_GYRO) d.device_gyro = SDL_OpenSensor(ids[i]);
+                SDL_free(ids);
+            }
+            if (d.device_gyro) say("the device's gyroscope: there (for aiming by motion without a controller's)");
+        }
+#endif
         d.log_input = std::getenv("WINDWAKERHD_INPUT_LOG") != nullptr;
         list_controllers();
         d.open_all_pads();  // those already connected (not only the ones SDL announces later)
@@ -948,18 +996,31 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         const bool test_window = d.test_window = std::getenv("QILIN_TEST_WINDOW") != nullptr;
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, test_window ? -20000 : SDL_WINDOWPOS_CENTERED_DISPLAY(on));
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, test_window ? -20000 : SDL_WINDOWPOS_CENTERED_DISPLAY(on));
+#if defined(QILIN_IOS)
+        // The whole screen, always (the status bar hidden with it), its
+        // surface from a Metal layer (make_sdl_surface).
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_METAL_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, true);
+#else
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, options.fullscreen && !test_window);
         if (test_window) SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FOCUSABLE_BOOLEAN, false);
+#endif
         d.window = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
         if (!d.window) die("can't open a window: %s", SDL_GetError());
+#if defined(QILIN_IOS)
+        static const char* const ext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
+        d.gpu = Gpu::create(ext, true, make_sdl_surface, d.window, &d.surface);
+#else
         Uint32 n = 0;
         const char* const* ext = SDL_Vulkan_GetInstanceExtensions(&n);
         if (!ext) die("SDL has no Vulkan surface support here: %s", SDL_GetError());
         d.gpu = Gpu::create(std::span(ext, n), true, make_sdl_surface, d.window, &d.surface);
+#endif
     }
     need_format(d.gpu, kFrameFormat, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
                 "frames");
@@ -1015,6 +1076,12 @@ Display::~Display() {
         if (d.swapchain) vkDestroySwapchainKHR(d.gpu.device, d.swapchain, nullptr);
     }
     if (d.surface) vkDestroySurfaceKHR(d.gpu.instance, d.surface, nullptr);
+#if defined(QILIN_IOS)
+    if (g_metal_view) SDL_Metal_DestroyView(g_metal_view);
+    g_metal_view = nullptr;
+    if (d.device_gyro) SDL_CloseSensor(d.device_gyro);
+    d.device_gyro = nullptr;
+#endif
     d.gpu.destroy();
     if (d.window) {
         SDL_DestroyWindow(d.window);
@@ -1055,6 +1122,25 @@ bool Display::poll() {
             e.type == SDL_EVENT_WINDOW_RESTORED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED)
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
         if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) d.fullscreen_changed = true;
+#if defined(QILIN_IOS)
+        // iPadOS allows no GPU work in the background: from "will enter the
+        // background" (the app no longer in front: Control Centre, a call,
+        // the home screen) nothing is presented; the caller stops its own
+        // drawing and lets what was submitted finish (in_background). In
+        // front again, the window's images are made again (they may have
+        // changed size, or be out of date).
+        if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+            if (!d.background) {
+                d.background = true;
+                d.rumble_off();
+                say("the app is in the background: the game is paused");
+            }
+        } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND && d.background) {
+            d.background = false;
+            d.need_rebuild = true, d.suboptimal_rebuilds = 0;
+            say("the app is in front again: the game goes on");
+        }
+#endif
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.open_pad(e.gdevice.which);
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
@@ -1134,6 +1220,22 @@ bool Display::poll() {
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
         }
     }
+#if defined(QILIN_IOS)
+    // No controller's gyroscope: the iPad's own, turned to the screen's way
+    // up (its axes are the portrait screen's; the game is played in
+    // landscape, with the iPad's right or left side up).
+    if (!gyro_read && d.device_gyro) {
+        float g[3] = {};
+        if (SDL_GetSensorData(d.device_gyro, g, 3)) {
+            const SDL_DisplayOrientation o = SDL_GetCurrentDisplayOrientation(SDL_GetDisplayForWindow(d.window));
+            if (o == SDL_ORIENTATION_LANDSCAPE) d.gyro[0] = -g[1], d.gyro[1] = g[0];
+            else if (o == SDL_ORIENTATION_LANDSCAPE_FLIPPED) d.gyro[0] = g[1], d.gyro[1] = -g[0];
+            else if (o == SDL_ORIENTATION_PORTRAIT_FLIPPED) d.gyro[0] = -g[0], d.gyro[1] = -g[1];
+            else d.gyro[0] = g[0], d.gyro[1] = g[1];
+            d.gyro[2] = g[2];
+        }
+    }
+#endif
     // (The mouse's buttons only while it is over one of this program's windows: a click on another program's isn't the game's.)
     const SDL_Window* const over = SDL_GetMouseFocus();
     const SDL_MouseButtonFlags mouse =
@@ -1323,6 +1425,7 @@ void Display::Impl::show(const Src& main, const Src* second) {
 
 void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
     Impl& d = *impl_;
+    if (d.background) return;  // iPadOS: no GPU work in the background
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     d.upload(d.staging, d.frame, width, height, rgba);
     d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines}, nullptr);
@@ -1331,6 +1434,7 @@ void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
 
 void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
     Impl& d = *impl_;
+    if (d.background) return;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     d.show({image, view, width, height, aspect, lines}, nullptr);
     d.count_new();
@@ -1338,6 +1442,7 @@ void Display::present_image(VkImage image, VkImageView view, uint32_t width, uin
 
 void Display::present_pair(const Frame& main, const Frame& second) {
     Impl& d = *impl_;
+    if (d.background) return;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     d.upload(d.staging, d.frame, main.width, main.height, main.rgba);
     d.upload(d.staging2, d.frame2, second.width, second.height, second.rgba);
@@ -1348,6 +1453,7 @@ void Display::present_pair(const Frame& main, const Frame& second) {
 
 void Display::present_images(const Drawn& main, const Drawn& second) {
     Impl& d = *impl_;
+    if (d.background) return;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     const Impl::Src b{second.image, second.view, second.width, second.height, second.aspect, second.lines};
     d.show({main.image, main.view, main.width, main.height, main.aspect, main.lines}, &b);
@@ -1416,6 +1522,7 @@ void Display::pause_frame_times() { impl_->counting = false; }
 
 void Display::present_again() {
     Impl& d = *impl_;
+    if (d.background) return;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     if (!d.shown_any) {  // nothing yet: black
         static const uint8_t black[4] = {0, 0, 0, 255};
@@ -1463,12 +1570,21 @@ void Display::set_picture(const Picture& p) { impl_->picture = p; }
 const Picture& Display::picture() const { return impl_->picture; }
 bool Display::focused() const {
     const Impl& d = *impl_;
+#if defined(QILIN_IOS)
+    return d.window && !d.background;  // the app's only window has the input whenever the app is in front
+#else
     if (!d.window || d.test_window) return true;
     if (SDL_GetWindowFlags(d.window) & SDL_WINDOW_INPUT_FOCUS) return true;
     return d.pad_window.window && (SDL_GetWindowFlags(d.pad_window.window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+#endif
 }
 
+#if defined(QILIN_IOS)
+bool Display::fullscreen() const { return impl_->window != nullptr; }  // the whole screen, always
+#else
 bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN) != 0; }
+#endif
+bool Display::in_background() const { return impl_->background; }
 // The fullscreen mode for even frames: the desktop's (borderless) when its
 // refresh is a whole multiple of 60 Hz (or of 59.94) within 0.5%, or with
 // variable refresh; else the highest mode at the same size that is, if any.
@@ -1507,6 +1623,10 @@ static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std:
 
 void Display::set_fullscreen(bool on) {
     if (!impl_->window) return;
+#if defined(QILIN_IOS)
+    (void)on;
+    return;  // the whole screen, always: no modes to choose
+#endif
     impl_->fullscreen_on(on, SDL_GetDisplayForWindow(impl_->window));
 }
 // A mode is its display's: SDL takes the window to the display of the mode it's given.
@@ -1542,6 +1662,10 @@ std::vector<std::string> Display::monitors() const {
 void Display::move_to(const std::string& monitor) {
     SDL_Window* w = impl_->window;
     if (!w) return;
+#if defined(QILIN_IOS)
+    (void)monitor;
+    return;  // one screen: the app's
+#endif
     const SDL_DisplayID id = display_named(monitor);
     const bool full = fullscreen();
     if (full) SDL_SetWindowFullscreen(w, false);
