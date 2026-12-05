@@ -24,7 +24,7 @@ project_licenses() {
     cp "$(source_of VULKANHEADERS vulkanheaders-src)/LICENSE.md" "$lic/Vulkan-Headers/LICENSE.md"
     cp "$(source_of VOLK volk-src)/LICENSE.md" "$lic/volk/LICENSE.md"
     cp "$(source_of ZSTD zstd-src)/LICENSE" "$lic/Zstandard/LICENSE.txt"
-    cp "${NOTO_OFL:?set NOTO_OFL to Noto Sans's OFL.txt}" "$lic/Noto Sans/OFL.txt"
+    cp "${NOTO_OFL:?set NOTO_OFL to the Noto Sans OFL.txt}" "$lic/Noto Sans/OFL.txt"
     cat > "$lic/Noto Sans/ABOUT.txt" <<'EOF'
 Noto Sans (Regular, hinted), from the Noto project
 (https://github.com/notofonts/latin-greek-cyrillic), is built into the
