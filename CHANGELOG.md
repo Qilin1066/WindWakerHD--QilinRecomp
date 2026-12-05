@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-05
+
 ### Removed
 - **Aiming by motion**: aiming is by the right stick and the mouse; the gyroscope option is gone. Neither a controller's gyroscope nor the iPad's own is read, and the Controls page offers the mouse (right button held) or nothing to turn the GamePad. A settings file that still has `motion = gyro` reads without complaint and takes the mouse.
 - Frame rates above 30 (`QILIN_FRAME_RATE`, `QILIN_STEPPED`, `qilin updates`), tried over two days and stopped by the owner: the game runs at its own 30 frames a second, as before (`docs/roadmap-and-design-targets.md`, step 8).
