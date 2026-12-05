@@ -314,7 +314,7 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
     bool tab_was_down = false;
     int shown = -1;  // what was last presented: the mode, and whether swapped
     const int tab = display.key_code("Tab");
-    windwaker::MotionSensors motion;  // the GamePad's turning, from the gyroscope or the mouse
+    windwaker::MotionSensors motion;  // the GamePad's turning, from the mouse
     auto last_frame = std::chrono::steady_clock::now();
     Running running{&loaded};
     windwaker::kernel::start_host(program_thread, &running);
@@ -394,11 +394,8 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         windwaker::set_controller(settings.controller);
         const bool pro = settings.controller == windwaker::Controller::pro;
 #if defined(QILIN_IOS)
-        // iPadOS: one window (the GamePad's picture in a corner, or swapped
-        // in), and no mouse to turn the GamePad with: the iPad's own
-        // gyroscope, or a controller's, turns it.
+        // iPadOS: one window (the GamePad's picture in a corner, or swapped in).
         if (settings.gamepad_screen == GamePadScreen::window) settings.gamepad_screen = GamePadScreen::inset;
-        if (settings.motion == windwaker::Motion::mouse) settings.motion = windwaker::Motion::gyro;
 #endif
         // The GamePad's own window, open while it's chosen; closing it by hand
         // puts the GamePad's picture back in the corner.
@@ -430,9 +427,9 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
                             : pad_in_front                    ? display.mouse_on_picture(u, v)
                                                               : false;
 #endif
-        // Its motion: a controller's gyroscope, or the mouse moved with its
-        // right button held (0.1 degrees a pixel at 100%; right turns it
-        // right, up tilts it up). Still while the menu is open.
+        // Its motion: the mouse moved with its right button held (0.1 degrees
+        // a pixel at 100%; right turns it right, up tilts it up). Still while
+        // the menu is open.
         const auto now_time = std::chrono::steady_clock::now();
         const float dt = std::clamp(std::chrono::duration<float>(now_time - last_frame).count(), 0.0005f, 0.1f);
         last_frame = now_time;
@@ -440,9 +437,6 @@ uint32_t run_windowed(const windwaker::Loaded& loaded, const std::filesystem::pa
         float turn_x = 0, turn_y = 0, turn_z = 0;  // radians a second about the GamePad's axes
         if (pro) {
             // No motion: the Pro Controller has none.
-        } else if (!menu.is_open() && settings.motion == windwaker::Motion::gyro) {
-            display.gyro(turn_x, turn_y, turn_z);
-            turn_x *= speed, turn_y *= speed, turn_z *= speed;
         } else if (!menu.is_open() && settings.motion == windwaker::Motion::mouse && display.mouse_right()) {
             float dx, dy;
             display.mouse_delta(dx, dy);

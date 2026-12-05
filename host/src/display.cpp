@@ -160,9 +160,6 @@ struct Display::Impl {
     // iPadOS: the app isn't in front (in the background, or another app's
     // or the system's view over it). Nothing is drawn or submitted then.
     bool background = false;
-    // iPadOS and iOS: the device's own gyroscope (the iPad held as the
-    // GamePad), read where no controller has one.
-    SDL_Sensor* device_gyro = nullptr;
     // Rebuilds for a suboptimal swapchain since the window last changed size:
     // a few, then it is used as it is (a surface that stays suboptimal would
     // otherwise cost a rebuild, with a wait for the GPU, every frame).
@@ -179,7 +176,6 @@ struct Display::Impl {
     struct Pad {
         SDL_Gamepad* pad = nullptr;
         SDL_JoystickID id = 0;
-        bool gyro = false;     // it has a gyroscope, and it is on
         bool pressed = false;  // a button seen since it was opened (said once)
     };
     std::vector<Pad> pads;  // every controller, as opened
@@ -204,8 +200,6 @@ struct Display::Impl {
         entry.pad = pad, entry.id = id;
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
-        entry.gyro = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
-        if (entry.gyro) say("controllers: it has a gyroscope (for aiming by motion)");
         pads.push_back(entry);
         rumble_until = 0;  // (rumble that is on reaches it at the next call)
     }
@@ -227,9 +221,6 @@ struct Display::Impl {
             SDL_free(ids);
         }
     }
-    bool any_gyro() const {
-        return device_gyro || std::any_of(pads.begin(), pads.end(), [](const Pad& p) { return p.gyro; });
-    }
     void rumble_off() {
         if (!rumbling) return;
         for (const Pad& p : pads) SDL_RumbleGamepad(p.pad, 0, 0, 0);
@@ -242,7 +233,6 @@ struct Display::Impl {
     float mouse_dx = 0, mouse_dy = 0;  // moved since the last poll, window pixels
     bool mouse_right = false;
     bool mouse_captured = false;
-    float gyro[3] = {};  // rad/s
     float pic_x = 0, pic_y = 0, pic_w = 1, pic_h = 1;  // the picture's place, last present
     std::function<bool(const void*)> hook;
     std::function<void(VkCommandBuffer)> overlay;
@@ -967,22 +957,6 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // (What the system's sound mixer and the like call the program, where SDL would say "SDL Application".)
         SDL_SetHint(SDL_HINT_APP_NAME, options.title);
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
-#if defined(QILIN_IOS)
-        // The iPad's own gyroscope (Core Motion), for aiming by turning the
-        // iPad as the GamePad is turned, where no controller has one. Without
-        // it (the Simulator, an iPod) motion comes from a controller only.
-        if (!SDL_InitSubSystem(SDL_INIT_SENSOR)) {
-            say("the device's sensors can't be read: %s", SDL_GetError());
-        } else {
-            int n = 0;
-            if (SDL_SensorID* ids = SDL_GetSensors(&n)) {
-                for (int i = 0; i < n && !d.device_gyro; ++i)
-                    if (SDL_GetSensorTypeForID(ids[i]) == SDL_SENSOR_GYRO) d.device_gyro = SDL_OpenSensor(ids[i]);
-                SDL_free(ids);
-            }
-            if (d.device_gyro) say("the device's gyroscope: there (for aiming by motion without a controller's)");
-        }
-#endif
         d.log_input = std::getenv("WINDWAKERHD_INPUT_LOG") != nullptr;
         list_controllers();
         d.open_all_pads();  // those already connected (not only the ones SDL announces later)
@@ -1079,8 +1053,6 @@ Display::~Display() {
 #if defined(QILIN_IOS)
     if (g_metal_view) SDL_Metal_DestroyView(g_metal_view);
     g_metal_view = nullptr;
-    if (d.device_gyro) SDL_CloseSensor(d.device_gyro);
-    d.device_gyro = nullptr;
 #endif
     d.gpu.destroy();
     if (d.window) {
@@ -1161,7 +1133,6 @@ bool Display::poll() {
         }
     }
     d.stick_x = d.stick_y = d.left_x = d.left_y = 0;
-    d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
     if (!focused()) {  // nothing is held while another window has the focus
         d.buttons = 0;
         d.mouse_right = false;
@@ -1169,7 +1140,6 @@ bool Display::poll() {
         return true;
     }
     uint32_t b = 0;
-    bool gyro_read = false;
     for (Impl::Pad& pad : d.pads) {
         SDL_Gamepad* const p = pad.pad;
         uint32_t held = 0;
@@ -1209,33 +1179,12 @@ bool Display::poll() {
         };
         stick(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.stick_x, d.stick_y);
         stick(x, y, d.left_x, d.left_y);
-        // (The gyroscope of the first controller that has one.)
-        if (pad.gyro && !gyro_read) {
-            gyro_read = true;
-            if (!SDL_GetGamepadSensorData(p, SDL_SENSOR_GYRO, d.gyro, 3)) d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
-        }
         b |= held;
         if (!pad.pressed && held) {
             pad.pressed = true;
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
         }
     }
-#if defined(QILIN_IOS)
-    // No controller's gyroscope: the iPad's own, turned to the screen's way
-    // up (its axes are the portrait screen's; the game is played in
-    // landscape, with the iPad's right or left side up).
-    if (!gyro_read && d.device_gyro) {
-        float g[3] = {};
-        if (SDL_GetSensorData(d.device_gyro, g, 3)) {
-            const SDL_DisplayOrientation o = SDL_GetCurrentDisplayOrientation(SDL_GetDisplayForWindow(d.window));
-            if (o == SDL_ORIENTATION_LANDSCAPE) d.gyro[0] = -g[1], d.gyro[1] = g[0];
-            else if (o == SDL_ORIENTATION_LANDSCAPE_FLIPPED) d.gyro[0] = g[1], d.gyro[1] = -g[0];
-            else if (o == SDL_ORIENTATION_PORTRAIT_FLIPPED) d.gyro[0] = -g[0], d.gyro[1] = -g[1];
-            else d.gyro[0] = g[0], d.gyro[1] = g[1];
-            d.gyro[2] = g[2];
-        }
-    }
-#endif
     // (The mouse's buttons only while it is over one of this program's windows: a click on another program's isn't the game's.)
     const SDL_Window* const over = SDL_GetMouseFocus();
     const SDL_MouseButtonFlags mouse =
@@ -1275,18 +1224,12 @@ bool Display::mouse_moved(float& x, float& y) const {
     return true;
 }
 
-bool Display::gyro(float& x, float& y, float& z) const {
-    const Impl& d = *impl_;
-    x = d.gyro[0], y = d.gyro[1], z = d.gyro[2];
-    return d.any_gyro();
-}
 void Display::capture_mouse(bool on) {
     Impl& d = *impl_;
     if (!d.window || on == d.mouse_captured) return;
     SDL_SetWindowRelativeMouseMode(d.window, on);
     d.mouse_captured = on;
 }
-bool Display::has_gyro() const { return impl_->any_gyro(); }
 void Display::mouse_delta(float& dx, float& dy) const {
     dx = impl_->mouse_dx;
     dy = impl_->mouse_dy;

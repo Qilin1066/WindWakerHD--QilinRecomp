@@ -192,7 +192,6 @@ const char* controller_name(Controller c) { return c == Controller::pro ? "pro" 
 
 const char* motion_name(Motion m) {
     switch (m) {
-        case Motion::gyro: return "gyro";
         case Motion::mouse: return "mouse";
         case Motion::off: return "off";
     }
@@ -451,10 +450,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             return true;
         }
         if (name == "motion") {
-            if (v == "gyro") s.motion = Motion::gyro;
-            else if (v == "mouse") s.motion = Motion::mouse;
+            if (v == "mouse") s.motion = Motion::mouse;
             else if (v == "off") s.motion = Motion::off;
-            else return fail("motion is gyro, mouse or off");
+            else if (v != "gyro") return fail("motion is mouse or off");  // (gyro, an older file's: left as it is)
             return true;
         }
         if (name == "motion_speed") {
@@ -608,8 +606,8 @@ std::string settings_text(const Settings& s) {
         "controller = " + std::string(controller_name(s.controller)) + "\n"
         "# The rumble, on the controller.\n"
         "rumble = " + b(s.rumble) + "\n"
-        "# What turns the GamePad (the game aims by its motion): gyro (a controller's gyroscope, if it has one),\n"
-        "# mouse (moving the mouse with its right button held), or off. motion_speed: 25 to 400 (percent).\n"
+        "# What turns the GamePad (the game aims by its motion): mouse (moving the mouse with its right button\n"
+        "# held), or off. motion_speed: 25 to 400 (percent).\n"
         "motion = " + motion_name(s.motion) + "\n"
         "motion_speed = " + std::to_string(s.motion_speed) + "\n"
         "# The Wii U GamePad. Each of its controls takes a list of inputs, separated by commas; an empty list\n"

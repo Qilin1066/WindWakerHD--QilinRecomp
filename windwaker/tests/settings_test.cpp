@@ -78,6 +78,16 @@ int main() {
           "shadows, lights, LOD bias and bloom");
     check(back.controller == Controller::gamepad, "the controller");
     {
+        // Aiming: the mouse by default; an older file's motion = gyro is read, and left at the default.
+        Settings t;
+        check(d.motion == Motion::mouse, "the mouse turns the GamePad by default");
+        check(parse_settings("[controls]\nmotion = off\n", t, error) && t.motion == Motion::off, "motion = off");
+        check(parse_settings("[controls]\nmotion = gyro\nmotion_speed = 150\n", t, error) && t.motion == Motion::mouse &&
+                  t.motion_speed == 150 && settings_text(t).find("gyro") == std::string::npos,
+              "an older file's motion = gyro");
+        check(refused("[controls]\nmotion = tilt\n", "line 2:"), "a motion there isn't");
+    }
+    {
         Settings t;
         check(parse_settings("[display]\ninternal_scale = 2\n", t, error) && t.scale == 200, "a multiple, as the other recomps write it");
         check(parse_settings("[display]\ninternal_scale = 75%\n", t, error) && t.scale == 75, "a percentage");

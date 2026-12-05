@@ -56,14 +56,6 @@ public:
     // If the mouse moved over the window since the last poll: where, over the
     // picture last presented, -1 to 1 each way (y up; beyond 1 off the picture).
     bool mouse_moved(float& x, float& y) const;
-    // The pad's gyroscope, as of the last poll: radians a second about its
-    // own axes (x to its right, y up, z towards the player; anticlockwise
-    // looking down an axis is positive), as SDL gives them. False (and 0s)
-    // without a pad that has one (the first that has, of several). On iPadOS
-    // and iOS, where no controller has one, the device's own, turned to the
-    // screen's way up.
-    bool gyro(float& x, float& y, float& z) const;
-    bool has_gyro() const;
     // How far the mouse moved over the window during the last poll (window
     // pixels, y down), and whether its right button is held.
     void mouse_delta(float& dx, float& dy) const;

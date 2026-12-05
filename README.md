@@ -28,7 +28,7 @@ The settings are in the game's own menu (F1 or Esc; on a controller, Back and St
 ### Play
 
 - **Pro Controller or GamePad** — play as with the Pro Controller, or with the GamePad, its screen shown in a corner, in a window of its own, swapped in with Tab, or hidden.
-- **Controllers, keyboard and mouse** — any controller SDL3 knows, every button rebindable, with rumble; motion aiming by a controller's gyroscope or the mouse.
+- **Controllers, keyboard and mouse** — any controller SDL3 knows, every button rebindable, with rumble; motion aiming by the mouse.
 - **Sound and language** — mono, stereo or surround, and English, French, German, Spanish or Italian.
 - **A controller-friendly launcher** — picks your copy, builds and starts the game, and can be added to Steam.
 - **Windows, Linux, macOS and the iPad** — on x86-64 and ARM64, built from the source or, on a Mac, by the download's app from your copy; and the iPad and iPhone, built and installed from the Mac (a paid Apple developer membership may be needed), played with a controller, aiming by turning the iPad or the controller.

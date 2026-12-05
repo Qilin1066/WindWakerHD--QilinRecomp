@@ -1,8 +1,7 @@
 // vpad: the Wii U GamePad, read from input.hpp's state.
 //
 // The buttons, the sticks, the touch screen and the motion sensors are the
-// player's (input.hpp: the GamePad turned by a controller's gyroscope or the
-// mouse; the sensors' units and axes as docs/runtime.md has them, unconfirmed
+// player's (input.hpp: the GamePad turned by the mouse; the sensors' units and axes as docs/runtime.md has them, unconfirmed
 // against the console). The touch screen's raw coordinates are 0 to 4095
 // across its width and height; the calibration the system starts with maps
 // them to the screen's 854 x 480 pixels, and a program's own calibration

@@ -627,14 +627,7 @@ void Menu::controls_page() {
     if (pro) ImGui::BeginDisabled();  // the Pro Controller has no motion sensors
     ImGui::SeparatorText("Motion (the game aims by turning the GamePad)");
     int motion = int(s_.motion);
-#if defined(QILIN_IOS)
-    // (No mouse to turn it with: the iPad itself, or a controller that has a gyroscope.)
-    ImGui::RadioButton("A controller's gyroscope, or the iPad's", &motion, int(Motion::gyro));
-#else
-    ImGui::RadioButton("A controller's gyroscope", &motion, int(Motion::gyro));
-    ImGui::SameLine();
     ImGui::RadioButton("The mouse, right button held", &motion, int(Motion::mouse));
-#endif
     ImGui::SameLine();
     ImGui::RadioButton("Off", &motion, int(Motion::off));
     s_.motion = Motion(motion);
@@ -642,8 +635,6 @@ void Menu::controls_page() {
         int speed = int(s_.motion_speed);
         if (ImGui::SliderInt("Speed", &speed, 25, 400, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.motion_speed = unsigned(speed);
     }
-    if (s_.motion == Motion::gyro && !display_.has_gyro())
-        ImGui::TextDisabled("(The controller in use has no gyroscope that SDL can read.)");
     if (pro) ImGui::EndDisabled();
 
     ImGui::SeparatorText(pro ? "The Pro Controller's controls (a controller's sticks are its sticks)"
