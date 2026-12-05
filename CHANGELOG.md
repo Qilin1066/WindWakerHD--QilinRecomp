@@ -4,6 +4,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Changed
+- **A new app icon**: "The Legend Of Zelda The Wind Waker Dock Icon" by [LexiLoo826](https://www.deviantart.com/lexiloo826) replaces the blue play triangle on Windows (`launcher.ico`), macOS (`AppIcon.icns`), iPad and iPhone, and the Linux applications menu. It is used as the artist allows, with credit (`tools/player-kit/launcher/icon/CREDITS.md`, `THIRD-PARTY-NOTICES.md`). The images are committed in `tools/player-kit/launcher/icon/`, and `make_icon.py`, `make_icns.py` and `make_ios_icon.py` pack them with the standard library only.
+
 ## [0.19.0] - 2026-12-05
 
 ### Removed

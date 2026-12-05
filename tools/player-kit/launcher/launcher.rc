@@ -1,4 +1,5 @@
-// The launcher's resources: its icon (make_icon.py draws it), the details
+// The launcher's resources: its icon (make_icon.py packs it from icon/:
+// "The Legend Of Zelda The Wind Waker Dock Icon" by LexiLoo826), the details
 // Windows shows in the file's properties, and its manifest.
 #include <winver.h>
 

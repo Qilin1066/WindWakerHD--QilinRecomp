@@ -147,6 +147,8 @@ Releases are tagged `vX.Y.Z` on GitHub, and every release is recorded in [`CHANG
 
 This project's own code and documentation are under the [GNU General Public License, version 3](LICENSE) (GPL-3.0): you may use, share, change and sell it, but anything you distribute that is built from it must come with its full source under the same licence. Versions before 2026-11-21 were released under MIT, and those copies stay under MIT. The fetched libraries keep their own licences; the committed AMD FSR 1 shaders are under MIT ([`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)).
 
+The app icon is ["The Legend Of Zelda The Wind Waker Dock Icon"](https://www.deviantart.com/lexiloo826/art/The-Legend-Of-Zelda-The-Wind-Waker-Dock-Icon-1083701762) by **[LexiLoo826](https://www.deviantart.com/lexiloo826)**, used with the artist's permission and credit. It is not under the GPL ([`tools/player-kit/launcher/icon/CREDITS.md`](tools/player-kit/launcher/icon/CREDITS.md)).
+
 The game itself is Nintendo's and is not covered by anything here: you need your own copy, and nothing built from it may be shared.
 
 ## Design targets

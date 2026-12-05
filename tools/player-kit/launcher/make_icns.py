@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-# Writes the launcher's icon as a macOS .icns (the app's AppIcon.icns), drawn
-# by make_icon.py (the same artwork as launcher.ico, which this leaves as it
-# is): PNG images at 16 to 512 points, each at 1x and 2x.
+# Writes the launcher's icon as a macOS .icns (the app's AppIcon.icns), from
+# the committed images make_icon.py reads (icon/: LexiLoo826's Wind Waker
+# icon, the same as launcher.ico, which this leaves as it is): PNG images at
+# 16 to 512 points, each at 1x and 2x.
 #   python3 tools/player-kit/launcher/make_icns.py <out.icns>
 import os
 import struct
